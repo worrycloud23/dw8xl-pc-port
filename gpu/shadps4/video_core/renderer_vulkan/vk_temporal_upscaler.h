@@ -111,6 +111,22 @@ public:
         return done_this_frame ? std::array<float, 2>{} : jitter;
     }
 
+    /// The image the upscaler takes as the scene (OnSceneColor), or none before the first material
+    /// pass. Rasterizer::Dw8Jittered uses it to tell the lighting targets from the scene color.
+    [[nodiscard]] VideoCore::ImageId SceneColor() const noexcept {
+        return scene_color;
+    }
+
+    /// sanctuary (GitHub #15): replaces the Inf, NaN and negative values of the scene color with 0
+    /// (RGB; alpha kept) before the game's bloom chain reads it. Called at the post chain's first
+    /// draw, also while the upscaler is off; no-op unless enabled (SANCTUARY_SANITIZE_SCENE, on for
+    /// AMD).
+    void SanitizeScene();
+    /// Whether that pass is on, for the rasterizer to follow the scene color without an upscaler.
+    [[nodiscard]] bool SanitizeOn() const noexcept {
+        return sanitize_scene;
+    }
+
     // Scaled presets.
 
     /// After identifying this draw's targets, before drawing any UI pixels. Menus use
@@ -357,6 +373,14 @@ private:
     vk::UniqueDescriptorSetLayout tonemap_desc_layout;
     vk::UniquePipelineLayout tonemap_pipeline_layout;
     vk::UniquePipeline tonemap_pipeline; ///< upscale_tonemap.comp (DW8XL glows)
+    /// sanctuary (GitHub #15): sanitize_scene.comp, one storage image and no push constants.
+    vk::UniqueDescriptorSetLayout sanitize_desc_layout;
+    vk::UniquePipelineLayout sanitize_pipeline_layout;
+    vk::UniquePipeline sanitize_pipeline;
+    bool sanitize_scene = false;
+    bool sanitized_this_frame = false;
+    bool sanitize_warned = false;
+    u32 sanitize_frames = 0;
     vk::UniqueDescriptorSetLayout reactive_msaa_desc_layout;
     vk::UniquePipelineLayout reactive_msaa_pipeline_layout;
     vk::UniquePipeline reactive_msaa_pipeline; ///< Diablo III (reactive_msaa.comp)

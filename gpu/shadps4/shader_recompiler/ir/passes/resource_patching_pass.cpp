@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include <atomic>
 #include <limits>
 #include "shader_recompiler/info.h"
@@ -650,26 +651,10 @@ IR::Value FixCubeCoords(IR::IREmitter& ir, const AmdGpu::Image& image, const IR:
     return ir.CompositeConstruct(fixed_x, fixed_y, fixed_face);
 }
 
-static bool SupportsForceDegamma(AmdGpu::DataFormat fmt) {
-    switch (fmt) {
-    case AmdGpu::DataFormat::Format8:
-    case AmdGpu::DataFormat::Format8_8:
-    case AmdGpu::DataFormat::Format8_8_8_8:
-    case AmdGpu::DataFormat::FormatBc1:
-    case AmdGpu::DataFormat::FormatBc2:
-    case AmdGpu::DataFormat::FormatBc3:
-    case AmdGpu::DataFormat::FormatBc7:
-        return true;
-    default:
-        return false;
-    }
-}
-
 /// sanctuary: does this sample get the S# ForceDegamma decode (see Shader::ForceDegammaMode)?
 /// A T# that is already Srgb is decoded by the view format, so it never takes a second decode.
 static bool SampleGetsForceDegamma(const AmdGpu::Sampler& sampler, const AmdGpu::Image& image) {
-    if (!SupportsForceDegamma(image.GetDataFmt()) ||
-        image.GetNumberFmt() != AmdGpu::NumberFormat::Unorm) {
+    if (!ImageTakesForceDegamma(image)) {
         return false;
     }
     const u8 mode = Shader::ForceDegammaMode();
@@ -678,15 +663,16 @@ static bool SampleGetsForceDegamma(const AmdGpu::Sampler& sampler, const AmdGpu:
 
 /// sanctuary: the first ForceDegamma applications, so a texture dump can be matched to the shader
 /// that decodes it (a run.log line per shader, capped).
-static void LogForceDegamma(const Shader::Info& info, const AmdGpu::Image& image) {
+static void LogForceDegamma(const Shader::Info& info, const AmdGpu::Image& image, bool applied) {
     static std::atomic<u32> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) >= 64) {
         return;
     }
-    LOG_INFO(Render_Recompiler,
-             "ForceDegamma: ps {:016x} image {:#x} {}x{} data_format {} number_format Unorm",
-             info.pgm_hash, image.base_address << 8, image.width, image.height,
-             static_cast<u32>(image.GetDataFmt()));
+    std::printf("ForceDegamma: ps %016llx image %#llx %ux%u data_format %u number_format %u %s\n",
+                (unsigned long long)info.pgm_hash,
+                (unsigned long long)(u64(image.base_address) << 8), u32(image.width + 1),
+                u32(image.height + 1), u32(image.GetDataFmt()), u32(image.GetNumberFmt()),
+                applied ? "decoded" : "left as is");
 }
 
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
@@ -880,8 +866,10 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     // channels and BC1/2/3/7); the hardware ignores it for float/HDR formats. Degamma on an
     // R16G16B16A16 float target darkened and over-saturated DW8XL's tonemap input.
     // SANCTUARY_FORCE_DEGAMMA=0/1 adds or drops this decode for A/B runs (see ForceDegammaMode).
+    if (sampler.force_degamma) {
+        LogForceDegamma(info, image, SampleGetsForceDegamma(sampler, image));
+    }
     if (SampleGetsForceDegamma(sampler, image)) {
-        LogForceDegamma(info, image);
         converted = ApplyForceDegamma(ir, texel);
     }
     inst.ReplaceUsesWith(converted);

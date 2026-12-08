@@ -265,14 +265,8 @@ void SliderRow(const char* label, std::atomic<int>& value, int lo, int hi, const
 }
 
 const char* UpscalerLabel(int upscaler) {
-    switch (upscaler) {
-    case SanctuarySettings::UpscalerFsr3: return "FSR 3.1";
-    case SanctuarySettings::UpscalerFsr4: return "FSR 4";
-    case SanctuarySettings::UpscalerFsr411: return "FSR 4.1.1";
-    case SanctuarySettings::UpscalerTaa: return "TAA";
-    case SanctuarySettings::UpscalerDlss: return "DLSS";
-    default: return "";
-    }
+    return upscaler == SanctuarySettings::UpscalerOff ? ""
+                                                      : SanctuarySettings::UpscalerDisplayName(upscaler);
 }
 
 const Vulkan::Instance* overlay_instance = nullptr; // for the overlay's measurements
@@ -288,7 +282,14 @@ std::string OverlayText() {
     P::Sample sample = P::Latest();
     sample.fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
     sample.frame_ms = frame_ms_avg;
-    sample.upscaler = UpscalerLabel(s.upscaler);
+    // The backend that runs, not the menu's choice: a DLSS or FSR 4 choice that cannot run (DLLs
+    // in the wrong folder, no RTX) runs FSR 3.1, and the label says so.
+    const int backend = s.active_upscaler;
+    sample.upscaler = UpscalerLabel(backend);
+    if (!sample.upscaler.empty() && s.requested_upscaler != backend) {
+        sample.upscaler = std::string(sample.upscaler) + " (" +
+                          SanctuarySettings::UpscalerDisplayName(s.requested_upscaler) + " unavailable)";
+    }
     if (sample.upscaler.empty()) {
         // No temporal upscaler: the size the game renders at this session (the render resolution
         // applied at start), and FSR 1 when it upscales the picture. "Native" read as if a 4K
@@ -352,9 +353,13 @@ void ImageTab() {
         static const char* const aa_labels[] = {"Off", "FSR 3 (experimental)", "DLSS (NVIDIA RTX)"};
         static const int aa_values[] = {SanctuarySettings::UpscalerOff, SanctuarySettings::UpscalerFsr3,
                                         SanctuarySettings::UpscalerDlss};
+        const int chosen = s.upscaler;
         ChoiceRow("Temporal anti-aliasing", s.upscaler, aa_labels, aa_values, s.dlss_supported ? 3 : 2,
                   "Smooths edges using the previous frames: the best quality. Below the window it "
                   "also enlarges the picture (HUD at full size). Tell us if something smears or flickers.");
+        if (s.upscaler != chosen) {
+            s.requested_upscaler = s.upscaler.load(); // the label names the fallback's reason
+        }
         static const bool dw8 = [] {
             const char* layout = std::getenv("SANCTUARY_SCENE_LAYOUT");
             return layout && std::strcmp(layout, "dw8xl") == 0;
@@ -1070,8 +1075,12 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
         static const bool capture_key = [] {
+            // sanctuary (GitHub #15): SANCTUARY_DIAG_STATS=1 alone captures on F11 too (it only
+            // prints a statistics line per target, so the launcher's "diagnostic mode" is not
+            // needed for an AMD report).
             const char* env = std::getenv("SANCTUARY_FRAME_CAPTURE_KEY");
-            return env && *env == '1';
+            const char* stats = std::getenv("SANCTUARY_DIAG_STATS");
+            return (env && *env == '1') || (stats && *stats == '1');
         }();
         if (event.key.key == SDLK_F12) {
             if (down && !event.key.repeat) {

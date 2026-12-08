@@ -957,6 +957,12 @@ void Instance::CollectDeviceParameters() {
     const std::string driver_version = GetDriverVersionName();
     const std::string driver_name = fmt::format("{} {}", vendor_name, driver_version);
     const std::string api_version = GetReadableVersion(properties.apiVersion);
+    // sanctuary (GitHub #15): reports from two AMD driver versions look alike, and a driver update
+    // is the first thing to try on an AMD-only bug: the exact driver goes to run.log (not only to
+    // the Render_Vulkan debug log, which a report does not carry).
+    std::printf("GPU: driver %s %s (driverID %u, %s), driver version 0x%08x, Vulkan %s\n",
+                vendor_name.c_str(), driver_version.c_str(), u32(driver_id),
+                vk::to_string(driver_id).c_str(), properties.driverVersion, api_version.c_str());
     const std::string extensions = fmt::format("{}", fmt::join(available_extensions, ", "));
 
     LOG_INFO(Render_Vulkan, "GPU_Vendor: {}", vendor_name);

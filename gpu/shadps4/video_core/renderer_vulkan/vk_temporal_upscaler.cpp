@@ -21,6 +21,7 @@
 #include "video_core/host_shaders/upscale_merge_comp.h"
 #include "video_core/host_shaders/upscale_merge_rgb10a2_comp.h"
 #include "video_core/host_shaders/upscale_tonemap_comp.h"
+#include "video_core/host_shaders/sanitize_scene_comp.h"
 #include "video_core/host_shaders/fxaa_rgba16f_comp.h"
 #include "video_core/host_shaders/upscale_reactive_comp.h"
 #include "video_core/host_shaders/reactive_msaa_comp.h"
@@ -230,6 +231,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     SanctuarySettings::Get().upscaler != SanctuarySettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    // sanctuary (GitHub #15): on an AMD iGPU the scene color leaves the material pass with Inf and
+    // negative texels, and the game's bloom downscale turns them into the NaN blocks of the
+    // report; NVIDIA's scene has none from the same SPIR-V. So the clean-up is on for AMD only,
+    // SANCTUARY_SANITIZE_SCENE=0 turns it off, =1 forces it on another vendor.
+    const char* sanitize = std::getenv("SANCTUARY_SANITIZE_SCENE");
+    const bool amd = instance.GetVendorID() == 0x1002;
+    sanitize_scene = sanitize && *sanitize ? sanitize[0] != '0' : amd;
+    if (sanitize_scene) {
+        std::printf("GPU: scene colour sanitized before post-processing (%s)\n",
+                    amd ? "AMD" : "SANCTUARY_SANITIZE_SCENE");
+    }
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -298,6 +310,7 @@ bool TemporalUpscaler::OnFrameStart() {
             }
             if (fields == 3 && provider >= 0 && provider < SanctuarySettings::UpscalerCount) {
                 SanctuarySettings::Get().upscaler.store(provider);
+                SanctuarySettings::Get().requested_upscaler.store(provider);
             }
             std::fclose(f);
         }
@@ -309,6 +322,21 @@ bool TemporalUpscaler::OnFrameStart() {
     if (applied_preset != preset || settings.upscaler == SanctuarySettings::UpscalerOff) failed = false;
     const bool active = Active();
     const int upscaler = settings.upscaler.load();
+    // The backend that really runs this frame. A DLSS or FSR 4 choice that cannot run (DLLs in
+    // the wrong folder, no RTX, a failed context) falls through to the FSR 3.1 dispatch below
+    // without changing `upscaler`, so the overlay and the log would otherwise name the choice.
+    int backend = SanctuarySettings::UpscalerOff;
+    if (active) {
+        backend = UseDlss()  ? SanctuarySettings::UpscalerDlss
+                  : UseFsr4() ? upscaler // FSR 4 or FSR 4.1.1
+                  : upscaler == SanctuarySettings::UpscalerTaa ? SanctuarySettings::UpscalerTaa
+                                                               : SanctuarySettings::UpscalerFsr3;
+    }
+    if (SanctuarySettings::Get().active_upscaler.exchange(backend) != backend) {
+        std::printf("Upscaler: active backend %s (requested %s)\n",
+                    SanctuarySettings::UpscalerDisplayName(backend),
+                    SanctuarySettings::UpscalerDisplayName(settings.requested_upscaler.load()));
+    }
     const int output = settings.output_res.load();
     const bool output_changed = !scaled_session && applied_output != output;
     if (output_changed) {
@@ -366,6 +394,7 @@ bool TemporalUpscaler::OnFrameStart() {
     viewport_sampled = false;
     ui_read_barrier = false;
     done_this_frame = false;
+    sanitized_this_frame = false;
     ldr_target = {};
     scene_color = {};
     geometry_color = {};
@@ -384,8 +413,32 @@ bool TemporalUpscaler::OnFrameStart() {
     const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
         : d3_jitter_sizes[0] ? Motion::JitterPhases(d3_jitter_sizes[0], d3_jitter_sizes[1])
         : Motion::JitterPhases(scene_targets.Size().width, 1920);
-    jitter_index = jitter_index % phases + 1;
-    jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
+    // sanctuary (GitHub #21): the jitter spans half a pixel, not a full one. Far ground shadows
+    // come from a coarse shadow cascade whose acne pattern changes with the sub-pixel position;
+    // at full amplitude it toggled between lit and black every frame and the upscaler showed it
+    // as flickering dark patches. SANCTUARY_JITTER_SCALE (0..1, default 0.5) and
+    // SANCTUARY_JITTER_PHASES (cap on the sequence length) override it for testing.
+    static const u32 phase_cap = [] {
+        const char* v = std::getenv("SANCTUARY_JITTER_PHASES");
+        const u32 n = v ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 0;
+        if (n) {
+            std::printf("DW8XL (#21): jitter phases capped at %u\n", n);
+        }
+        return n;
+    }();
+    static const float jitter_scale = [] {
+        const char* v = std::getenv("SANCTUARY_JITTER_SCALE");
+        const float f = v ? std::strtof(v, nullptr) : 0.5f;
+        const float s = (f > 0.0f && f <= 1.0f) ? f : 1.0f;
+        if (s != 1.0f) {
+            std::printf("DW8XL (#21): jitter scale %.2f\n", s);
+        }
+        return s;
+    }();
+    const u32 used_phases = phase_cap ? std::min(phases, phase_cap) : phases;
+    jitter_index = jitter_index % used_phases + 1;
+    jitter = {(Halton(jitter_index, 2) - 0.5f) * jitter_scale,
+              (Halton(jitter_index, 3) - 0.5f) * jitter_scale};
     return changed;
 }
 
@@ -917,6 +970,63 @@ bool TemporalUpscaler::RunBeforePost() {
     return true;
 }
 
+void TemporalUpscaler::SanitizeScene() {
+    // Battle frames only (a camera this frame): the loading screen's officer portrait is an R16F
+    // render whose negative texels carry the picture, and clamping them blacked it out.
+    if (!sanitize_scene || sanitized_this_frame || !scene_color || !camera_motion.Ready()) {
+        return;
+    }
+    auto& color = texture_cache.GetImage(scene_color);
+    if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
+        !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        if (!sanitize_warned) {
+            sanitize_warned = true;
+            std::printf("Sanitize: scene colour %s %ux%u not cleaned (no storage use)\n",
+                        vk::to_string(color.info.pixel_format).c_str(), color.info.size.width,
+                        color.info.size.height);
+        }
+        return;
+    }
+    // A live preset draws the scene into a reduced proxy the cache does not own this way.
+    if (ReducedScene(color)) {
+        if (!sanitize_warned) {
+            sanitize_warned = true;
+            std::printf("Sanitize: not with a reduced scene (a live preset is on)\n");
+        }
+        return;
+    }
+    sanitized_this_frame = true;
+    if (!sanitize_pipeline) {
+        CreatePipelines();
+    }
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(0xF5A0'0100ull, [] { return std::string{"sanitize scene color"}; });
+    }
+    const u32 w = color.info.size.width, h = color.info.size.height;
+    const vk::ImageView view =
+        CachedView(color, vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor);
+    scheduler.EndRendering();
+    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+    runtime.FlushBarriers();
+    const vk::Pipeline pipeline = *sanitize_pipeline;
+    const vk::PipelineLayout layout = *sanitize_pipeline_layout;
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const vk::DescriptorImageInfo scene{.imageView = view,
+                                            .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::WriteDescriptorSet write{.dstBinding = 0,
+                                           .descriptorCount = 1,
+                                           .descriptorType = vk::DescriptorType::eStorageImage,
+                                           .pImageInfo = &scene};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, write);
+        cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    });
+    if (sanitize_frames++ == 0) {
+        std::printf("Sanitize: scene colour %ux%u cleaned after the effects pass\n", w, h);
+    }
+}
+
 bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     // DLSS, like FSR 4, has its own context: no portable FSR 3 context is made.
     const bool use_fsr4 = UseFsr4() || UseDlss();
@@ -1180,6 +1290,25 @@ void TemporalUpscaler::CreatePipelines() {
     reactive_pipeline = compute(UPSCALE_REACTIVE_COMP, *reactive_pipeline_layout);
     storage_layout(1, tonemap_desc_layout, tonemap_pipeline_layout, sizeof(u32));
     tonemap_pipeline = compute(UPSCALE_TONEMAP_COMP, *tonemap_pipeline_layout);
+    // GitHub #15: one storage image and no push constants (the pass has no parameters).
+    {
+        const vk::DescriptorSetLayoutBinding binding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        };
+        sanitize_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = 1,
+            .pBindings = &binding,
+        }));
+        sanitize_pipeline_layout = Check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*sanitize_desc_layout,
+        }));
+    }
+    sanitize_pipeline = compute(SANITIZE_SCENE_COMP, *sanitize_pipeline_layout);
     storage_layout(2, fxaa_desc_layout, fxaa_pipeline_layout, sizeof(u32));
     fxaa_pipeline = compute(FXAA_RGBA16F_COMP, *fxaa_pipeline_layout);
     {

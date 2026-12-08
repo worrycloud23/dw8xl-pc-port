@@ -741,8 +741,23 @@ void PipelineCache::FinishCompilations() {
     }
 }
 
+// sanctuary (GitHub #20): draws of the frame in progress and of the last one (FrameCaptureFlip).
+std::atomic<u32> g_sanctuary_frame_draws{0};
+std::atomic<u32> g_sanctuary_last_frame_draws{~0u};
+
+void SanctuaryNoteGpuFlip() {
+    g_sanctuary_last_frame_draws.store(g_sanctuary_frame_draws.exchange(0, std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+}
+
 bool PipelineCache::AsyncCompilation() const {
-    return compiler && SanctuarySettings::Get().async_shaders.load(std::memory_order_relaxed);
+    // sanctuary (GitHub #20): an async build skips the draw until the pipeline is ready. A 3D
+    // scene draws again next frame, but menus and loading screens render some images once: DW8XL's
+    // loading portraits stayed black when their pipeline was not cached yet. Light frames (the
+    // last one had under 200 draws) compile in place instead; a hitch there is not seen.
+    constexpr u32 LightFrameDraws = 200;
+    return compiler && SanctuarySettings::Get().async_shaders.load(std::memory_order_relaxed) &&
+           g_sanctuary_last_frame_draws.load(std::memory_order_relaxed) >= LightFrameDraws;
 }
 
 void PipelineCache::SeedWorkerCaches() {
@@ -756,7 +771,25 @@ void PipelineCache::SeedWorkerCaches() {
     worker_caches_seeded = true;
 }
 
+// sanctuary (GitHub #17): why the GPU thread's pipeline lookup took the full path. A prepared draw
+// (selection done ahead by a worker) only costs a checksum and a map find.
+static std::atomic<u32> g_prep_hit, g_prep_none, g_prep_not_ready, g_prep_regs, g_prep_stage,
+    g_prep_userdata, g_prep_no_pipeline;
+
 void PipelineCache::ReportCompilerStats() {
+    {
+        const u32 hit = g_prep_hit.exchange(0), none = g_prep_none.exchange(0),
+                  not_ready = g_prep_not_ready.exchange(0), regs = g_prep_regs.exchange(0),
+                  stage = g_prep_stage.exchange(0), ud = g_prep_userdata.exchange(0),
+                  nopl = g_prep_no_pipeline.exchange(0);
+        const u32 total = hit + none + not_ready + regs + stage + ud + nopl;
+        if (total) {
+            std::printf("Prepared pipelines: %u lookups, %.0f%% prepared; misses: none %u, not "
+                        "ready %u, registers changed %u, program changed %u, user data changed "
+                        "%u, pipeline not built %u\n",
+                        total, 100.0 * hit / total, none, not_ready, regs, stage, ud, nopl);
+        }
+    }
     if (compiler) {
         std::printf("Compiler stats: capture queue %zu, compile queue %zu; queue waits: capture "
                     "%.1f ms, compile %.1f ms; pools retained %zu, reused %u\n",
@@ -775,8 +808,12 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
 }
 
 const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& prepared) {
-    if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready ||
-        prepared.reg_checksum != liverpool->gfx_reg_checksum) {
+    if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready) {
+        ++g_prep_not_ready;
+        return nullptr;
+    }
+    if (prepared.reg_checksum != liverpool->gfx_reg_checksum) {
+        ++g_prep_regs;
         return nullptr;
     }
     // Same registers; the stage programs and their flattened user data (which also covers
@@ -791,6 +828,7 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         }
         const auto params = AmdGpu::GetParams(*pgm);
         if (params.hash != stage.hash) {
+            ++g_prep_stage;
             return nullptr;
         }
         auto& info = const_cast<Program*>(stage.program)->info;
@@ -800,11 +838,17 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         if (info.pgm_base != stage.pgm_base || info.flattened_ud_buf.size() != stage.flat_size ||
             std::memcmp(info.flattened_ud_buf.data(), stage.flat,
                         stage.flat_size * sizeof(u32)) != 0) {
+            ++g_prep_userdata;
             return nullptr;
         }
     }
     const auto it = graphics_pipelines.find(prepared.key);
-    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
+    if (it == graphics_pipelines.end()) {
+        ++g_prep_no_pipeline;
+        return nullptr;
+    }
+    ++g_prep_hit;
+    return it->second.get();
 }
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
@@ -813,12 +857,15 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     PublishShaders();
     PublishGraphics();
     PumpWarmUp();
+    g_sanctuary_frame_draws.fetch_add(1, std::memory_order_relaxed);
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
             return pipeline;
         }
+    } else {
+        ++g_prep_none;
     }
     sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {

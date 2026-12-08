@@ -29,6 +29,12 @@ inline constexpr int OutputDefault = 1; ///< 1920x1080, the game's own size
 
 struct Values {
     std::atomic<int> upscaler{UpscalerOff}; ///< SanctuaryPort: experimental, off unless chosen
+    /// The user's choice, kept when a backend cannot run (DLSS without its DLLs, FSR 4 on an old
+    /// GPU) and `upscaler` is replaced: the overlay and the log name the fallback's reason.
+    std::atomic<int> requested_upscaler{UpscalerOff};
+    /// The backend that really runs (set by the renderer every frame): a DLSS or FSR 4 choice that
+    /// cannot run falls through to FSR 3.1, so this is what the picture is made with.
+    std::atomic<int> active_upscaler{UpscalerOff};
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
@@ -36,6 +42,10 @@ struct Values {
     std::atomic<bool> reactive{false};
     /// DW8XL: also jitter blended effects drawn on the scene depth (glows on characters).
     std::atomic<bool> jitter_effects{false};
+    /// DW8XL: also jitter the light volumes (#21): blended geometry drawn with the scene depth
+    /// into the lighting targets, whose lit/shadowed edge otherwise sits off the geometry's own
+    /// sub-pixel. SANCTUARY_JITTER_LIGHTS=1; off by default (start of run).
+    std::atomic<bool> jitter_lights{false};
     std::atomic<bool> object_motion{true};
     /// Experimental: FSR 3 frame generation (one interpolated frame before each real one).
     /// Read at start; needs temporal_aa=fsr3 and a display of at least twice the frame rate.
@@ -147,5 +157,7 @@ void Save();
 float PresetScale(int preset);
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
+/// The name shown to the user ("off", "FSR 3.1", "DLSS", ...), for the overlay and the log.
+const char* UpscalerDisplayName(int upscaler);
 
 } // namespace SanctuarySettings

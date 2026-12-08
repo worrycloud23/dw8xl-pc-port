@@ -45,6 +45,27 @@ inline u8 ForceDegammaMode() {
     return mode;
 }
 
+/// sanctuary: FORCE_DEGAMMA only affects Unorm images whose format has an sRGB variant (8-bit
+/// channels and BC1/2/3/7); the hardware ignores it for float/HDR formats. A T# that is already
+/// Srgb is decoded by the view format, so it never takes a second decode.
+inline bool ImageTakesForceDegamma(const AmdGpu::Image& image) {
+    if (image.GetNumberFmt() != AmdGpu::NumberFormat::Unorm) {
+        return false;
+    }
+    switch (image.GetDataFmt()) {
+    case AmdGpu::DataFormat::Format8:
+    case AmdGpu::DataFormat::Format8_8:
+    case AmdGpu::DataFormat::Format8_8_8_8:
+    case AmdGpu::DataFormat::FormatBc1:
+    case AmdGpu::DataFormat::FormatBc2:
+    case AmdGpu::DataFormat::FormatBc3:
+    case AmdGpu::DataFormat::FormatBc7:
+        return true;
+    default:
+        return false;
+    }
+}
+
 struct VsAttribSpecialization {
     u32 divisor{};
     AmdGpu::NumberClass num_class{};
@@ -81,6 +102,10 @@ struct ImageSpecialization {
     bool is_storage = false;
     bool is_cube = false;
     bool is_srgb = false;
+    // sanctuary (GitHub #20): whether a sampler's FORCE_DEGAMMA decodes this image (8-bit unorm
+    // formats only). Without it a variant compiled for an 8-bit texture, with the decode, was
+    // reused for an R16G16B16A16 float one: DW8XL's loading portraits were decoded twice.
+    bool degamma_format = false;
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
@@ -174,6 +199,7 @@ struct StageSpecialization {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
                          }
                          spec.num_conversion = sharp.GetNumberConversion();
+                         spec.degamma_format = ImageTakesForceDegamma(sharp);
                          spec.num_bindings = desc.NumBindings(*info);
                      });
         ForEachSharp(binding, fmasks, info->fmasks,

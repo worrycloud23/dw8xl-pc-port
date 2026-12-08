@@ -32,6 +32,7 @@ struct Entry {
     u32 draws{};
     u64 indices{};
     std::vector<u64> shaders; ///< vs/ps pairs (graphics) or cs (compute), first few
+    u64 last_shader{}; ///< hash of the shader drawn last (ps, or cs for a dispatch)
     std::vector<std::pair<Target, bool>> sampled; ///< textures (false) and storage images (true)
     std::string state; ///< census line of the first pipeline (vk_pass_census.h)
     std::string note;
@@ -228,6 +229,29 @@ std::string FrameCapture::LastResult() {
     return result;
 }
 
+bool FrameCapture::PassInfo(u32 index, u64* shader, bool* compute) {
+    if (state.load(std::memory_order_relaxed) != Recording || entries.empty()) {
+        return false;
+    }
+    if (index == ~0u) {
+        index = u32(entries.size() - 1);
+    }
+    if (index >= entries.size()) {
+        return false;
+    }
+    const Entry& e = entries[index];
+    *shader = e.last_shader;
+    *compute = e.compute;
+    return true;
+}
+
+u32 FrameCapture::CurrentPassIndex() {
+    if (state.load(std::memory_order_relaxed) != Recording || entries.empty()) {
+        return ~0u;
+    }
+    return u32(entries.size() - 1);
+}
+
 void FrameCapture::Poll() {}
 
 bool FrameCapture::IsDisplayBuffer(VAddr address) {
@@ -323,6 +347,7 @@ void FrameCapture::Draw(u64 vs_hash, u64 ps_hash, u32 num_indices, u32 num_insta
     auto& e = entries.back();
     ++e.draws;
     e.indices += u64(num_indices) * std::max(num_instances, 1u);
+    e.last_shader = ps_hash ? ps_hash : vs_hash;
     AddShader(e, vs_hash);
     AddShader(e, ps_hash);
     AddSampled(e);
@@ -352,8 +377,10 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
     if (!entries.empty() && entries.back().compute && !entries.back().shaders.empty() &&
         entries.back().shaders[0] == cs_hash) {
         ++entries.back().draws;
+        entries.back().last_shader = cs_hash;
     } else {
-        entries.push_back({.compute = true, .draws = 1, .shaders = {cs_hash}});
+        entries.push_back(
+            {.compute = true, .draws = 1, .shaders = {cs_hash}, .last_shader = cs_hash});
         entries.back().note = std::format("groups {}x{}x{}", x, y, z);
     }
     AddSampled(entries.back());

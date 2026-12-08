@@ -59,17 +59,18 @@ Other regions are untested and may need their own profile in [`scripts/game_prof
 ## Getting started
 
 The release is a self-contained folder; no Python, compiler or other dependency is needed.
-The launcher's interface is in Chinese; the labels are given below with a translation.
+The launcher follows the Windows display language (English or Chinese); switch it at the top right
+(**语言 / Language**).
 
 1. Run `DW8XL.exe` (the launcher).
-2. **游戏** (Game) tab: select your decrypted game folder, or use **解包本体 PKG…** (unpack base game PKG) with a fake PKG
-   made from your own console. **DLC 文件夹** (DLC folder) is optional: choose the `addcont` folder or the
-   `<TITLE_ID>` folder inside it (e.g. `CUSA00159`), and the line below shows how many DLC it found. The DLC must
-   already be unpacked — PKG files are encrypted — and each one is a subfolder named with its 16-character label.
-3. If the release has no runtime (`Runtime\bin` is empty), open **编译运行时** (Build runtime) and click
-   **编译并安装运行时** (build and install). The launcher downloads a portable MSYS2 toolchain (~1.5 GB, kept in
+2. **Game** tab: select your decrypted game folder, or use **Unpack game PKG…** with a fake PKG made from
+   your own console. **DLC folder (optional)**: choose the `addcont` folder or the `<TITLE_ID>` folder inside
+   it (e.g. `CUSA00159`), and the line below shows how many DLC it found. The DLC must already be
+   unpacked — PKG files are encrypted — and each one is a subfolder named with its 16-character label.
+3. If the release has no runtime (`Runtime\bin` is empty), open **Build runtime** and click
+   **Build and install the runtime**. The launcher downloads a portable MSYS2 toolchain (~1.5 GB, kept in
    `UserData\toolchain`, nothing is installed system-wide) and compiles the bundled source.
-4. Adjust settings and key bindings, then click **开始游戏** (Start game).
+4. Adjust settings on the **Display**, **Keyboard** and **Controller** tabs, then click **▶ Play**.
 
 Settings are stored in `UserData\dw8xl.ini`; the in-game menu edits the same file.
 

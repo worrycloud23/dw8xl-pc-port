@@ -479,7 +479,88 @@ ImageId TextureCache::MsaaAverage(ImageId source_id, u64 epoch) {
     return entry.copy;
 }
 
-void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8* data) {
+namespace {
+// sanctuary (GitHub #15): what the frame capture in progress found, for the one line printed when
+// it ends (TextureCache::DiagStatsSummary): how many targets were read, how many held NaN or Inf,
+// and where the first one was. Reset when a capture starts.
+struct DiagStatsTotals {
+    u64 targets{};
+    u64 bad_targets{};
+    u64 nan_texels{};
+    u64 inf_texels{};
+    bool have_first{};
+    bool first_nan{};
+    u32 first_pass{~0u};
+    u64 first_shader{};
+    bool first_compute{};
+    VAddr first_address{};
+    u32 first_width{};
+    u32 first_height{};
+} diag_totals;
+
+// "pass #7 ps 000000001a2b3c4d " for the stats line: which pass of the recorded frame wrote the
+// image, so a line in run.log is found directly in the pass list of user/captures/frame_*.txt.
+// Empty when the pass is not named (`pass` is ~0u) or no capture is recording.
+std::string DiagPassPrefix(u32 pass) {
+    u64 shader = 0;
+    bool compute = false;
+    if (pass == ~0u || !Vulkan::FrameCapture::PassInfo(pass, &shader, &compute)) {
+        return {};
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), "pass #%u %s %016llx ", pass, compute ? "cs" : "ps",
+                  static_cast<unsigned long long>(shader));
+    return text;
+}
+} // namespace
+
+void TextureCache::DiagStatsReset() {
+    diag_totals = {};
+}
+
+void TextureCache::DiagStatsSummary() {
+    const DiagStatsTotals t = diag_totals;
+    diag_totals = {};
+    // Only the statistics mode counts targets: the raw dumps of the launcher's diagnostic mode
+    // would otherwise read "no target read".
+    static const bool stats_only = [] {
+        const char* v = std::getenv("SANCTUARY_DIAG_STATS");
+        return v && *v == '1';
+    }();
+    if (!stats_only) {
+        return;
+    }
+    if (t.targets == 0) {
+        std::printf("Diag stats: no NaN/Inf (no target read: all depth or block-compressed)\n");
+        return;
+    }
+    if (!t.have_first) {
+        std::printf("Diag stats: no NaN/Inf (%llu targets read)\n",
+                    static_cast<unsigned long long>(t.targets));
+        return;
+    }
+    char at[128];
+    if (t.first_pass == ~0u) {
+        std::snprintf(at, sizeof(at), "an unnamed target %#llx %ux%u",
+                      static_cast<unsigned long long>(t.first_address), t.first_width,
+                      t.first_height);
+    } else {
+        std::snprintf(at, sizeof(at), "pass #%u (%s %016llx) %#llx %ux%u", t.first_pass,
+                      t.first_compute ? "cs" : "ps",
+                      static_cast<unsigned long long>(t.first_shader),
+                      static_cast<unsigned long long>(t.first_address), t.first_width,
+                      t.first_height);
+    }
+    std::printf("Diag stats: first %s at %s; %llu of %llu targets bad, nan %llu inf %llu texels\n",
+                t.first_nan ? "NaN" : "Inf", at,
+                static_cast<unsigned long long>(t.bad_targets),
+                static_cast<unsigned long long>(t.targets),
+                static_cast<unsigned long long>(t.nan_texels),
+                static_cast<unsigned long long>(t.inf_texels));
+}
+
+void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8* data, u32 pass) {
+    const std::string where = DiagPassPrefix(pass);
     const vk::Format format = image.info.pixel_format;
     u32 channels = 0;
     bool half = false;
@@ -510,7 +591,7 @@ void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8*
         channels = 4;
         break;
     default:
-        std::printf("Diag stats: %s %#llx %ux%u %s: format not read\n", tag,
+        std::printf("Diag stats: %s[%s] %#llx %ux%u %s: format not read\n", where.c_str(), tag,
                     static_cast<unsigned long long>(image.info.guest_address),
                     image.info.size.width, image.info.size.height,
                     vk::to_string(format).c_str());
@@ -567,16 +648,38 @@ void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8*
         }
     }
     const double count = double(width) * height;
-    std::printf("Diag stats: %s %#llx %ux%u %s: nan %llu inf %llu neg %llu huge %llu max %g mean "
+    // GitHub #15: remembered for the summary of the capture (first target holding NaN or Inf).
+    ++diag_totals.targets;
+    diag_totals.nan_texels += nans;
+    diag_totals.inf_texels += infs;
+    if (nans || infs) {
+        ++diag_totals.bad_targets;
+        if (!diag_totals.have_first) {
+            diag_totals.have_first = true;
+            diag_totals.first_nan = nans != 0;
+            diag_totals.first_pass = pass;
+            if (pass != ~0u) {
+                u64 shader = 0;
+                bool compute = false;
+                Vulkan::FrameCapture::PassInfo(pass, &shader, &compute);
+                diag_totals.first_shader = shader;
+                diag_totals.first_compute = compute;
+            }
+            diag_totals.first_address = image.info.guest_address;
+            diag_totals.first_width = width;
+            diag_totals.first_height = height;
+        }
+    }
+    std::printf("Diag stats: %s[%s] %#llx %ux%u %s: nan %llu inf %llu neg %llu huge %llu max %g mean "
                 "%.4f %.4f %.4f %.4f\n",
-                tag, static_cast<unsigned long long>(image.info.guest_address), width, height,
-                vk::to_string(format).c_str(), static_cast<unsigned long long>(nans),
-                static_cast<unsigned long long>(infs), static_cast<unsigned long long>(negatives),
-                static_cast<unsigned long long>(huge), max_value, sums[0] / count,
-                sums[1] / count, sums[2] / count, sums[3] / count);
+                where.c_str(), tag, static_cast<unsigned long long>(image.info.guest_address),
+                width, height, vk::to_string(format).c_str(),
+                static_cast<unsigned long long>(nans), static_cast<unsigned long long>(infs),
+                static_cast<unsigned long long>(negatives), static_cast<unsigned long long>(huge),
+                max_value, sums[0] / count, sums[1] / count, sums[2] / count, sums[3] / count);
 }
 
-void TextureCache::DiagDumpImage(ImageId image_id, const char* tag) {
+void TextureCache::DiagDumpImage(ImageId image_id, const char* tag, u32 pass) {
     Image& image = slot_images[image_id];
     // SANCTUARY_DIAG_ADDR=<hex>: only the image at that guest address (draws: first draw only).
     static const VAddr only = [] {
@@ -592,6 +695,18 @@ void TextureCache::DiagDumpImage(ImageId image_id, const char* tag) {
                     static_cast<unsigned long long>(image.info.guest_address),
                     image.info.size.width, image.info.size.height,
                     static_cast<int>(image.info.pixel_format));
+        return;
+    }
+    static const bool stats_only = [] {
+        const char* v = std::getenv("SANCTUARY_DIAG_STATS");
+        return v && *v == '1';
+    }();
+    if (stats_only && image.info.props.is_block) {
+        std::printf("Diag stats: %s[%s] %#llx %ux%u %s: block-compressed, not read\n",
+                    DiagPassPrefix(pass).c_str(), tag,
+                    static_cast<unsigned long long>(image.info.guest_address),
+                    image.info.size.width, image.info.size.height,
+                    vk::to_string(image.info.pixel_format).c_str());
         return;
     }
     // knack_pc: block-compressed images are written as their 4x4 blocks (bytes_per_pixel is then
@@ -613,16 +728,8 @@ void TextureCache::DiagDumpImage(ImageId image_id, const char* tag) {
     runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
     scheduler.Finish();
     download.Invalidate();
-    // sanctuary (GitHub #15): SANCTUARY_DIAG_STATS=1 prints a line per dumped target instead of
-    // writing it: the NaN, infinite and negative texels of float targets, and the channel means.
-    // A frame capture (F11) on a machine with the bug then shows in run.log which pass first
-    // writes bad values, without gigabytes of raw images to send.
-    static const bool stats_only = [] {
-        const char* v = std::getenv("SANCTUARY_DIAG_STATS");
-        return v && *v == '1';
-    }();
-    if (stats_only && !block) {
-        DiagPrintStats(image, tag, static_cast<const u8*>(download.mapped));
+    if (stats_only) {
+        DiagPrintStats(image, tag, static_cast<const u8*>(download.mapped), pass);
         return;
     }
     static int sequence = 0;

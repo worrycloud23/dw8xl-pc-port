@@ -46,6 +46,14 @@ public:
     static bool IsRecording() {
         return state.load(std::memory_order_relaxed) == Recording;
     }
+    /// GPU thread: the pass being recorded: its number in the pass list of the capture file (the
+    /// `#N` lines of frame_*.txt), `~0u` when no pass is open.
+    /// sanctuary (GitHub #15): a SANCTUARY_DIAG_STATS line names it, so a NaN in run.log is found in
+    /// the pass list without counting passes by hand.
+    static u32 CurrentPassIndex();
+    /// GPU thread: whether pass `index` (its `#N`, or `~0u` for the pass being recorded) was opened
+    /// and, if so, the hash of the shader that last drew in it (pixel shader, or `compute`).
+    static bool PassInfo(u32 index, u64* shader, bool* compute);
     /// GPU thread, at every draw/dispatch: starts or ends a recording at frame boundaries.
     static void Poll();
 

@@ -678,6 +678,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     Vulkan::FrameCapture::OnGpuFlip(); // sanctuary: frame boundary in the command stream
+    Vulkan::SanctuaryNoteGpuFlip();    // sanctuary (#20): light frames compile in place
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);

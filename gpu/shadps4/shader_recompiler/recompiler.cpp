@@ -91,8 +91,61 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
     return blocks;
 }
 
+// sanctuary (GitHub #15): SANCTUARY_DUMP_GCN=1 prints one line per shader that uses an instruction
+// whose PS4 semantics differ from a plain IEEE translation (legacy multiply, clamp/legacy
+// transcendentals, the half-float pack, the trinary min/max). An AMD report of the scene color's
+// Inf names the pixel shaders of the pass; this says which of them can produce Inf at all. Shaders
+// without one print nothing.
+static void DumpGcnHistogram(const IR::Program& program) {
+    using namespace Gcn;
+    static const bool enabled = [] {
+        const char* v = std::getenv("SANCTUARY_DUMP_GCN");
+        return v && *v == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Op {
+        Opcode opcode;
+        const char* name;
+    };
+    static constexpr std::array ops{
+        Op{Opcode::V_MUL_LEGACY_F32, "mul_legacy"},   Op{Opcode::V_MAC_LEGACY_F32, "mac_legacy"},
+        Op{Opcode::V_MAD_LEGACY_F32, "mad_legacy"},   Op{Opcode::V_MIN_LEGACY_F32, "min_legacy"},
+        Op{Opcode::V_MAX_LEGACY_F32, "max_legacy"},   Op{Opcode::V_RCP_LEGACY_F32, "rcp_legacy"},
+        Op{Opcode::V_RCP_CLAMP_F32, "rcp_clamp"},     Op{Opcode::V_RCP_IFLAG_F32, "rcp_iflag"},
+        Op{Opcode::V_RSQ_CLAMP_F32, "rsq_clamp"},     Op{Opcode::V_RSQ_LEGACY_F32, "rsq_legacy"},
+        Op{Opcode::V_LOG_CLAMP_F32, "log_clamp"},     Op{Opcode::V_LOG_F32, "log"},
+        Op{Opcode::V_EXP_F32, "exp"},                 Op{Opcode::V_CVT_PKRTZ_F16_F32, "pkrtz"},
+        Op{Opcode::V_CVT_F16_F32, "cvt_f16"},         Op{Opcode::V_MAX3_F32, "max3"},
+        Op{Opcode::V_MIN3_F32, "min3"},               Op{Opcode::V_MED3_F32, "med3"},
+    };
+    std::array<u32, ops.size()> counts{};
+    u32 hits = 0;
+    for (const auto& inst : program.ins_list) {
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (inst.opcode == ops[i].opcode) {
+                ++counts[i];
+                ++hits;
+            }
+        }
+    }
+    if (hits == 0) {
+        return;
+    }
+    std::string line = fmt::format("GCN {} {:#018x}: {} of {} instructions", program.info.hw_stage,
+                                   program.info.pgm_hash, hits, program.ins_list.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (counts[i]) {
+            line += fmt::format(", {} {}", ops[i].name, counts[i]);
+        }
+    }
+    std::printf("%s\n", line.c_str());
+}
+
 void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                           RuntimeInfo& runtime_info, const Profile& profile) {
+    DumpGcnHistogram(program);
     Gcn::Translator translator{program.info, runtime_info, profile};
     for (auto& block : cfg) {
         const u32 start = block.begin_index;

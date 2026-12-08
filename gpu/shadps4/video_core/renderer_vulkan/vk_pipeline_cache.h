@@ -90,6 +90,9 @@ union Regs;
 
 namespace Vulkan {
 
+// sanctuary (GitHub #20): frame boundary for the light-frame rule in PipelineCache::AsyncCompilation.
+void SanctuaryNoteGpuFlip();
+
 /// sanctuary: state of one graphics/compute pipeline selection. The GPU thread owns one
 /// (PipelineCache::sel); draw-preparation workers use their own with their register copies.
 struct PipelineSelection {

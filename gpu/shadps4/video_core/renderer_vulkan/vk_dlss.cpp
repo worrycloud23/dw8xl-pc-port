@@ -40,6 +40,19 @@ std::filesystem::path ExecutableDirectory() {
     return std::filesystem::path{path}.parent_path();
 }
 
+/// A path as UTF-8 for the log (the narrow conversion may throw on an odd file name).
+std::string Utf8(const std::filesystem::path& path) {
+    const std::wstring wide = path.wstring();
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), nullptr, 0,
+                                         nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string text(size_t(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), text.data(), size, nullptr, nullptr);
+    return text;
+}
+
 void BridgeLog(int warning, const char* message) {
     std::printf("DLSS: %s%s\n", warning ? "warning: " : "", message);
 }
@@ -88,11 +101,19 @@ Dlss* Dlss::Get() {
     static Dlss* const dlss = []() -> Dlss* {
         const char* setting = std::getenv("SANCTUARY_DLSS");
         if (setting && setting[0] == '0') {
+            std::printf("DLSS: off (SANCTUARY_DLSS=0)\n");
             return nullptr;
         }
         const auto directory = ExecutableDirectory();
-        if (!std::filesystem::is_regular_file(directory / BridgeName) ||
-            !std::filesystem::is_regular_file(directory / NgxName)) {
+        const bool bridge = std::filesystem::is_regular_file(directory / BridgeName);
+        const bool ngx = std::filesystem::is_regular_file(directory / NgxName);
+        if (!bridge || !ngx) {
+            // Both DLLs go beside dw8xl-runtime.exe (Runtime\bin), not in the launcher's folder.
+            std::printf("DLSS: %s%s not found in %s\n", bridge ? "" : "sanctuary_dlss.dll",
+                        !bridge && !ngx ? " and nvngx_dlss.dll"
+                                        : !ngx         ? "nvngx_dlss.dll"
+                                                       : "",
+                        Utf8(directory).c_str());
             return nullptr;
         }
         auto* created = new Dlss;

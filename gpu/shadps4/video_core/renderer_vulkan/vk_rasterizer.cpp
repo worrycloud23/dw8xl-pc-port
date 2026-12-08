@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -338,7 +341,66 @@ float Rasterizer::Dw8DepthOffset() {
     return regs.viewport_control.zoffset_enable ? regs.viewports[0].zoffset : 0.0f;
 }
 
-bool Rasterizer::Dw8Jittered() {
+/// sanctuary (#21 bisect): a comma separated list of 16-digit shader hashes in `variable`.
+static std::vector<u64> HashList(const char* variable) {
+    std::vector<u64> out;
+    if (const char* v = std::getenv(variable)) {
+        for (const char* p = v; *p;) {
+            char* end = nullptr;
+            const u64 hash = std::strtoull(p, &end, 16);
+            if (end == p) {
+                break; // not a number: stop rather than loop
+            }
+            if (hash != 0) {
+                out.push_back(hash);
+            }
+            p = *end == ',' ? end + 1 : end;
+        }
+        if (!out.empty()) {
+            std::printf("DW8XL (#21): %s keeps %zu shader(s) off the jitter\n", variable,
+                        out.size());
+        }
+    }
+    return out;
+}
+
+static const std::vector<u64>& NoJitterPs() {
+    static const std::vector<u64> list = HashList("SANCTUARY_NO_JITTER_PS");
+    return list;
+}
+
+static const std::vector<u64>& NoJitterVs() {
+    static const std::vector<u64> list = HashList("SANCTUARY_NO_JITTER_VS");
+    return list;
+}
+
+bool Rasterizer::Dw8Jittered(const GraphicsPipeline* pipeline) {
+    // sanctuary (#21 bisect): SANCTUARY_NO_JITTER_PS=<ps,...> / SANCTUARY_NO_JITTER_VS=<vs,...>
+    // exclude a shader from the sub-pixel jitter without a rebuild, to find the pass whose jitter
+    // makes the ground shadow edge flicker: bisect by pass (each pass has its own vertex shader),
+    // then by draw. Checked first: it has to override even the G-buffer rule.
+    if (pipeline && (!NoJitterPs().empty() || !NoJitterVs().empty())) {
+        const auto stages = pipeline->GetStages();
+        const Shader::Info* ps = stages[u32(Shader::SwStage::Fragment)];
+        const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+        const auto listed = [](const std::vector<u64>& list, const Shader::Info* stage) {
+            return stage && std::find(list.begin(), list.end(), stage->pgm_hash) != list.end();
+        };
+        const bool ps_off = listed(NoJitterPs(), ps);
+        if (ps_off || listed(NoJitterVs(), vs)) {
+            const std::pair<u64, u64> pair{ps ? ps->pgm_hash : 0, vs ? vs->pgm_hash : 0};
+            if (no_jitter_logged.size() < 24 &&
+                std::find(no_jitter_logged.begin(), no_jitter_logged.end(), pair) ==
+                    no_jitter_logged.end()) {
+                no_jitter_logged.push_back(pair);
+                std::printf("DW8XL (#21): no jitter for ps %016llx vs %016llx%s\n",
+                            static_cast<unsigned long long>(pair.first),
+                            static_cast<unsigned long long>(pair.second),
+                            ps_off ? " (pixel shader listed)" : " (vertex shader listed)");
+            }
+            return false;
+        }
+    }
     // DW8XL: geometry that writes the scene depth or is opaque (G-buffer, material pass, the
     // second geometry layer) is jittered; blended effects without depth writes are not: they
     // have no motion of their own and their edges crawled when jittered.
@@ -347,6 +409,20 @@ bool Rasterizer::Dw8Jittered() {
     }
     const auto& regs = Regs();
     const bool blended = regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass;
+    if (blended && !regs.depth_control.depth_write_enable) {
+        // sanctuary (#21): the light volume. Blended geometry drawn with the scene depth into the
+        // lighting targets (2 RGBA16F, not the scene color), one pass per light: its silhouette is
+        // depth tested against the jittered scene depth. Left unjittered it puts the edge between
+        // lit and shadowed ground on a different sub-pixel than the geometry that casts it, and
+        // the upscaler cannot accumulate that edge: it flickered on the ground. The scene color
+        // (blended effects drawn on the finished frame) keeps the old rule.
+        // Off by default: SANCTUARY_JITTER_LIGHTS=1 turns it on.
+        if (SanctuarySettings::Get().jitter_lights.load(std::memory_order_relaxed) &&
+            (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) &&
+            cb_descs[0].first && cb_descs[0].first != upscaler->SceneColor()) {
+            return true;
+        }
+    }
     return regs.depth_control.depth_write_enable || !blended ||
            SanctuarySettings::Get().jitter_effects.load(std::memory_order_relaxed);
 }
@@ -394,6 +470,49 @@ void Rasterizer::NoteDisplayDraw(u64 vs_hash) {
     }
 }
 
+static const std::vector<u64>& WatchedTargets() {
+    static const std::vector<u64> watched = [] {
+        std::vector<u64> list;
+        if (const char* v = std::getenv("SANCTUARY_LOG_TARGETS")) {
+            for (const char* c = v; *c;) {
+                char* end = nullptr;
+                const u64 a = std::strtoull(c, &end, 16);
+                if (end == c) {
+                    ++c;
+                    continue;
+                }
+                list.push_back(a);
+                c = end;
+            }
+            std::printf("DW8XL (#20): logging draws into %zu target(s)\n", list.size());
+        }
+        return list;
+    }();
+    return watched;
+}
+
+// sanctuary (GitHub #20): with SANCTUARY_LOG_TARGETS, the images a draw into a watched target
+// samples (one line per target/image pair, capped).
+static void LogWatchedSample(const AmdGpu::Regs& regs, const VideoCore::ImageInfo& info,
+                             vk::Format view_format) {
+    const auto& watched = WatchedTargets();
+    if (watched.empty() || !regs.color_buffers[0] ||
+        std::find(watched.begin(), watched.end(), regs.color_buffers[0].Address()) ==
+            watched.end()) {
+        return;
+    }
+    static std::vector<std::pair<u64, u64>> seen;
+    const std::pair<u64, u64> key{regs.color_buffers[0].Address(), info.guest_address};
+    if (seen.size() >= 64 || std::find(seen.begin(), seen.end(), key) != seen.end()) {
+        return;
+    }
+    seen.push_back(key);
+    std::printf("DW8XL (#20): target %llx samples %llx %s (view %s) %ux%u mips %u\n",
+                (unsigned long long)key.first, (unsigned long long)key.second,
+                vk::to_string(info.pixel_format).c_str(), vk::to_string(view_format).c_str(),
+                info.size.width, info.size.height, info.resources.levels);
+}
+
 void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
@@ -419,6 +538,56 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             col_buf, hint));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+    }
+
+    // sanctuary (GitHub #20): SANCTUARY_LOG_TARGETS=<hex addr,...> logs every distinct draw
+    // (shaders, blend, format) into those colour targets, with the time since start, to find the
+    // pass that renders the dark loading portrait. Capped at 200 lines.
+    {
+        const std::vector<u64>& watched = WatchedTargets();
+        static std::vector<std::array<u64, 4>> seen;
+        static const auto start = std::chrono::steady_clock::now();
+        if (!watched.empty() && seen.size() < 200) {
+            for (u32 cb = 0; cb < u32(std::size(regs.color_buffers)); ++cb) {
+                const auto& col = regs.color_buffers[cb];
+                if (!col || std::find(watched.begin(), watched.end(), col.Address()) ==
+                                watched.end()) {
+                    continue;
+                }
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                const u64 vh = vs ? vs->pgm_hash : 0;
+                const u64 ph = ps ? ps->pgm_hash : 0;
+                u32 blend = 0;
+                std::memcpy(&blend, &regs.blend_control[cb], sizeof(blend));
+                const std::array<u64, 4> key{col.Address() ^ cb, vh, ph,
+                                             blend | (u64(regs.color_target_mask.raw) << 32)};
+                if (std::find(seen.begin(), seen.end(), key) != seen.end()) {
+                    break;
+                }
+                seen.push_back(key);
+                const double t = std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - start).count();
+                std::printf("DW8XL (#20): t=%.2f target %llx mrt%u fmt %u/%u vs %016llx ps "
+                            "%016llx blend %08x (en %u src %u dst %u func %u) mask %08x "
+                            "bypass %u indices %u zwrite %u exp %u alpha %u %u/%u/%u\n",
+                            t, (unsigned long long)col.Address(), cb,
+                            u32(col.GetDataFmt()), u32(col.GetNumberFmt()),
+                            (unsigned long long)vh, (unsigned long long)ph, blend,
+                            u32(regs.blend_control[cb].enable),
+                            u32(regs.blend_control[cb].color_src_factor),
+                            u32(regs.blend_control[cb].color_dst_factor),
+                            u32(regs.blend_control[cb].color_func), regs.color_target_mask.raw,
+                            u32(col.info.blend_bypass), regs.num_indices,
+                            u32(regs.depth_control.depth_write_enable),
+                            u32(pipeline->GetGraphicsKey().color_buffers[cb].export_format),
+                            u32(regs.blend_control[cb].separate_alpha_blend),
+                            u32(regs.blend_control[cb].alpha_src_factor),
+                            u32(regs.blend_control[cb].alpha_dst_factor),
+                            u32(regs.blend_control[cb].alpha_func));
+                break;
+            }
+        }
     }
 
     if (frame_generation->Enabled()) {
@@ -502,8 +671,11 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         }
     }
     // sanctuary: scene color: a full-size RGBA16F target drawn with the scene depth.
-    if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
-        cb_descs[0].first && std::popcount(key.mrt_mask) <= 2) {
+    // GitHub #15: followed without an upscaler as well when the scene-color clean-up is on (its
+    // calls that need a running upscaler check Active() themselves).
+    if ((upscaler->Enabled() || upscaler->SanitizeOn()) && db_desc.first &&
+        db_desc.first == camera_motion->Depth() && cb_descs[0].first &&
+        std::popcount(key.mrt_mask) <= 2) {
         const auto& color = texture_cache.GetImage(cb_descs[0].first);
         const auto& depth = texture_cache.GetImage(db_desc.first);
         // DW8XL: the material pass (one target); not its 2-target pass with the same depth
@@ -1300,12 +1472,27 @@ void Rasterizer::MaybeSplitSubmission() {
 }
 
 void Rasterizer::DiagPassBoundary(bool force) {
+    // sanctuary (GitHub #15): SANCTUARY_DIAG_STATS=1 alone (no launcher "diagnostic mode") follows
+    // the passes too: it prints a line per target instead of writing it (TextureCache).
     static const bool enabled = [] {
-        const char* env = std::getenv("SANCTUARY_DIAG_IMAGES");
-        return env && *env == '1';
+        const char* images = std::getenv("SANCTUARY_DIAG_IMAGES");
+        const char* stats = std::getenv("SANCTUARY_DIAG_STATS");
+        return (images && *images == '1') || (stats && *stats == '1');
     }();
     if (!enabled) {
         return;
+    }
+    // GitHub #15: a capture starts and ends inside BeginPass, not here: the totals of the capture in
+    // progress are cleared on the first call after it starts and printed (one line, with the pass
+    // the first NaN appeared in) on the first call after it ends.
+    static bool was_recording = false;
+    if (const bool recording = FrameCapture::IsRecording(); recording != was_recording) {
+        was_recording = recording;
+        if (recording) {
+            texture_cache.DiagStatsReset();
+        } else {
+            texture_cache.DiagStatsSummary();
+        }
     }
     const auto& regs = Regs();
     std::array<VAddr, 8> addresses{};
@@ -1322,10 +1509,11 @@ void Rasterizer::DiagPassBoundary(bool force) {
         std::snprintf(tag, sizeof(tag), "p%03u", diag_pass++);
         const auto targets = diag_targets;
         for (const auto image_id : targets) {
-            texture_cache.DiagDumpImage(image_id, tag);
+            texture_cache.DiagDumpImage(image_id, tag, diag_entry);
         }
     }
     diag_targets.clear();
+    diag_entry = ~0u;
     diag_addresses = force ? std::array<VAddr, 8>{} : addresses;
 }
 
@@ -1343,6 +1531,19 @@ u64 Rasterizer::FeedbackEpoch() {
         ++feedback_epoch;
     }
     return feedback_epoch;
+}
+
+/// sanctuary (GitHub #15): the draw that starts DW8XL's post chain (a target smaller than the
+/// scene, no depth) is where the scene color is complete: the AMD scene-color clean-up goes here,
+/// before the bloom downscale reads it. Runs whatever the upscaler's setting is.
+void Rasterizer::MaybeSanitizeScene() {
+    if (!upscaler->SanitizeOn() || !Dw8Layout() || !cb_descs[0].first || db_desc.first) {
+        return;
+    }
+    const auto& target = texture_cache.GetImage(cb_descs[0].first);
+    if (target.info.size.width < 1920 && target.info.size.height < 1080) {
+        upscaler->SanitizeScene();
+    }
 }
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
@@ -1412,6 +1613,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     CpuProfile::Mark(CpuProfile::RenderState);
     // DW8XL: the post chain starts with a draw into a target smaller than the scene (the
     // 480x270 downsample of the scene color): the scene, transparents included, is complete.
+    MaybeSanitizeScene();
     if (Dw8Layout() && upscaler->Enabled() && cb_descs[0].first && !db_desc.first) {
         const auto& target = texture_cache.GetImage(cb_descs[0].first);
         if (target.info.size.width < 1920 && target.info.size.height < 1080) {
@@ -1445,8 +1647,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // SANCTUARY_DIAG_ADDR only that image, first draw only (TextureCache::DiagDumpImage).
     if (FrameCapture::IsRecording()) {
         static const bool diag = [] {
-            const char* env = std::getenv("SANCTUARY_DIAG_IMAGES");
-            return env && *env == '1';
+            const char* images = std::getenv("SANCTUARY_DIAG_IMAGES");
+            const char* stats = std::getenv("SANCTUARY_DIAG_STATS");
+            return (images && *images == '1') || (stats && *stats == '1');
         }();
         static const u32 max_dumps = std::getenv("SANCTUARY_DIAG_ADDR") ? 1u : 3u;
         static u64 frame = ~u64(0);
@@ -1589,7 +1792,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (upscaler->Enabled() && db_desc.first &&
         (db_desc.first == camera_motion->Depth() ||
          db_desc.first == camera_motion->GeometryDepth()) &&
-        (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) && Dw8Jittered()) {
+        (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) && Dw8Jittered(pipeline)) {
         draw_jitter = upscaler->Jitter();
     }
     // sanctuary: a stream-out pass without a pixel shader (DW8XL's fire simulation) only writes
@@ -1855,6 +2058,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     PrepareRenderState(pipeline);
     // DW8XL: the post chain starts with a draw into a target smaller than the scene (the
     // 480x270 downsample of the scene color): the scene, transparents included, is complete.
+    MaybeSanitizeScene();
     if (Dw8Layout() && upscaler->Enabled() && cb_descs[0].first && !db_desc.first) {
         const auto& target = texture_cache.GetImage(cb_descs[0].first);
         if (target.info.size.width < 1920 && target.info.size.height < 1080) {
@@ -1903,7 +2107,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first &&
         (db_desc.first == camera_motion->Depth() ||
-         db_desc.first == camera_motion->GeometryDepth()) && Dw8Jittered()) {
+         db_desc.first == camera_motion->GeometryDepth()) && Dw8Jittered(pipeline)) {
         draw_jitter = upscaler->Jitter();
     }
     UpdateDynamicState(pipeline, is_indexed);
@@ -2077,15 +2281,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // sanctuary diagnostics: SANCTUARY_DIAG_IMAGES=1 writes the images a dispatch read and wrote, after
     // it, while a frame capture records (SANCTUARY_CAPTURE_TRIGGER).
     static const bool diag_images = [] {
-        const char* env = std::getenv("SANCTUARY_DIAG_IMAGES");
-        return env && *env == '1';
+        const char* images = std::getenv("SANCTUARY_DIAG_IMAGES");
+        const char* stats = std::getenv("SANCTUARY_DIAG_STATS");
+        return (images && *images == '1') || (stats && *stats == '1');
     }();
     if (diag_images && FrameCapture::IsRecording()) {
         char tag[32];
         std::snprintf(tag, sizeof(tag), "cs%08x", static_cast<u32>(cs.pgm_hash));
         const auto images = bound_images;
+        const u32 diag_pass_index = FrameCapture::CurrentPassIndex();
         for (const auto image_id : images) {
-            texture_cache.DiagDumpImage(image_id, tag);
+            texture_cache.DiagDumpImage(image_id, tag, diag_pass_index);
         }
     }
 
@@ -3431,6 +3637,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(image.info, is_storage, image_view.info.format);
             }
+            if (!is_storage) {
+                LogWatchedSample(Regs(), image.info, image_view.info.format);
+            }
 
             vk::ImageView view = *image_view.image_view;
             vk::ImageLayout layout = image.backing->state.layout;
@@ -4083,6 +4292,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 diag_targets.push_back(cb_descs[cb].first);
             }
         }
+        diag_entry = FrameCapture::CurrentPassIndex();
     }
     // sanctuary: object motion vector attachment of G-buffer pipelines.
     if (key.motion_vectors) {

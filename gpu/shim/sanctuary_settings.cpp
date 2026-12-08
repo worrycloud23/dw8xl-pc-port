@@ -62,6 +62,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     // read: only a choice made with this key turns FSR 3 on.
     if (key == "temporal_aa") {
         v.upscaler = value == "fsr3" ? UpscalerFsr3 : value == "dlss" ? UpscalerDlss : UpscalerOff;
+        v.requested_upscaler = v.upscaler.load();
     } else if (key == "upscaler") {
         // ignored (see temporal_aa)
     } else if (key == "preset") {
@@ -76,6 +77,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.reactive = i != 0;
     } else if (key == "jitter_effects") {
         v.jitter_effects = i != 0;
+    } else if (key == "jitter_lights") {
+        v.jitter_lights = i != 0;
     } else if (key == "object_motion") {
         v.object_motion = i != 0;
     } else if (key == "frame_generation") {
@@ -191,6 +194,7 @@ void Load() {
         for (int u = 0; u < UpscalerCount; ++u) {
             if (std::strcmp(env, UpscalerName(u)) == 0) v.upscaler = u;
         }
+        v.requested_upscaler = v.upscaler.load();
     }
     const std::pair<const char*, const char*> env_keys[] = {
         {"SANCTUARY_FSR_SHARPNESS", "sharpness"},        {"SANCTUARY_JITTER", "jitter"},
@@ -198,6 +202,7 @@ void Load() {
         {"SANCTUARY_REACTIVE_THRESHOLD", "reactive_threshold"}, {"SANCTUARY_REACTIVE_MAX", "reactive_max"},
         {"SANCTUARY_UPSCALE_PRESET", "preset"},            {"SANCTUARY_OBJECT_MOTION", "object_motion"},
         {"SANCTUARY_FRAME_GENERATION", "frame_generation"},
+        {"SANCTUARY_JITTER_LIGHTS", "jitter_lights"},
         {"SANCTUARY_ASYNC_SHADERS", "async_shaders"},      {"SANCTUARY_DEFERRED_READBACK", "deferred_readback"},
         {"SANCTUARY_STALE_READBACK", "stale_readback"},     {"SANCTUARY_FSR1", "fsr1"},
         {"SANCTUARY_RCAS", "rcas"},                        {"SANCTUARY_FRAMES_AHEAD", "frames_queued"},
@@ -395,6 +400,12 @@ const char* PresetName(int preset) {
 
 const char* UpscalerName(int upscaler) {
     static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss"};
+    return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
+}
+
+const char* UpscalerDisplayName(int upscaler) {
+    static constexpr const char* names[UpscalerCount] = {"off", "FSR 3.1", "FSR 4", "FSR 4.1.1",
+                                                         "TAA", "DLSS"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
 }
 

@@ -383,7 +383,10 @@ private:
     u32 display_draws = 0;                 ///< draws into this frame's display buffer
     VideoCore::ImageId display_image{};    ///< its image at the display copy
     /// sanctuary: whether this draw takes the upscaler's jitter (DW8XL: the opaque scene only).
-    bool Dw8Jittered();
+    /// `pipeline`: its pixel and vertex shaders, for the SANCTUARY_NO_JITTER_PS/_VS bisect lists.
+    bool Dw8Jittered(const GraphicsPipeline* pipeline);
+    /// sanctuary (#21 bisect): the shader pairs already reported as kept off the jitter.
+    std::vector<std::pair<u64, u64>> no_jitter_logged;
     /// sanctuary: DW8XL: the viewport's depth mapping of the current draw.
     float Dw8DepthScale();
     float Dw8DepthOffset();
@@ -418,10 +421,16 @@ private:
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
     /// sanctuary diagnostics (SANCTUARY_DIAG_IMAGES=1, draw pipe off): while a frame capture records, the
     /// color targets of a pass are written to files when the next pass or dispatch begins.
+    /// sanctuary (GitHub #15): cleans the scene color of Inf/NaN/negative texels at the draw that
+    /// starts DW8XL's post chain, before its bloom downscale reads it (no-op when off).
+    void MaybeSanitizeScene();
     void DiagPassBoundary(bool force);
     std::array<VAddr, 8> diag_addresses{};
     boost::container::static_vector<VideoCore::ImageId, 8> diag_targets;
     u32 diag_pass{};
+    /// GitHub #15: the pass these targets belong to, in the capture's pass list (so a
+    /// SANCTUARY_DIAG_STATS line names the pass instead of counting it by hand).
+    u32 diag_entry{~0u};
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;
         u64 offset;

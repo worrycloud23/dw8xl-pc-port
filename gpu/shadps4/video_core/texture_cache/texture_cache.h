@@ -262,10 +262,16 @@ public:
     }
     /// sanctuary diagnostics: writes level 0 of a color image to SANCTUARY_DIAG_DIR as raw pixels
     /// (<seq>_<tag>_<address>_<w>x<h>_p<pitch>_b<bytes per pixel>_f<vk format>.raw). Waits for
-    /// the GPU.
-    void DiagDumpImage(ImageId image_id, const char* tag);
+    /// the GPU. `pass` names the pass of the frame capture whose target (or input) it is, for the
+    /// SANCTUARY_DIAG_STATS line (<~0u>: unnamed).
+    void DiagDumpImage(ImageId image_id, const char* tag, u32 pass = ~0u);
     /// sanctuary: SANCTUARY_DIAG_STATS: one line of texel statistics instead of a dump.
-    void DiagPrintStats(const Image& image, const char* tag, const u8* data);
+    void DiagPrintStats(const Image& image, const char* tag, const u8* data, u32 pass = ~0u);
+    /// sanctuary (GitHub #15): the SANCTUARY_DIAG_STATS totals of the frame capture in progress.
+    /// Reset when a capture starts, printed as one line when it ends (the pass number in that line
+    /// is the `#N` index of user/captures/frame_*.txt).
+    static void DiagStatsReset();
+    static void DiagStatsSummary();
 
     /// knack_pc: a copy of `target` to sample while it is a bound render target. On the PS4 the
     /// texture units do not see the color block's writes until they are flushed, so a shader
