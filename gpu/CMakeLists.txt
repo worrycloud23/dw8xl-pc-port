@@ -398,6 +398,9 @@ target_link_libraries(depth-stencil-state-test PRIVATE Vulkan::Headers fmt::fmt 
 add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(ui-composition-test PRIVATE ..)
+add_executable(scene-geometry-test EXCLUDE_FROM_ALL ../tests/test_scene_geometry.cpp)
+target_compile_options(scene-geometry-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(scene-geometry-test PRIVATE ..)
 
 add_executable(scene-resolution-test EXCLUDE_FROM_ALL ../tests/test_scene_resolution.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(scene-resolution-test PRIVATE shim shadps4 third_party/gcn/include)

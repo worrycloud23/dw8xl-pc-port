@@ -15,29 +15,48 @@ class Instance;
 class Runtime;
 class Scheduler;
 
-// Reduced raster targets, with native-size images retained for unmodified guest compute,
-// integer texture loads, copies and CPU readbacks. All native access passes Runtime::Transit.
+// Raster-size proxies of the guest's scene targets (SceneResolution::Geometry), with the
+// guest-size images retained for unmodified guest compute, integer texture loads, copies and
+// CPU readbacks. All native access passes Runtime::Transit.
 class SceneTargets {
 public:
     SceneTargets(const Instance&, Scheduler&, Runtime&, VideoCore::TextureCache&);
     using Lookup = std::function<VideoCore::Image*(VideoCore::ImageId, u64)>;
-    SceneTargets(const Instance&, Scheduler&, Runtime&, Lookup);
+    /// `guest`: the guest frame size (SceneResolution::GuestFromEnvironment in the game).
+    SceneTargets(const Instance&, Scheduler&, Runtime&, Lookup,
+                 SceneResolution::Size guest = SceneResolution::GuestFromEnvironment());
     ~SceneTargets();
-    bool SetSize(SceneResolution::Size);
-    SceneResolution::Size Size() const { return size; }
-    bool Reduced() const { return size != SceneResolution::Size{}; }
-    /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
-    /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
+    /// Sets the raster sizes (SceneResolution::RasterSize) of the scene stage and of the post
+    /// stage (docs/RESOLUTION.md); proxies are recreated when they change.
+    bool SetSize(SceneResolution::Size scene, SceneResolution::Size post);
+    bool SetSize(SceneResolution::Size raster) { return SetSize(raster, raster); }
+    /// The frame's stages. The scene is drawn at the scene raster (a preset's render size); from
+    /// the upscaler's pass before the post chain on (EnterPost), the post chain, the display
+    /// buffer and the HUD at the post raster (the output's). One stage when both are the same.
+    void EnterScene() { SetStage(false); }
+    void EnterPost() { SetStage(true); }
+    [[nodiscard]] bool InPost() const { return post_stage; }
+    /// The raster size of the current stage: of the proxies of guest-size targets.
+    SceneResolution::Size Size() const { return Geometry().raster; }
+    /// The current stage's geometry (the scene stage's for a post stage at the guest size).
+    const SceneResolution::Geometry& Geometry() const { return stages[Index()]; }
+    /// The post stage's geometry (the upscaler's output size).
+    const SceneResolution::Geometry& PostGeometry() const { return stages[1]; }
+    /// Guest-size targets are drawn into proxies (the raster size differs from the guest's).
+    bool Redirected() const { return Geometry().Redirected(); }
+    /// A proxy can stand in for the image: a guest-size scene target or, scaled by the same
+    /// factor, a half-size one (toggle SceneHalfRes).
     bool Eligible(const VideoCore::Image&) const;
-    /// Eligible at the full scene size (1920x1080): the upscaler's inputs, the scene start.
+    /// Eligible at the guest frame size: the upscaler's inputs, the scene start.
     bool EligibleScene(const VideoCore::Image&) const;
-    /// The proxy size of an eligible image: the scene size divided like the native size.
+    /// The proxy size of an eligible image: the raster size divided like the guest size.
     SceneResolution::Size ProxySize(const VideoCore::Image&, u32 level = 0) const;
     struct Target {
         vk::Image image;
         vk::ImageView view;
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
+        vk::Extent2D extent{}; ///< of the proxy
     };
     /// `feedback`: the draw also samples this proxy (FeedbackProxy): keep the feedback layout.
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
@@ -54,6 +73,14 @@ public:
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
+    /// The post stage's proxy of a guest-size image for a compute write (the upscaler's result
+    /// into the scene color), current and in the general layout; the scene stage's proxy is out
+    /// of date after it.
+    Target PostWrite(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
+    /// The proxy holding the newest content of a display buffer, when it is larger than the
+    /// guest image (the presenter shows it instead), else nullopt.
+    std::optional<Target> DisplayProxy(const VideoCore::Image& image,
+                                       const VideoCore::ImageViewInfo& info);
     void NativeAccess(VideoCore::Image&, vk::AccessFlags2);
     /// The proxy of `image` for sampling when it holds the current content (else nullopt: the
     /// native image is current). Transitions only after other use (attachment, copy).
@@ -66,7 +93,8 @@ public:
     /// SampleProxy for a view obtained before (valid while Generation() is unchanged): the
     /// layout to sample it in.
     vk::ImageLayout PrepareSample(const VideoCore::Image& image, u32 level = 0);
-    /// Changes when proxies and their views are destroyed (SetSize).
+    /// Changes when proxies and their views are destroyed (SetSize) and when the stage changes
+    /// the proxies guest images stand for (views obtained before belong to the other stage).
     [[nodiscard]] u64 Generation() const noexcept {
         return generation;
     }
@@ -81,17 +109,40 @@ private:
         VideoCore::ImageId source{};
         u64 uid = 0;
         u32 level = 0; ///< mip level of the native image this proxy stands for
+        u32 stage = 0; ///< index into `stages`
         VideoCore::UniqueImage image;
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         SceneResolution::Coherence state;
     };
-    static constexpr u64 Key(u64 uid, u32 level) {
-        return uid << 4 | level;
+    static constexpr u64 Key(u64 uid, u32 level, u32 stage) {
+        return uid << 5 | level << 1 | stage;
     }
+    /// Index into `stages` of the post stage's proxies: its own when its raster differs from the
+    /// scene's and from the guest's. A post stage at the guest size has no proxies: lookups stay
+    /// with the scene stage's (current only until a native write), as with one stage.
+    [[nodiscard]] u32 PostIndex() const {
+        return stages[1].raster != stages[0].raster && stages[1].Redirected() ? 1u : 0u;
+    }
+    [[nodiscard]] u32 Index() const {
+        return post_stage ? PostIndex() : 0u;
+    }
+    void SetStage(bool post);
+    /// The proxy of the current stage (`stage` given: of that stage), filled when not current.
     Entry& Get(VideoCore::ImageId, u32 level = 0);
+    Entry& GetAt(VideoCore::ImageId, u32 level, u32 stage);
+    /// The same level's proxy of the other stage, or null.
+    Entry* Sibling(const Entry&);
+    /// Makes `e` current: from the other stage's proxy when that one holds the newest content,
+    /// else from the native image.
+    void Fill(Entry& e, VideoCore::Image& original);
+    /// After a write to `e`: the other stage's proxy is out of date.
+    void Written(Entry& e);
+    Target MakeTarget(Entry& e, const VideoCore::Image& original, const VideoCore::ImageViewInfo&);
     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
     void Copy(Entry&, VideoCore::Image&, bool to_native);
+    /// Proxy to proxy of the other stage (blittable formats).
+    void CopyProxy(Entry& from, Entry& to, const VideoCore::Image& original);
     // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
     // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
     vk::FormatFeatureFlags Features(vk::Format) const;
@@ -107,7 +158,8 @@ private:
     Scheduler& scheduler;
     Runtime& runtime;
     Lookup lookup;
-    SceneResolution::Size size;
+    std::array<SceneResolution::Geometry, 2> stages; ///< scene, post
+    bool post_stage = false;
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     bool copying = false;

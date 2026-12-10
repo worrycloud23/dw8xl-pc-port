@@ -629,7 +629,7 @@ static ABI int32_t trophy_no_icon(void) { return (int32_t)0x80551616; } /* SCE_N
 static ABI __attribute__((noreturn)) void load_exec(const char *path, const void *argv) {
     (void)argv;
     printf("Runtime: game asked to launch %s; exiting\n",path ? path : "(null)");
-    fflush(NULL);
+    runtime_log_drain();
     _exit(0);
 }
 

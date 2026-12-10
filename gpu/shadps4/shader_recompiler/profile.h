@@ -57,6 +57,14 @@ struct Profile {
     /// sanctuary: SANCTUARY_LIGHTING_TEST=dref (vk_lighting_test.h): depth comparisons return the result
     /// in all four channels instead of (v, 0, 0, 0).
     bool dref_broadcast{};
+    /// sanctuary (GitHub #15): SANCTUARY_STRICT_LOG_EXP=1: V_LOG_F32 / V_EXP_F32 give GCN's results
+    /// for the inputs SPIR-V leaves undefined (log2 of zero, denormals, negatives; exp2 of
+    /// infinities) instead of the driver's. Part of the profile: a change rebuilds the cache.
+    bool strict_log_exp{};
+    /// sanctuary (GitHub #15): SANCTUARY_CLAMP_PS=<hash>: that pixel shader's colour exports are
+    /// clamped (NaN to 0): mode 1 alpha to [0, 1]; mode 2 also RGB to [0, 65504].
+    u64 clamp_ps_hash{};
+    u32 clamp_ps_mode{};
 
     bool operator==(const Profile&) const = default;
 };

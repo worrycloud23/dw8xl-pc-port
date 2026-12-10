@@ -69,6 +69,11 @@ EN = {
     '1920×1080（原生）': '1920×1080 (native)',
     '2560×1440（实验性）': '2560×1440 (experimental)',
     '3840×2160（实验性）': '3840×2160 (experimental)',
+    '2560×1080（原生）': '2560×1080 (native)',
+    '3440×1440（实验性）': '3440×1440 (experimental)',
+    '5120×2160（实验性）': '5120×2160 (experimental)',
+    '3840×1080（原生）': '3840×1080 (native)',
+    '5120×1440（实验性）': '5120×1440 (experimental)',
     '默认': 'Default',
     # ---- keyboard rows (PS4 button, action)
     '□ 普通攻击': '□ Normal attack',
@@ -180,6 +185,18 @@ EN = {
     '锐化': 'Sharpening',
     '帧生成': 'Frame generation',
     'FSR 3 帧生成（实验性）': 'FSR 3 frame generation (experimental)',
+    '超分档位': 'Upscaling',
+    '原生（只抗锯齿）': 'Native (anti-aliasing only)',
+    '超级质量（77%）': 'Ultra quality (77%)',
+    '质量（67%）': 'Quality (67%)',
+    '平衡（59%）': 'Balanced (59%)',
+    '性能（50%）': 'Performance (50%)',
+    '超高性能（33%）': 'Ultra performance (33%)',
+    'FSR 3 / DLSS 时 3D 场景先按这个比例缩小渲染，再放大到「渲染分辨率」，界面保持清晰：'
+    '更流畅，画面略软。原生 = 不缩小，只做抗锯齿（DLSS 下即 DLAA）。游戏里也能改。':
+        'With FSR 3 / DLSS the 3D scene is drawn smaller by this ratio and enlarged to the render '
+        'resolution; the HUD stays sharp. Faster, a little softer. Native = not reduced, anti-aliasing '
+        'only (DLAA with DLSS). Also in the in-game menu.',
     '在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。':
         'Inserts a frame between two frames; needs temporal AA, a 120 Hz or faster display, and '
         'fullscreen or borderless fullscreen.',
@@ -200,10 +217,10 @@ EN = {
     '超宽画面：3D 场景铺满全宽，界面和过场影片保持 16:9 居中；16:9 屏幕上会上下留黑边。':
         'Ultrawide: the 3D scene fills the full width; the HUD, menus and cutscenes stay 16:9 and centered. '
         'On a 16:9 screen it is letterboxed.',
-    '3D 场景按 2560×1440 或 3840×2160 绘制（实验性，只用于 16:9，对显卡要求高，'
-    '界面仍按 1080p 绘制后放大）；选了超宽画面时按 1920×1080。':
-        'The 3D scene is drawn at 2560×1440 or 3840×2160 (experimental, 16:9 only, demanding on the GPU; '
-        'the HUD is still drawn at 1080p and scaled up); with an ultrawide aspect ratio it is 1920×1080.',
+    '3D 场景和界面按这个尺寸绘制（界面素材仍是 1080p 的）；高于原生的尺寸是实验性的，'
+    '对显卡要求高。可选的尺寸随「画面比例」变化。':
+        'The 3D scene and the HUD are drawn at this size (the HUD artwork is still 1080p); sizes above '
+        'native are experimental and demanding on the GPU. The sizes offered follow the aspect ratio.',
     '战斗中镜头离人物的远近。': 'How far the battle camera is from your character.',
     '以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。':
         'All of these take effect the next time the game starts; hover an option to see what it does.',
@@ -326,7 +343,66 @@ EN = {
         'to run the base game only.',
     '还没有运行时程序（dw8xl-runtime.exe），请先在「编译运行时」页编译。':
         'There is no runtime (dw8xl-runtime.exe) yet. Build it on the "Build runtime" page first.',
-    '游戏异常退出（代码 {code}）。是否打开日志？': 'The game exited with an error (code {code}). Open the log?',
+    # ---- exit_diagnosis.py (the window after the game ends with an error)
+    '游戏异常退出': 'The game ended with an error',
+    '可以试试：': 'What to try:',
+    '日志里的关键信息（退出代码 {code}）：': 'From the log (exit code {code}):',
+    '退出代码：{code}': 'Exit code: {code}',
+    '日志里的关键信息：': 'From the log:',
+    '打开日志': 'Open log',
+    '复制错误信息': 'Copy details',
+    '已复制': 'Copied',
+    '关闭': 'Close',
+    '仍然出现的话，到 GitHub 提 issue，附上 run.log（「打开日志」），并说明当时在做什么。':
+        'If it happens again, open an issue on GitHub with run.log attached ("Open log") and say what you were doing.',
+    '把显卡驱动更新到最新版（NVIDIA / AMD / Intel 官网下载）。':
+        'Update the graphics driver to the latest version (from the NVIDIA / AMD / Intel website).',
+    '确认游戏文件完整（CUSA00159 本体；叠加了更新补丁的话，补丁也要完整），必要时重新导出一次。':
+        'Check that the game files are complete (CUSA00159, and the update if you apply one); dump them again if needed.',
+    '这台电脑的 CPU 缺少游戏需要的指令，运行时目前无法模拟。':
+        "This computer's CPU lacks instructions the game needs, and the runtime cannot emulate them yet.",
+    '请到 GitHub 提 issue，附上 run.log，并写明 CPU 型号。':
+        'Please open an issue on GitHub with run.log attached and your CPU model.',
+    '游戏在启动阶段用到了运行时还不支持的功能，没能进入游戏。':
+        'While starting, the game used something the runtime does not support yet, so it did not get in.',
+    '显卡驱动出错（Vulkan device lost），游戏无法继续。常见原因是驱动版本旧、显卡超频不稳定或显存吃紧。':
+        'The graphics driver failed (Vulkan device lost) and the game could not go on. Common causes: an old '
+        'driver, an unstable GPU overclock or running short of video memory.',
+    '关闭显卡超频，以及录屏、性能监控等其他程序的游戏内叠加层。':
+        'Turn off GPU overclocking and the in-game overlays of other programs (recording, performance monitors).',
+    '在「显示与画质」页降低渲染分辨率，或把「时间抗锯齿」改成「关」、关闭「帧生成」后再试。':
+        'Lower the render resolution on the Display page, or set Temporal AA to Off and turn off Frame generation, then try again.',
+    '显存不足，游戏无法继续。': 'The graphics card ran out of video memory and the game could not go on.',
+    '在「显示与画质」页降低渲染分辨率；放了替换贴图的话，先移走再试。':
+        'Lower the render resolution on the Display page; if you added replacement textures, move them out and try again.',
+    '关闭其他占用显卡的程序（浏览器、视频、其他游戏）。':
+        'Close other programs that use the graphics card (browsers, videos, other games).',
+    '内存不足，游戏无法继续。': 'The computer ran out of memory and the game could not go on.',
+    '关闭其他占内存的程序后再试。': 'Close other programs that use a lot of memory and try again.',
+    '确认 Windows 的虚拟内存（页面文件）没有被关闭。': 'Make sure the Windows page file (virtual memory) is not turned off.',
+    '无法初始化显卡（Vulkan）。': 'The graphics card could not be set up (Vulkan).',
+    '笔记本请在 NVIDIA / AMD 控制面板里让 DW8XL 使用独立显卡。':
+        'On a laptop, set DW8XL to use the dedicated GPU in the NVIDIA / AMD control panel.',
+    '显卡需要支持 Vulkan 1.3（大约 2016 年以后的独立显卡）。':
+        'The graphics card must support Vulkan 1.3 (roughly dedicated cards from 2016 on).',
+    '磁盘空间不足（存档、着色器缓存或日志写不进去）。':
+        'The disk is full (saves, the shader cache or the log could not be written).',
+    '清理游戏所在磁盘后再试。': "Free up space on the game's disk and try again.",
+    '运行时缺少文件或文件损坏，程序没能启动。': 'Files of the runtime are missing or damaged, so it did not start.',
+    '重新完整解压发布包，不要只复制 DW8XL.exe。': 'Extract the whole release package again; do not copy DW8XL.exe alone.',
+    '杀毒软件可能隔离了 Runtime\\bin 里的文件：把游戏目录加入白名单后重新解压。':
+        'An antivirus may have quarantined files in Runtime\\bin: allow the game folder and extract again.',
+    '程序用到了这台电脑的 CPU 不支持的指令。': "The program used an instruction this computer's CPU does not support.",
+    '游戏长时间没有响应，被自动结束。': 'The game stopped responding for a long time and was ended.',
+    '如果每次都卡在同一个地方，到 GitHub 提 issue，附上 run.log（「打开日志」），并说明卡在哪里。':
+        'If it always hangs at the same place, open an issue on GitHub with run.log attached ("Open log") and say where.',
+    '图形部分遇到了意外情况，游戏停止。': 'The graphics code ran into something unexpected and the game stopped.',
+    '游戏自身报错停止。常见原因是游戏文件不完整或版本不对。':
+        'The game stopped with its own error. Common causes: incomplete game files or the wrong version.',
+    '运行时崩溃了（程序内部错误）。': 'The runtime crashed (an internal error).',
+    '重新启动游戏再试一次。': 'Start the game again.',
+    '游戏用到了运行时还不支持的功能，停止运行。': 'The game used something the runtime does not support yet and stopped.',
+    '游戏异常退出，没有识别出具体原因。': 'The game ended with an error; the cause was not recognised.',
     '还没有日志。': 'There is no log yet.',
     '选择 shadPS4 的存档文件夹（…\\savedata\\1\\CUSA00159，或其中的 SAVEDATA00）':
         'Choose the shadPS4 save folder (…\\savedata\\1\\CUSA00159, or a SAVEDATA00 inside it)',

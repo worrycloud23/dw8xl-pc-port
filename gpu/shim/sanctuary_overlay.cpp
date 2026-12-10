@@ -364,6 +364,22 @@ void ImageTab() {
             const char* layout = std::getenv("SANCTUARY_SCENE_LAYOUT");
             return layout && std::strcmp(layout, "dw8xl") == 0;
         }();
+        // sanctuary: the 3D scene's size for FSR 3 / DLSS; the post chain, the display buffer and
+        // the HUD stay at the output size (docs/RESOLUTION.md). Live: proxies are recreated.
+        if (fsr3 && dw8) {
+            using namespace SanctuarySettings;
+            static const char* const preset_labels[] = {
+                "Native (anti-aliasing only)", "Ultra quality (77%)", "Quality (67%)",
+                "Balanced (59%)", "Performance (50%)", "Ultra performance (33%)"};
+            static const int preset_values[] = {NativeAA, UltraQuality, Quality, Balanced,
+                                                Performance, UltraPerformance};
+            static_assert(std::size(preset_labels) == PresetCount &&
+                          std::size(preset_values) == PresetCount);
+            ChoiceRow("Upscaling", s.preset, preset_labels, preset_values, PresetCount,
+                      "The 3D scene is drawn smaller and FSR 3 / DLSS enlarge it to the render "
+                      "resolution: faster, a little softer. The HUD stays sharp. Native: anti-aliasing "
+                      "only (DLAA with DLSS).");
+        }
         ImGui::BeginDisabled(fsr3 && !dw8);
         CheckRow("FXAA", s.fxaa,
                  fsr3 && dw8 ? "Also smooths what FSR 3 / DLSS leave jagged (glow edges), a little soft."

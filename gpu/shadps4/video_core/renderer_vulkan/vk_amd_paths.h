@@ -181,6 +181,23 @@ inline bool FeedbackLayoutOnly() {
     return on;
 }
 
+/// GitHub #15: a colour target a draw also samples is read from a copy taken once per pass
+/// (TextureCache::FeedbackCopy). On by default without the attachment feedback loop layout
+/// (`feedback_layout`: Instance::IsAttachmentFeedbackLoopLayoutSupported(); AMD's driver lacks the
+/// dynamic state): there the target is sampled in eGeneral while it is drawn, and DW8XL's heat
+/// haze (ps f7cec8557a910366) read garbage from it, black and coloured blocks. Read from the copy,
+/// the scene stayed clean on the reporter's AMD GPU. SANCTUARY_FEEDBACK_COPY=1/0 forces it.
+inline bool FeedbackCopy(bool feedback_layout) {
+    static const bool on = [feedback_layout] {
+        const char* v = std::getenv("SANCTUARY_FEEDBACK_COPY");
+        const bool value = v && *v ? *v == '1' : !feedback_layout;
+        std::printf("GPU: sampled render targets are read from %s\n",
+                    value ? "a copy (SANCTUARY_FEEDBACK_COPY)" : "the target itself");
+        return value;
+    }();
+    return on;
+}
+
 /// Whether vk_instance.cpp must treat `extension` as unavailable.
 inline bool ExtensionBlocked(std::string_view extension) {
     if (extension == "VK_EXT_attachment_feedback_loop_dynamic_state" && ForceGeneralFeedback()) {

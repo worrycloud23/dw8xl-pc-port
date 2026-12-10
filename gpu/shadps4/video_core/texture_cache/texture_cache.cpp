@@ -440,7 +440,9 @@ ImageId TextureCache::FeedbackCopy(ImageId target_id, u64 epoch) {
         }
     }
     if (!entry.copy) {
-        entry.copy = slot_images.insert(instance, runtime, slot_image_views, target.info);
+        // Copied first: the insert may move the images (`target` would dangle).
+        const ImageInfo info = target.info;
+        entry.copy = slot_images.insert(instance, runtime, slot_image_views, info);
     }
     Image& copy = slot_images[entry.copy];
     if (entry.epoch != epoch) {
@@ -677,6 +679,72 @@ void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8*
                 static_cast<unsigned long long>(nans), static_cast<unsigned long long>(infs),
                 static_cast<unsigned long long>(negatives), static_cast<unsigned long long>(huge),
                 max_value, sums[0] / count, sums[1] / count, sums[2] / count, sums[3] / count);
+}
+
+bool TextureCache::DiagCountBad(ImageId image_id, std::array<u64, 5>& counts, float* max_rgb,
+                                float* max_alpha) {
+    Image& image = slot_images[image_id];
+    if (image.info.pixel_format != vk::Format::eR16G16B16A16Sfloat) {
+        return false;
+    }
+    const u32 size = image.info.pitch * image.info.size.height * 8;
+    const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16);
+    const vk::BufferImageCopy copy = {
+        .bufferOffset = download.offset,
+        .bufferRowLength = image.info.pitch,
+        .bufferImageHeight = image.info.size.height,
+        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {image.info.size.width, image.info.size.height, 1},
+    };
+    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
+    scheduler.Finish();
+    download.Invalidate();
+    counts = {};
+    // Largest finite magnitudes as half bits (finite halves order like their magnitudes).
+    u16 top_rgb = 0, top_alpha = 0;
+    const auto* data = static_cast<const u8*>(download.mapped);
+    for (u32 y = 0; y < image.info.size.height; ++y) {
+        for (u32 x = 0; x < image.info.size.width; ++x) {
+            const u64 texel = u64(y) * image.info.pitch + x;
+            for (u32 c = 0; c < 3; ++c) { // RGB
+                u16 h;
+                std::memcpy(&h, data + (texel * 4 + c) * 2, 2);
+                if ((h & 0x7c00) == 0x7c00) {
+                    ++counts[(h & 0x3ff) ? 0 : 1];
+                } else {
+                    if ((h & 0x8000) && (h & 0x7fff)) {
+                        ++counts[2];
+                    }
+                    top_rgb = std::max<u16>(top_rgb, h & 0x7fff);
+                }
+            }
+            u16 a;
+            std::memcpy(&a, data + (texel * 4 + 3) * 2, 2);
+            if ((a & 0x7c00) == 0x7c00) {
+                ++counts[3];
+            } else {
+                // Outside [0, 1]: negative (not -0) or above 1.0 (0x3c00).
+                if (((a & 0x8000) && (a & 0x7fff)) || (!(a & 0x8000) && a > 0x3c00)) {
+                    ++counts[4];
+                }
+                top_alpha = std::max<u16>(top_alpha, a & 0x7fff);
+            }
+        }
+    }
+    const auto half = [](u16 h) {
+        const u32 exponent = (h >> 10) & 0x1f;
+        const u32 mantissa = h & 0x3ff;
+        return exponent == 0 ? std::ldexp(float(mantissa), -24)
+                             : std::ldexp(float(mantissa | 0x400), int(exponent) - 25);
+    };
+    if (max_rgb) {
+        *max_rgb = half(top_rgb);
+    }
+    if (max_alpha) {
+        *max_alpha = half(top_alpha);
+    }
+    return true;
 }
 
 void TextureCache::DiagDumpImage(ImageId image_id, const char* tag, u32 pass) {

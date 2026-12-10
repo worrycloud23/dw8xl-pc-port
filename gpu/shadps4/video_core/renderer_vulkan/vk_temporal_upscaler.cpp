@@ -29,6 +29,7 @@
 #include "video_core/host_shaders/taa_sharpen_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vk_amd_paths.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -206,8 +207,8 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     // Explicit resolution overrides retain the old compatibility path. Normal presets
     // keep guest allocations/UI native and change only host raster targets at frame boundaries.
     scaled_session = std::getenv("SANCTUARY_RENDER_RES") && std::getenv("SANCTUARY_RENDER_RES")[0];
-    render_width = 1920;
-    render_height = 1080;
+    render_width = SceneResolution::Canvas.width;
+    render_height = SceneResolution::Canvas.height;
     if (const char* res = std::getenv("SANCTUARY_RENDER_RES")) {
         u32 w = 0, h = 0;
         if (std::sscanf(res, "%ux%u", &w, &h) == 2 && w && h) {
@@ -231,13 +232,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     SanctuarySettings::Get().upscaler != SanctuarySettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
-    // sanctuary (GitHub #15): on an AMD iGPU the scene color leaves the material pass with Inf and
-    // negative texels, and the game's bloom downscale turns them into the NaN blocks of the
-    // report; NVIDIA's scene has none from the same SPIR-V. So the clean-up is on for AMD only,
-    // SANCTUARY_SANITIZE_SCENE=0 turns it off, =1 forces it on another vendor.
+    // sanctuary (GitHub #15): on an AMD iGPU the scene color held Inf and negative texels, and the
+    // game's bloom downscale turned them into the NaN blocks of the report; NVIDIA's scene had
+    // none from the same SPIR-V. They came from the heat haze sampling the scene while drawing it
+    // (AmdPathsOff::FeedbackCopy); with the copy the scene stayed clean, so the clean-up is on by
+    // default only for AMD without the copy. SANCTUARY_SANITIZE_SCENE=0/1 forces it.
     const char* sanitize = std::getenv("SANCTUARY_SANITIZE_SCENE");
     const bool amd = instance.GetVendorID() == 0x1002;
-    sanitize_scene = sanitize && *sanitize ? sanitize[0] != '0' : amd;
+    sanitize_scene = sanitize && *sanitize
+                         ? sanitize[0] != '0'
+                         : amd && !AmdPathsOff::FeedbackCopy(
+                                      instance.IsAttachmentFeedbackLoopLayoutSupported());
     if (sanitize_scene) {
         std::printf("GPU: scene colour sanitized before post-processing (%s)\n",
                     amd ? "AMD" : "SANCTUARY_SANITIZE_SCENE");
@@ -284,11 +289,15 @@ float Halton(u32 index, u32 base) {
 } // namespace
 
 bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
-    return !scaled_session && scene_targets.Reduced() && scene_targets.EligibleScene(color);
+    return !scaled_session && scene_targets.Redirected() && scene_targets.EligibleScene(color);
 }
 
 bool TemporalUpscaler::RasterScaling() const {
-    return !scaled_session && scene_targets.Reduced() && !done_this_frame;
+    // After the upscaler's pass before post: redirected in a post stage above the guest size
+    // (the output's raster, docs/RESOLUTION.md), else the post chain is native.
+    if (scaled_session) return false;
+    if (!done_this_frame) return scene_targets.Redirected();
+    return scene_targets.InPost() && scene_targets.PostGeometry().Redirected();
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -305,8 +314,9 @@ bool TemporalUpscaler::OnFrameStart() {
                 value < SanctuarySettings::PresetCount) {
                 SanctuarySettings::Get().preset.store(value);
             }
-            if (fields >= 2 && output >= 0 && output < SanctuarySettings::OutputCount) {
-                SanctuarySettings::Get().output_res.store(output);
+            if (fields >= 2 && output >= 0 &&
+                output < int(std::size(SanctuarySettings::OutputPresets))) {
+                SanctuarySettings::Get().output_size.store(SanctuarySettings::OutputPresets[output]);
             }
             if (fields == 3 && provider >= 0 && provider < SanctuarySettings::UpscalerCount) {
                 SanctuarySettings::Get().upscaler.store(provider);
@@ -337,18 +347,18 @@ bool TemporalUpscaler::OnFrameStart() {
                     SanctuarySettings::UpscalerDisplayName(backend),
                     SanctuarySettings::UpscalerDisplayName(settings.requested_upscaler.load()));
     }
-    const int output = settings.output_res.load();
+    const u32 output = settings.output_size.load();
     const bool output_changed = !scaled_session && applied_output != output;
     if (output_changed) {
-        target_width = SanctuarySettings::OutputWidths[output];
-        target_height = SanctuarySettings::OutputHeights[output];
+        target_width = SanctuarySettings::OutputWidth(output);
+        target_height = SanctuarySettings::OutputHeight(output);
         std::printf("Output resolution: %ux%u (live)\n", target_width, target_height);
         failed = false;
         fsr4_failed = false;
     }
-    // DW8XL's enlarged native scene is presented directly. RunBeforePost skips
-    // scaled output, so there is no temporal resolve to undo per-frame jitter.
-    const bool direct_dw8 = Dw8Layout() && !scaled_session && Scaled();
+    // DW8XL with SANCTUARY_RENDER_RES: RunBeforePost does not run, so there is no temporal
+    // resolve to undo per-frame jitter.
+    const bool direct_dw8 = Dw8Layout() && scaled_session;
     const bool jitter_on = active && !direct_dw8 && settings.jitter &&
                            !SanctuaryToggle::Disabled(1u << 25);
     const bool changed = output_changed || applied_preset != preset || active != last_active ||
@@ -363,8 +373,13 @@ bool TemporalUpscaler::OnFrameStart() {
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (!scaled_session) {
-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
-                                                        {target_width, target_height}));
+        // The scene at the preset's render size, the post chain at the output's: the upscaler's
+        // pass before post (DW8XL, RunBeforePost) goes from one to the other.
+        const auto guest = scene_targets.Geometry().guest;
+        const SceneResolution::Size out{target_width, target_height};
+        scene_targets.EnterScene();
+        scene_targets.SetSize(SceneResolution::RasterSize(guest, out, active ? preset : 0),
+                              SceneResolution::OutputFrame(guest, out));
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
     }
@@ -373,7 +388,7 @@ bool TemporalUpscaler::OnFrameStart() {
     // them: every 2K/4K frame used to wait for the GPU once more for nothing.
     // SANCTUARY_SUSPEND_PROXY_READBACKS=1 brings the old workaround back (A/B if flicker returns).
     static const bool suspend_proxy = std::getenv("SANCTUARY_SUSPEND_PROXY_READBACKS") != nullptr;
-    texture_cache.SuspendStaleReadbacks(suspend_proxy && scene_targets.Reduced());
+    texture_cache.SuspendStaleReadbacks(suspend_proxy && scene_targets.Redirected());
     SanctuarySettings::Get().active_render_width = Scaled() ? render_width : scene_targets.Size().width;
     SanctuarySettings::Get().active_render_height = Scaled() ? render_height : scene_targets.Size().height;
     if (changed || !dispatched_last_frame) reset = true;
@@ -410,9 +425,10 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
-    const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
+    const u32 phases = scaled_session ? Motion::JitterPhases(render_width, target_width)
         : d3_jitter_sizes[0] ? Motion::JitterPhases(d3_jitter_sizes[0], d3_jitter_sizes[1])
-        : Motion::JitterPhases(scene_targets.Size().width, 1920);
+        : Motion::JitterPhases(scene_targets.Size().width,
+                               scene_targets.PostGeometry().raster.width);
     // sanctuary (GitHub #21): the jitter spans half a pixel, not a full one. Far ground shadows
     // come from a coarse shadow cascade whose acne pattern changes with the sub-pixel position;
     // at full amplitude it toggled between lit and black every frame and the upscaler showed it
@@ -943,7 +959,7 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
 }
 
 bool TemporalUpscaler::RunBeforePost() {
-    if (done_this_frame || !scene_color || failed || Scaled()) {
+    if (done_this_frame || !scene_color || failed || scaled_session) {
         return false;
     }
     done_this_frame = true;
@@ -959,7 +975,12 @@ bool TemporalUpscaler::RunBeforePost() {
     const bool was_reset = reset;
     dispatched_last_frame = false;
     Run();
+    // From here on the post chain, display buffer and HUD use the post stage's proxies. Without
+    // a dispatch the scene stage is kept (RasterScaling: the post chain is native then).
     if (dispatched_last_frame) {
+        scene_targets.EnterPost();
+    }
+    if (dispatched_last_frame && !Scaled()) {
         NoteFrameGenInputs(texture_cache.GetImage(scene_color).info.size.width,
                            texture_cache.GetImage(scene_color).info.size.height, 0.0f, was_reset);
     }
@@ -1742,21 +1763,27 @@ void TemporalUpscaler::Run() {
     }
     auto& color = texture_cache.GetImage(scene_color);
     auto& depth = texture_cache.GetImage(camera_motion.Depth());
-    const u32 ow = color.info.size.width, oh = color.info.size.height;
+    // Guest size; the input at the scene stage's raster when reduced. The output at the post
+    // stage's raster when that one is redirected too (an output above the guest frame: the
+    // result goes to the scene color's post-stage proxy), else at the guest size.
+    const u32 gw = color.info.size.width, gh = color.info.size.height;
     const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
-    const u32 w = reduced ? scene_targets.Size().width : ow;
-    const u32 h = reduced ? scene_targets.Size().height : oh;
+    const bool post_proxy = reduced && scene_targets.PostGeometry().Redirected();
+    const auto post = scene_targets.PostGeometry().raster;
+    const u32 w = reduced ? scene_targets.Size().width : gw;
+    const u32 h = reduced ? scene_targets.Size().height : gh;
+    const u32 ow = post_proxy ? post.width : gw, oh = post_proxy ? post.height : gh;
     // Diablo III's scene is 10-bit unorm (no HDR): FSR reads a 16-bit float copy of it.
     const bool ten_bit = color.info.pixel_format == vk::Format::eA2B10G10R10UnormPack32;
     if ((color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat && !ten_bit) ||
-        (ten_bit && reduced) || depth.info.size.width != ow || depth.info.size.height < oh ||
-        depth.info.size.height > oh + 8 ||
+        (ten_bit && reduced) || depth.info.size.width != gw || depth.info.size.height < gh ||
+        depth.info.size.height > gh + 8 ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         static bool warned = false;
         if (!warned) {
             warned = true;
             std::printf("Upscaler: scene %s %ux%u / depth %ux%u not usable\n",
-                        vk::to_string(color.info.pixel_format).c_str(), ow, oh,
+                        vk::to_string(color.info.pixel_format).c_str(), gw, gh,
                         depth.info.size.width, depth.info.size.height);
         }
         return;
@@ -2024,9 +2051,20 @@ void TemporalUpscaler::Run() {
         own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, all, rw,
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
-        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-        runtime.FlushBarriers();
+        // The merge's scene image: the post stage's proxy, filled from the scene stage's (the
+        // alpha the post chain reads), or the guest image.
+        vk::ImageView merge_view = color_view;
+        if (post_proxy) {
+            VideoCore::ImageViewInfo ci;
+            ci.format = color.info.pixel_format;
+            ci.is_storage = true;
+            merge_view = scene_targets.PostWrite(scene_color, ci).view;
+        } else {
+            runtime.Transit(&color, vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+            runtime.FlushBarriers();
+        }
         // DW8XL with FXAA on: FXAA over the result (tonemapped space) before the merge.
         const bool fxaa = tonemapped && SanctuarySettings::Get().fxaa;
         if (fxaa) {
@@ -2056,7 +2094,7 @@ void TemporalUpscaler::Run() {
         }
         const vk::DescriptorImageInfo out_info{.imageView = fxaa ? *fxaa_view : *output_view,
                                                .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo scene_info{.imageView = color_view,
+        const vk::DescriptorImageInfo scene_info{.imageView = merge_view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo mask_info{.imageView = *reactive_view,
                                                 .imageLayout = vk::ImageLayout::eGeneral};
@@ -2160,14 +2198,28 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 }
 
 float TemporalUpscaler::SceneMipBias() const {
-    if (!Active() || SanctuarySettings::Get().upscaler == SanctuarySettings::UpscalerTaa) return 0.0f;
+    // After the upscale (the post chain) textures are sampled at the output size.
+    if (!Active() || done_this_frame ||
+        SanctuarySettings::Get().upscaler == SanctuarySettings::UpscalerTaa) {
+        return 0.0f;
+    }
     const float render = float(SanctuarySettings::Get().active_render_width.load());
-    const float output = float(Scaled() ? target_width : 1920u);
+    const float output = float(scaled_session ? target_width
+        : SceneResolution::OutputFrame(scene_targets.Geometry().guest,
+                                       {target_width, target_height}).width);
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
 }
 
 bool TemporalUpscaler::Scaled() const {
-    return scaled_session || target_width != 1920 || target_height != 1080;
+    const auto guest = scene_targets.Geometry().guest;
+    return scaled_session ||
+           SceneResolution::OutputFrame(guest, {target_width, target_height}) != guest;
+}
+
+bool TemporalUpscaler::RenderTarget(u32 w, u32 h) const {
+    if (!scaled_session) return SceneResolution::Size{w, h} == scene_targets.Geometry().guest;
+    return w >= render_width && h >= render_height && w < render_width + 8 &&
+           h < render_height + 8;
 }
 
 void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
@@ -2357,7 +2409,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     vk::Image source = color.GetImage();
     auto source_layout = vk::ImageLayout::eTransferSrcOptimal;
     u32 source_width = color.info.size.width, source_height = color.info.size.height;
-    if (!scaled_session && camera_motion.Depth() && scene_targets.Reduced() &&
+    if (!scaled_session && camera_motion.Depth() && scene_targets.Redirected() &&
         scene_targets.EligibleScene(color)) {
         VideoCore::ImageViewInfo view;
         view.format = color.info.pixel_format;
@@ -2910,7 +2962,7 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .output = {vk::Image(output_image), *output_view, ow, oh},
         .render_width = w,
         .render_height = h,
-        .preset = applied_preset,
+        .preset = SanctuarySettings::StandardMode(applied_preset),
         .jitter = {sign * jitter[0], sign * jitter[1]},
         .frame_ms = frame_ms,
         .near_plane = camera_motion.Near(),

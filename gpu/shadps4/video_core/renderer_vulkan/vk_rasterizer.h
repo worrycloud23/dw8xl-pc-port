@@ -207,6 +207,7 @@ private:
         bool raster_scaling = false;
         u64 upscaler_state = 0;
         u64 generation = 0;
+        u64 scene_generation = 0; ///< SceneTargets::Generation: proxies and stage
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;
@@ -421,10 +422,13 @@ private:
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
     /// sanctuary diagnostics (SANCTUARY_DIAG_IMAGES=1, draw pipe off): while a frame capture records, the
     /// color targets of a pass are written to files when the next pass or dispatch begins.
-    /// sanctuary (GitHub #15): cleans the scene color of Inf/NaN/negative texels at the draw that
-    /// starts DW8XL's post chain, before its bloom downscale reads it (no-op when off).
-    void MaybeSanitizeScene();
+    /// sanctuary: at the draw that starts DW8XL's post chain, the AMD scene-color clean-up
+    /// (GitHub #15) and the upscaler's pass before post.
+    void MaybeStartPost();
     void DiagPassBoundary(bool force);
+    /// sanctuary (GitHub #15): SANCTUARY_DIAG_DRAWS: null checks the previous draw into the
+    /// watched target, a pipeline remembers this draw if it goes there.
+    void DiagDrawCheck(const GraphicsPipeline* pipeline);
     std::array<VAddr, 8> diag_addresses{};
     boost::container::static_vector<VideoCore::ImageId, 8> diag_targets;
     u32 diag_pass{};

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
+
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
@@ -106,7 +108,17 @@ Id EmitFPCos(EmitContext& ctx, Id value) {
 }
 
 Id EmitFPExp2(EmitContext& ctx, Id value) {
-    return ctx.OpExp2(ctx.F32[1], value);
+    const Id result = ctx.OpExp2(ctx.F32[1], value);
+    if (!ctx.profile.strict_log_exp) {
+        return result;
+    }
+    // GCN: exp2(-inf) = 0, exp2(+inf) = +inf, NaN stays NaN.
+    const Id inf = ctx.ConstF32(std::numeric_limits<float>::infinity());
+    const Id minus_inf = ctx.ConstF32(-std::numeric_limits<float>::infinity());
+    Id r = ctx.OpSelect(ctx.F32[1], ctx.OpFOrdEqual(ctx.U1[1], value, minus_inf),
+                        ctx.f32_zero_value, result);
+    r = ctx.OpSelect(ctx.F32[1], ctx.OpFOrdEqual(ctx.U1[1], value, inf), inf, r);
+    return ctx.OpSelect(ctx.F32[1], ctx.OpIsNan(ctx.U1[1], value), value, r);
 }
 
 Id EmitFPPow(EmitContext& ctx, Id x, Id y) {
@@ -118,7 +130,23 @@ Id EmitFPLdexp(EmitContext& ctx, Id value, Id exp) {
 }
 
 Id EmitFPLog2(EmitContext& ctx, Id value) {
-    return ctx.OpLog2(ctx.F32[1], value);
+    const Id result = ctx.OpLog2(ctx.F32[1], value);
+    if (!ctx.profile.strict_log_exp) {
+        return result;
+    }
+    // GCN (denormals flushed): log2(+-0 or a denormal) = -inf, log2(negative) = NaN,
+    // log2(+inf) = +inf, NaN stays NaN. SPIR-V leaves all of these to the driver.
+    const Id inf = ctx.ConstF32(std::numeric_limits<float>::infinity());
+    const Id minus_inf = ctx.ConstF32(-std::numeric_limits<float>::infinity());
+    const Id min_normal = ctx.ConstF32(std::numeric_limits<float>::min());
+    const Id abs_value = ctx.OpFAbs(ctx.F32[1], value);
+    Id r = ctx.OpSelect(ctx.F32[1], ctx.OpFOrdLessThan(ctx.U1[1], abs_value, min_normal),
+                        minus_inf, result);
+    r = ctx.OpSelect(ctx.F32[1],
+                     ctx.OpFOrdLessThanEqual(ctx.U1[1], value, ctx.ConstF32(-std::numeric_limits<float>::min())),
+                     ctx.ConstF32(std::numeric_limits<float>::quiet_NaN()), r);
+    r = ctx.OpSelect(ctx.F32[1], ctx.OpFOrdEqual(ctx.U1[1], value, inf), inf, r);
+    return ctx.OpSelect(ctx.F32[1], ctx.OpIsNan(ctx.U1[1], value), value, r);
 }
 
 Id EmitFPRecip32(EmitContext& ctx, Id value) {

@@ -27,6 +27,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_cpu_profile.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_state.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
@@ -429,7 +430,53 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
         .dref_broadcast = LightingTest::Current().dref,
+        .strict_log_exp =
+            [] {
+                const char* v = std::getenv("SANCTUARY_STRICT_LOG_EXP");
+                const bool on = v && *v == '1';
+                if (on) {
+                    std::printf("GPU: strict log2/exp2 (SANCTUARY_STRICT_LOG_EXP)\n");
+                }
+                return on;
+            }(),
     };
+    // sanctuary (GitHub #15): SANCTUARY_CLAMP_PS=<hex hash>, SANCTUARY_CLAMP_PS_MODE=1|2 (see
+    // Shader::Profile::clamp_ps_hash).
+    if (const char* clamp = std::getenv("SANCTUARY_CLAMP_PS"); clamp && *clamp) {
+        profile.clamp_ps_hash = std::strtoull(clamp, nullptr, 16);
+        const char* mode = std::getenv("SANCTUARY_CLAMP_PS_MODE");
+        profile.clamp_ps_mode = mode && *mode == '2' ? 2u : 1u;
+        std::printf("GPU: clamping the exports of ps %016llx (%s)\n",
+                    static_cast<unsigned long long>(profile.clamp_ps_hash),
+                    profile.clamp_ps_mode == 2 ? "alpha 0..1, RGB 0..65504" : "alpha 0..1");
+    }
+    // sanctuary (GitHub #15): the shaders differ between vendors where the profile does: AMD
+    // interpolates in hardware and uses its explicit-vertex, GCN (cube) and trinary min/max
+    // extensions, NVIDIA interpolates by hand from barycentrics. SANCTUARY_SAME_SPIRV=1 gives an
+    // AMD GPU the NVIDIA paths (where it has barycentrics), to tell an AMD-only bug in those paths
+    // from one in the driver. Part of the profile: a change rebuilds the cache.
+    {
+        const char* same = std::getenv("SANCTUARY_SAME_SPIRV");
+        const bool same_spirv = same && *same == '1';
+        const bool barycentrics = instance.IsFragmentShaderBarycentricSupported();
+        if (same_spirv) {
+            profile.supports_native_cube_calc = false;
+            profile.supports_trinary_minmax = false;
+            profile.needs_lds_barriers = true;
+            if (barycentrics) {
+                profile.supports_amd_shader_explicit_vertex_parameter = false;
+                profile.needs_manual_interpolation = true;
+            }
+        }
+        const bool amd_extensions = profile.supports_amd_shader_explicit_vertex_parameter ||
+                                    profile.supports_native_cube_calc ||
+                                    profile.supports_trinary_minmax;
+        std::printf("GPU: shader paths: interpolation %s (barycentrics %s), AMD shader extensions "
+                    "%s%s\n",
+                    profile.needs_manual_interpolation ? "manual" : "hardware",
+                    barycentrics ? "yes" : "no", amd_extensions ? "used" : "not used",
+                    same_spirv ? " (SANCTUARY_SAME_SPIRV)" : "");
+    }
 
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
@@ -875,7 +922,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         return nullptr;
     }
     if (AsyncCompilation() && !sel.regs->stage_enable.hs_en && !EmulatorSettings.IsShaderCollect()) {
-        const auto found = graphics_pipelines.find(sel.graphics_key);
+        const auto found = [&] {
+            CpuProfile::Scope scope{CpuProfile::KeyHash};
+            return graphics_pipelines.find(sel.graphics_key);
+        }();
         if (found != graphics_pipelines.end()) {
             return found->second.get();
         }
@@ -912,7 +962,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         ++g_sanctuary_pending_draws;
         return nullptr;
     }
-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
+    const auto [it, is_new] = [&] {
+        CpuProfile::Scope scope{CpuProfile::KeyHash};
+        return graphics_pipelines.try_emplace(sel.graphics_key);
+    }();
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
@@ -1007,6 +1060,7 @@ static bool AlphaToSrc1(const AmdGpu::Regs& regs, const Shader::PsColorBuffer& c
 }
 
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+    const u64 key_start = CpuProfile::Stamp(); // sanctuary: KeyRegs, ends before the stages
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
@@ -1084,6 +1138,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     key.alpha_to_src1 = !skip_cb_binding && AlphaToSrc1(regs, key.color_buffers[0]);
 
     // Compile and bind shader stages
+    if (key_start) {
+        CpuProfile::Add(CpuProfile::KeyRegs, __rdtsc() - key_start);
+    }
     if (!RefreshGraphicsStages(sel)) {
         return false;
     }
@@ -1224,8 +1281,10 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         const auto params = AmdGpu::GetParams(*pgm);
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
-                 key.stage_hashes[stage_out_idx]) =
-            GetProgram(sel, stage_in, stage_out, params, binding);
+                 key.stage_hashes[stage_out_idx]) = [&] {
+            CpuProfile::Scope scope{CpuProfile::StageGet};
+            return GetProgram(sel, stage_in, stage_out, params, binding);
+        }();
         if (!sel.infos[stage_out_idx]) {
             sel.compilation_pending = true;
             return false;
@@ -1524,7 +1583,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    auto spec = [&] {
+        CpuProfile::Scope scope{CpuProfile::SpecCtor};
+        return Shader::StageSpecialization(info, runtime_info, profile, binding);
+    }();
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);
@@ -1532,10 +1594,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     vk::ShaderModule module{};
 
     // sanctuary: consecutive draws of a program almost always use the same permutation.
-    auto it = program->last_used < program->modules.size() &&
-                      program->modules[program->last_used].spec == spec
-                  ? program->modules.begin() + program->last_used
-                  : std::ranges::find(program->modules, spec, &Program::Module::spec);
+    auto it = [&] {
+        CpuProfile::Scope scope{CpuProfile::SpecMatch};
+        return program->last_used < program->modules.size() &&
+                       program->modules[program->last_used].spec == spec
+                   ? program->modules.begin() + program->last_used
+                   : std::ranges::find(program->modules, spec, &Program::Module::spec);
+    }();
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
     }

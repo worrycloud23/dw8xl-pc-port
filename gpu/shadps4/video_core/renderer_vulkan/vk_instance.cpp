@@ -11,6 +11,7 @@
 #include "common/debug.h"
 #include "common/types.h"
 #include "imgui/renderer/imgui_core.h"
+#include "sanctuary_host.h"
 #include "sdl_window.h"
 #include "video_core/amdgpu/sanctuary_msaa.h"
 #include "video_core/amdgpu/sanctuary_msaa_default.h"
@@ -553,10 +554,14 @@ bool Instance::CreateDevice() {
     // game's submissions, which use the family's first queue and Scheduler::submit_mutex
     // (GitHub #103). Every queue of a family has the same capabilities and this is the family the
     // swapchain already presents on, so queue 1 also supports present and images need no queue
-    // family ownership transfer. SANCTUARY_SHARED_PRESENT_QUEUE=1 puts presents back on the
-    // graphics queue (one queue, one mutex), for A/B comparison.
+    // family ownership transfer. While RivaTuner Statistics Server runs, presents stay on the
+    // graphics queue: its on-screen display showed on only some frames presented on queue 1.
+    // SANCTUARY_SHARED_PRESENT_QUEUE=1 / =0 forces one queue / the separate queue (A/B).
     const char* shared_present_env = std::getenv("SANCTUARY_SHARED_PRESENT_QUEUE");
-    const bool shared_present_queue = shared_present_env && shared_present_env[0] == '1';
+    const bool shared_present_forced = shared_present_env && *shared_present_env;
+    const bool rtss = !shared_present_forced && SanctuaryHost::RtssRunning();
+    const bool shared_present_queue =
+        shared_present_forced ? shared_present_env[0] == '1' : rtss;
     constexpr u32 present_queue_index = 1;
     const bool separate_present_queue =
         !shared_present_queue &&
@@ -867,8 +872,9 @@ bool Instance::CreateDevice() {
                     present_queue_index);
     } else {
         std::printf("GPU: presents on the graphics queue (family %u): %s\n", queue_family_index,
-                    shared_present_queue ? "SANCTUARY_SHARED_PRESENT_QUEUE=1"
-                                         : "the family has a single queue");
+                    !shared_present_queue ? "the family has a single queue"
+                    : rtss ? "RivaTuner Statistics Server is running (its overlay)"
+                           : "SANCTUARY_SHARED_PRESENT_QUEUE=1");
     }
 
     if (calibrated_timestamps) {

@@ -157,15 +157,23 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "live_resolution") {
         v.live_resolution = value == "auto" ? -1 : std::clamp(i, 0, 1);
     } else if (key == "output_res") {
-        for (int r = 0; r < OutputCount; ++r) {
-            if (value == std::to_string(OutputWidths[r]) + "x" + std::to_string(OutputHeights[r])) {
-                v.output_res = r;
-            }
+        if (const std::uint32_t size = ParseOutput(value.c_str())) {
+            v.output_size = size;
         }
     }
 }
 
 } // namespace
+
+std::uint32_t ParseOutput(const char* value) {
+    unsigned width = 0, height = 0;
+    char extra = 0;
+    if (!value || std::sscanf(value, "%ux%u%c", &width, &height, &extra) != 2 ||
+        width < 320 || height < 320 || width > 16384 || height > 16384) {
+        return 0;
+    }
+    return PackOutput(width, height);
+}
 
 Values& Get() {
     static Values values;
@@ -220,7 +228,7 @@ void Load() {
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
-    v.startup_output_res = v.output_res;
+    v.startup_output_size = v.output_size;
     v.startup_live_resolution = v.live_resolution;
     v.startup_render_resolution = v.render_resolution;
     v.startup_engine_fps = v.engine_fps;
@@ -283,7 +291,7 @@ bool ResolutionNeedsRestart() {
     const auto& v = Get();
     // TAA needs the live path (native guest targets): run.sh selects it on restart.
     return FixedRenderSession() &&
-        (v.preset != v.startup_preset || v.output_res != v.startup_output_res ||
+        (v.preset != v.startup_preset || v.output_size != v.startup_output_size ||
          (v.upscaler == UpscalerOff) != (v.startup_upscaler == UpscalerOff) ||
          (v.upscaler == UpscalerTaa) != (v.startup_upscaler == UpscalerTaa));
 }
@@ -354,7 +362,8 @@ static void SaveOwnKeys(FILE* file) {
                  v.debug_view.load(), int(v.show_fps.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
                  int(v.jitter_effects.load()));
-    std::fprintf(file, "output_res=%dx%d\n", OutputWidths[v.output_res], OutputHeights[v.output_res]);
+    std::fprintf(file, "output_res=%ux%u\n", unsigned(OutputWidth(v.output_size)),
+                 unsigned(OutputHeight(v.output_size)));
     std::fprintf(file,
                  "overlay_fps=%d\noverlay_frametime=%d\noverlay_upscaler=%d\noverlay_gpu=%d\n"
                  "overlay_cpu=%d\noverlay_ram=%d\noverlay_vram=%d\noverlay_scale=%d\noverlay_corner=%d\n"
@@ -387,15 +396,16 @@ static void SaveOwnKeys(FILE* file) {
                                                   : v.live_resolution ? "1" : "0");
 }
 
-float PresetScale(int preset) {
-    static constexpr float scales[PresetCount] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
-    return scales[std::clamp(preset, 0, PresetCount - 1)];
-}
-
 const char* PresetName(int preset) {
     static constexpr const char* names[PresetCount] = {"Native AA", "Quality", "Balanced",
-                                                       "Performance", "Ultra Performance"};
+                                                       "Performance", "Ultra Performance",
+                                                       "Ultra Quality"};
     return names[std::clamp(preset, 0, PresetCount - 1)];
+}
+
+int StandardMode(int preset) {
+    preset = std::clamp(preset, 0, PresetCount - 1);
+    return preset == UltraQuality ? Quality : preset;
 }
 
 const char* UpscalerName(int upscaler) {

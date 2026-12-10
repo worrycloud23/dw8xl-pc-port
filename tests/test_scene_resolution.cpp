@@ -107,7 +107,7 @@ int main() {
         const u32 resolved_stencil = copied_stencil ^ 255;
         const auto output = stencil_index > 7 ? SceneResolution::Size{3840,2160}
                                              : SceneResolution::Size{};
-        const auto size = SceneResolution::ForPreset(preset, output);
+        const auto size = SceneResolution::RasterSize(SceneResolution::Canvas, output, preset);
         targets.SetSize(size);
         assert(SceneResolution::Unpack(SceneResolution::Pack(size)) == size);
         clear_native(0xffff0000, copied_stencil); // blue
@@ -155,7 +155,7 @@ int main() {
     hi.size = {960, 540, 1};
     hi.resources = {4, 1};
     const auto half_id = images.insert(instance, runtime, views, hi);
-    const auto scene = SceneResolution::ForPreset(4); // 640x360 (x3 of 1080p)
+    const auto scene = SceneResolution::RasterSize(SceneResolution::Canvas, {}, 4); // 640x360
     targets.SetSize(scene);
     auto& half = images[half_id];
     assert(targets.Eligible(half) && !targets.EligibleScene(half));

@@ -17,15 +17,28 @@ enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, Upsca
 inline bool IsFsr4(int upscaler) {
     return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
 }
-enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
+/// Upscaler presets (dw8xl.ini preset; the scale is SceneResolution::PresetScale). The values are
+/// stored: new presets are appended, the menus order them by size.
+enum Preset : int {
+    NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, UltraQuality, PresetCount
+};
 enum GtaoQuality : int { GtaoOff = 0, GtaoLow = 1, GtaoHigh = 2, GtaoCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
 
-/// Live output resolutions: the upscaler's output and the UI host targets.
-inline constexpr int OutputWidths[] = {1280, 1920, 2560, 3840};
-inline constexpr int OutputHeights[] = {720, 1080, 1440, 2160};
-inline constexpr int OutputCount = 4;
-inline constexpr int OutputDefault = 1; ///< 1920x1080, the game's own size
+/// The output size (dw8xl.ini output_res=<width>x<height>), packed as width | height << 16:
+/// the size the scene and the display buffer are drawn at (docs/RESOLUTION.md). 1920x1080 is
+/// "native", the guest frame's own size (also for the ultrawide frames).
+inline constexpr std::uint32_t PackOutput(std::uint32_t width, std::uint32_t height) {
+    return width | height << 16;
+}
+inline constexpr std::uint32_t OutputWidth(std::uint32_t packed) { return packed & 0xffff; }
+inline constexpr std::uint32_t OutputHeight(std::uint32_t packed) { return packed >> 16; }
+inline constexpr std::uint32_t OutputNative = PackOutput(1920, 1080);
+/// "<width>x<height>" with each 320..16384, else 0.
+std::uint32_t ParseOutput(const char* value);
+/// SANCTUARY_PRESET_FILE's output index (scripted tests): these sizes.
+inline constexpr std::uint32_t OutputPresets[] = {PackOutput(1280, 720), OutputNative,
+                                                  PackOutput(2560, 1440), PackOutput(3840, 2160)};
 
 struct Values {
     std::atomic<int> upscaler{UpscalerOff}; ///< SanctuaryPort: experimental, off unless chosen
@@ -117,7 +130,7 @@ struct Values {
     std::atomic<bool> fsr4_auto_exposure{true};
     std::atomic<bool> fsr4_invert_jitter{false};
     std::atomic<int> active_render_width{1920}, active_render_height{1080};
-    std::atomic<int> output_res{OutputDefault}; ///< index into OutputWidths
+    std::atomic<std::uint32_t> output_size{OutputNative}; ///< PackOutput
     /// Live resolution and preset changes (run.sh): 0 off by default (startup patch, fastest
     /// on the Steam Deck and older GPUs), -1 auto (strong discrete GPUs), 1 on. On restart.
     std::atomic<int> live_resolution{0};
@@ -132,7 +145,7 @@ struct Values {
     int startup_preset = NativeAA;
     int startup_upscaler = UpscalerOff;
     bool startup_object_motion = true;
-    int startup_output_res = OutputDefault;
+    std::uint32_t startup_output_size = OutputNative;
     int startup_live_resolution = 0;
 };
 
@@ -153,9 +166,10 @@ bool GraphicsNeedRestart();
 /// Writes the file (menu changes).
 void Save();
 
-/// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
-float PresetScale(int preset);
 const char* PresetName(int preset);
+/// The standard mode of a preset (NativeAA .. UltraPerformance) for upscalers with a fixed set
+/// of modes (FSR 4's models): Ultra Quality uses Quality's.
+int StandardMode(int preset);
 const char* UpscalerName(int upscaler);
 /// The name shown to the user ("off", "FSR 3.1", "DLSS", ...), for the overlay and the log.
 const char* UpscalerDisplayName(int upscaler);

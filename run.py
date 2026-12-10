@@ -143,6 +143,32 @@ def main():
                 env[key] = value
                 caller_env.add(key)
                 print(f'Debug setting from {debug_env.name}: {key}={value}', flush=True)
+    # GitHub #15: one round of AMD tests, a single debug_env.txt line SANCTUARY_AMD_TEST=1..8 per
+    # run instead of several settings. 1: as shipped (scene clean-up on); 2-4: clean-up off and one
+    # suspect changed (NVIDIA's shader paths, full barriers, GCN log2/exp2 results); 5: clean-up
+    # off, F11 statistics and the per-draw check of the scene colour.
+    amd_tests = {
+        '1': {},
+        '2': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_SAME_SPIRV': '1'},
+        '3': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_FULL_BARRIERS': '1'},
+        '4': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_STRICT_LOG_EXP': '1'},
+        '5': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_DIAG_STATS': '1',
+              'SANCTUARY_DIAG_DRAWS': '1'},
+        # Round 2: the heat-haze effect ps f7cec8557a910366 put every bad texel in the scene.
+        # 6: its alpha clamped to 0..1; 7: alpha and RGB clamped; 8: as 7 with the clean-up on.
+        '6': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_CLAMP_PS': 'f7cec8557a910366',
+              'SANCTUARY_CLAMP_PS_MODE': '1'},
+        '7': {'SANCTUARY_SANITIZE_SCENE': '0', 'SANCTUARY_CLAMP_PS': 'f7cec8557a910366',
+              'SANCTUARY_CLAMP_PS_MODE': '2'},
+        '8': {'SANCTUARY_CLAMP_PS': 'f7cec8557a910366', 'SANCTUARY_CLAMP_PS_MODE': '2'},
+    }
+    amd_test = env.get('SANCTUARY_AMD_TEST', '').strip()
+    if amd_test in amd_tests:
+        for key, value in amd_tests[amd_test].items():
+            env[key] = value
+            caller_env.add(key)
+        settings = ' '.join(f'{k}={v}' for k, v in amd_tests[amd_test].items()) or 'defaults'
+        print(f'AMD test {amd_test}: {settings}', flush=True)
     # Older names of the settings file (upstream's gow3.ini and sanctuary.ini) are taken over.
     for old_name in ('sanctuary.ini', 'gow3.ini'):
         if not (data / 'dw8xl.ini').exists() and (data / old_name).is_file():
@@ -342,10 +368,8 @@ def main():
             env.setdefault('SANCTUARY_WINDOW_ICON', str(out / 'window_icon.bmp'))
         except (ImportError, OSError):
             pass
-        # FSR 3 (experimental, dw8xl.ini upscaler=fsr3) runs at the render size as temporal
-        # anti-aliasing, not as a reduced-size preset. Linear image readbacks fix its corrupted
-        # textures.
-        env.setdefault('SANCTUARY_UPSCALE_PRESET', '0')
+        # FSR 3 / DLSS: the render scale is dw8xl.ini preset (launcher, in-game menu; 0 = native
+        # anti-aliasing). Linear image readbacks fix its corrupted textures.
         env.setdefault('SANCTUARY_READBACK_LINEAR', '1')
         patch_xml = profile[1] if profile else None
         if profile and mod_patch_files:

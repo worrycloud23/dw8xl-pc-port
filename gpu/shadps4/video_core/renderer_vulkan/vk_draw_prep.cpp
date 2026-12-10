@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "sanctuary_threads.h"
 #include "sanctuary_toggles.h"
 #include "common/thread.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/renderer_vulkan/vk_cpu_profile.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include <xxhash.h>
@@ -326,6 +328,7 @@ void DrawPreparation::Collect() {
 
 void DrawPreparation::ScannerLoop(std::stop_token stop) {
     Common::SetCurrentThreadName("sanctuary:DrawScan");
+    CpuProfile::SetRole(CpuProfile::Prep);
     SanctuaryThreads::MakeBackground();
     std::unique_ptr<AmdGpu::Regs> regs;
     u64 checksum = 0;
@@ -365,7 +368,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         submission->start_checksum = checksum;
         dirty.Clear();
         ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
+            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, &checksum, &dirty);
         });
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -380,6 +383,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
 
 void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     Common::SetCurrentThreadName(("sanctuary:DrawPrep" + std::to_string(index)).c_str());
+    CpuProfile::SetRole(CpuProfile::Prep);
     SanctuaryThreads::MakeBackground();
     auto regs = std::make_unique<AmdGpu::Regs>();
     constexpr u64 NoPosition = ~0ull;
@@ -405,6 +409,15 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     };
 
     while (!stop.stop_requested()) {
+        // sanctuary: the DW8XL profile turns the prepared draws off (NextDraw drops them), so a
+        // preparation here is a full pipeline lookup whose result no draw reads: eight threads
+        // walked RefreshGraphicsKey for nothing. That work also ran on a thread with no
+        // CpuProfile role, so it was charged to stage A and inflated its per-lookup numbers.
+        // The toggle is re-read every 250 ms: sleep, do not claim, and resume if it is cleared.
+        if (SanctuaryToggle::Disabled(SanctuaryToggle::DrawPreparation)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
+        }
         std::shared_ptr<Submission> target;
         {
             std::unique_lock lk{mutex};
@@ -437,7 +450,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         u32 ordinal = 0;
         arena = FlatArena{};
         ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
+            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, &checksum);
             if (!IsDirectDraw(header->type3.opcode)) {
                 return;
             }

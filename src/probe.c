@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
 #include <malloc.h>
@@ -97,7 +98,7 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     runtime_report();
     puts(entered_game ? "Original guest entry instructions executed; game initialization is incomplete." :
                         "Native libc initialization is incomplete; game entry has not run.");
-    fflush(NULL);
+    runtime_log_drain();
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
 #ifndef _WIN32
@@ -239,6 +240,7 @@ static DWORD WINAPI watchdog_thread(LPVOID unused) {
     Sleep(watchdog_seconds*1000u);
     fputs("STOP: watchdog timeout; thread stacks:\n",stderr);
     dump_threads();
+    runtime_log_drain();
     _exit(124);
 }
 /* SANCTUARY_DUMP_FILE=<file> (development): whenever that file appears, print the thread stacks and
@@ -398,8 +400,12 @@ static void report_exit_caller(void) {
     fflush(stderr);
 }
 static int fatal_reported;
+static void log_wait_written(int ms);
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
+    /* What was printed before the fault is in the log above the report (stdout goes through a
+     * writer thread; this report writes stderr directly). No stream lock is taken here. */
+    log_wait_written(200);
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     const CONTEXT *c=info->ContextRecord;
     char where[MAX_PATH+64];
@@ -423,8 +429,33 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
         fprintf(stderr,"  #%d %s\n",depth,where);
         rbp=frame[0];
     }
+    /* Host frames by their unwind data: Windows code and the runtime keep no rbp chain, so a
+     * fault inside ntdll printed nothing above. Stops at the first frame without unwind data
+     * (guest code: the rbp chain above covers it). */
+    {
+        CONTEXT u=*c;
+        fprintf(stderr,"  unwind:\n");
+        for (int depth=0; depth<32 && u.Rip; ++depth) {
+            describe_address(where,sizeof(where),(uintptr_t)u.Rip);
+            fprintf(stderr,"  u%d %s\n",depth,where);
+            DWORD64 base=0;
+            PRUNTIME_FUNCTION fn=RtlLookupFunctionEntry(u.Rip,&base,NULL);
+            if (!fn) {
+                /* A leaf function has no unwind data: its return address is at rsp. */
+                DWORD64 ret=0;
+                SIZE_T got=0;
+                if (depth || !ReadProcessMemory(GetCurrentProcess(),(void *)u.Rsp,&ret,sizeof(ret),&got) || got!=sizeof(ret)) break;
+                u.Rip=ret;
+                u.Rsp+=8;
+                continue;
+            }
+            PVOID handler_data=NULL;
+            DWORD64 establisher=0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,u.Rip,fn,&u,&handler_data,&establisher,NULL);
+        }
+    }
     if (isa_table) isa_rewrite_report(isa_table,stderr);
-    fflush(NULL);
+    runtime_log_drain();
     TerminateProcess(GetCurrentProcess(),3);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -891,6 +922,7 @@ void runtime_restart(void) {
     }
     CloseHandle(process.hThread); CloseHandle(process.hProcess);
     /* The new launch waits for this process's GPU device to go away (run.py --after). */
+    runtime_log_drain();
     TerminateProcess(GetCurrentProcess(),0);
 #else
     const char *command = getenv("SANCTUARY_RESTART_COMMAND");
@@ -924,6 +956,94 @@ static int cpu_supported(char *missing, size_t size) {
     return 1;
 }
 
+/* sanctuary (GitHub #17): stdout reaches the log through a pipe that a writer thread copies to the
+ * file, so a printf never waits for the disk. Writes to run.log now and then took 40 ms to over a
+ * second (the stdout lock held while a write was slow), and the GPU command thread or the draw
+ * recorder that was printing its statistics stalled the frame that long. stderr (crash reports)
+ * still writes the file directly. Only when stdout is a file (the launcher's run.log);
+ * SANCTUARY_SYNC_STDOUT=1 keeps the direct writes. */
+#ifdef _WIN32
+static HANDLE log_file, log_pipe, log_pipe_write, log_written;
+/* Copies the pipe to the file. A NUL byte is a marker from log_wait_written: everything before it
+ * is in the file once it is reached (the pipe keeps order), so it sets log_written. */
+static DWORD WINAPI log_writer(LPVOID unused) {
+    (void)unused;
+    static char buffer[1 << 16];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(log_pipe, buffer, sizeof(buffer), &got, NULL) || !got) {
+            /* The pipe closed: setup failed, or the C runtime closed stdout while the process
+             * ends. Not exiting keeps this thread out of the loader's shutdown. */
+            if (log_pipe_write) Sleep(INFINITE);
+            return 0;
+        }
+        DWORD from = 0;
+        for (DWORD i = 0; i <= got; ++i) {
+            if (i < got && buffer[i]) continue;
+            for (DWORD done = from; done < i;) {
+                DWORD put = 0;
+                if (!WriteFile(log_file, buffer + done, i - done, &put, NULL) || !put) break;
+                done += put;
+            }
+            if (i < got) SetEvent(log_written);
+            from = i + 1;
+        }
+    }
+}
+#endif
+/* Waits up to `ms` until the writer has put everything printed so far into the file. Takes no
+ * stream lock (the crash handler calls it). No peeking at the pipe: the writer's pending read
+ * would hold that call back (a synchronous handle runs one request at a time). */
+static void log_wait_written(int ms) {
+#ifdef _WIN32
+    if (!log_pipe_write) return;
+    const char marker = 0;
+    DWORD put = 0;
+    ResetEvent(log_written);
+    if (!WriteFile(log_pipe_write, &marker, 1, &put, NULL) || put != 1) return;
+    WaitForSingleObject(log_written, (DWORD)ms);
+#else
+    (void)ms;
+#endif
+}
+void runtime_log_drain(void) {
+    fflush(NULL);
+    log_wait_written(2000);
+}
+static void log_drain_at_exit(void) { runtime_log_drain(); }
+static void log_start_writer(void) {
+#ifdef _WIN32
+    const char *sync = getenv("SANCTUARY_SYNC_STDOUT");
+    if (sync && sync[0] == '1') return;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE || GetFileType(out) != FILE_TYPE_DISK) return;
+    HANDLE read_end, write_end;
+    if (!DuplicateHandle(GetCurrentProcess(), out, GetCurrentProcess(), &log_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    log_written = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!log_written || !CreatePipe(&read_end, &write_end, NULL, 4u << 20)) { CloseHandle(log_file); return; }
+    log_pipe = read_end;
+    HANDLE thread = CreateThread(NULL, 0, log_writer, NULL, 0, NULL);
+    int fd = thread ? _open_osfhandle((intptr_t)write_end, _O_WRONLY | _O_BINARY) : -1;
+    if (fd < 0) {
+        /* Nothing was redirected: the writer (if any) ends when the pipe closes. */
+        CloseHandle(write_end);
+        if (thread) CloseHandle(thread);
+        log_pipe = NULL;
+        return;
+    }
+    SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    CloseHandle(thread);
+    fflush(stdout);
+    const int mode = _setmode(1, _O_BINARY);
+    if (_dup2(fd, 1) != 0) { _close(fd); log_pipe = NULL; return; }
+    _close(fd);
+    if (mode != -1) _setmode(1, mode);
+    log_pipe_write = (HANDLE)_get_osfhandle(1);
+    SetStdHandle(STD_OUTPUT_HANDLE, log_pipe_write);
+    atexit(log_drain_at_exit); /* registered first, so it runs after every other exit handler */
+#endif
+}
+
 int main(int argc, char **argv) {
 #ifndef _WIN32
     /* SANCTUARY_DEBUGGABLE=1 (development): any process of this user may read this one's memory
@@ -932,6 +1052,7 @@ int main(int argc, char **argv) {
       if (d && d[0] == '1') prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); }
 #endif
     setvbuf(stdout, NULL, _IONBF, 0);
+    log_start_writer();
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
@@ -1233,7 +1354,7 @@ int main(int argc, char **argv) {
             ++missing;
         }
         printf("Imports: %" PRIu64 " missing\n",missing);
-        fflush(NULL);
+        runtime_log_drain();
         _exit(missing ? 1 : 0); /* no destructors: GPU threads are running */
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
@@ -1248,7 +1369,7 @@ int main(int argc, char **argv) {
         IsaReport r = isa_rewrite_apply(isa_table, image, stubs, isa_sets);
         if (r.unsupported_needed) {
             printf("STOP: this CPU lacks %s and %u sites use encodings the rewrite cannot emulate\n", missing, r.unsupported_needed);
-            fflush(NULL);
+            runtime_log_drain();
             _exit(20); /* no destructors: GPU threads are running */
         }
         if (isa_sets == 0xffffffffu) printf("ISA: forced rewrite of all %u sites (SANCTUARY_ISA_REWRITE=1), %u skipped\n", r.rewritten, r.skipped);

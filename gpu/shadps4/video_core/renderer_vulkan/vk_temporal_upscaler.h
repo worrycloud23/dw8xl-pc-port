@@ -87,9 +87,13 @@ public:
 
     /// DW8XL: the post chain starts (its first draw into a smaller target): FSR 3 on this
     /// frame's HDR scene color, written back for the game's post, tonemap and HUD.
-    /// Returns true when it handled this frame (frame generation's inputs are then set).
+    /// Returns true when it handled this frame (frame generation's inputs are then set, unless
+    /// Scaled). After a dispatch the post chain is drawn in the post stage (SceneTargets).
     bool RunBeforePost();
 
+    /// The output differs from the guest frame (e.g. 4K for 1920x1080; or the patched render
+    /// size): the display buffer and the UI are drawn at the output size.
+    [[nodiscard]] bool Scaled() const;
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool RasterScaling() const;
@@ -206,15 +210,9 @@ private:
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
-    /// Render size below the scaled-preset output size (the resolution patch is on).
-    [[nodiscard]] bool Scaled() const;
-    /// A target of the patched render size: the game allocates it with aligned dimensions
-    /// (a 1916x1078 scene in 1916x1080 targets).
-    [[nodiscard]] bool RenderTarget(u32 w, u32 h) const {
-        if (!scaled_session) return w == 1920 && h == 1080;
-        return w >= render_width && h >= render_height && w < render_width + 8 &&
-               h < render_height + 8;
-    }
+    /// A target of the guest frame size (SceneResolution::Geometry); with the patched render
+    /// size, aligned dimensions too (a 1916x1078 scene in 1916x1080 targets).
+    [[nodiscard]] bool RenderTarget(u32 w, u32 h) const;
     /// The scene's size inside a `w` x `h` render target: the game's viewport.
     [[nodiscard]] std::array<u32, 2> SceneSize(u32 w, u32 h) const;
     // The scene color is drawn into a reduced SceneTargets proxy (live presets).
@@ -273,7 +271,7 @@ private:
     bool DisplayUpscaleSize(u32 w, u32 h, u32& ow, u32& oh) const;
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< SANCTUARY_PRESET_FILE polling
-    int applied_output = -1;
+    u32 applied_output = 0; ///< SanctuarySettings::output_size (0: none yet)
     bool snapshot_taken = false;
     /// DW8XL: a draw into another target since the scene color pass began (its effects pass
     /// comes back to the scene color after the glow layer).
@@ -290,7 +288,8 @@ private:
     u32 width = 0, height = 0;             ///< render size
     u32 out_width = 0, out_height = 0;     ///< output size of the context
     bool context_hdr = true;
-    u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets
+    /// The output size setting; 1920x1080 is "native" (SceneResolution::EffectiveOutput).
+    u32 target_width = 1920, target_height = 1080;
     u64 ui_trigger_vs = 0x34e8a281;
     VideoCore::ImageId ldr_target{};
     VideoCore::ImageId ui_color{}, ui_depth{};

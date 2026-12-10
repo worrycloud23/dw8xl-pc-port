@@ -123,6 +123,14 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
             const IR::F32 focus = ir.Imm32(127.0f / 255.0f);
             converted = IR::F32{ir.FPFma(ir.FPSub(converted, focus), ir.Imm32(scale), focus)};
         }
+        // sanctuary (GitHub #15): SANCTUARY_CLAMP_PS: on AMD a DW8XL heat-haze effect blends its
+        // colour with an alpha that leaves [0, 1], and the scene takes Inf and negative texels.
+        if (profile.clamp_ps_mode != 0 && info.pgm_hash == profile.clamp_ps_hash &&
+            (i == 3 || profile.clamp_ps_mode >= 2)) {
+            const IR::F32 no_nan{ir.Select(ir.FPIsNan(converted), ir.Imm32(0.0f), converted)};
+            converted = IR::F32{ir.FPClamp(no_nan, ir.Imm32(0.0f),
+                                           ir.Imm32(i == 3 ? 1.0f : 65504.0f))};
+        }
         ir.SetAttribute(mrt, converted, i);
     }
     // knack_pc: the unswapped alpha as the second blend source (AlphaToSrc1 in

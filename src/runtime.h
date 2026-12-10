@@ -20,6 +20,9 @@ typedef void (ABI *GuestCallback)(void);
 void runtime_start(uint64_t capabilities);
 uintptr_t runtime_resolve(const char *name, int is_data);
 void runtime_report(void);
+/* sanctuary: flushes the C streams and waits until stdout's writer thread has written everything
+ * to the log (probe.c); call it before _exit or TerminateProcess. */
+void runtime_log_drain(void);
 /* Called at the end of runtime_report (the loader adds its own counters). */
 void runtime_set_report_hook(void (*hook)(void));
 void runtime_finalize(void *dso);

@@ -41,18 +41,29 @@ static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
 
 static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 
+// sanctuary: the task suspends between two packets; the time it is not running is charged to
+// Pm4Yield (SANCTUARY_FRAME_STATS: "CPU stage A detail"), and the lap restarts on resume so the
+// time the thread spent elsewhere is not billed to the packet that follows.
 #define YIELD(name)                                                                                \
     FIBER_EXIT;                                                                                    \
-    co_yield {};                                                                                   \
+    {                                                                                              \
+        const auto suspended = Vulkan::CpuProfile::Now();                                          \
+        co_yield {};                                                                               \
+        Vulkan::CpuProfile::WaitSince(Vulkan::CpuProfile::Pm4Yield, suspended);                    \
+        Vulkan::CpuProfile::Begin();                                                               \
+    }                                                                                              \
     FIBER_ENTER(name);
 
 #define YIELD_CE() YIELD(ccb_task_name)
 #define YIELD_GFX() YIELD(dcb_task_name)
 #define YIELD_ASC(id) YIELD(acb_task_name[id])
 
+// A nested task runs in this thread's frame: its own Sections charge its time, the lap starts
+// again when it suspends.
 #define RESUME(task, name)                                                                         \
     FIBER_EXIT;                                                                                    \
     task.handle.resume();                                                                          \
+    Vulkan::CpuProfile::Begin();                                                                   \
     FIBER_ENTER(name);
 
 #define RESUME_CE(task) RESUME(task, ccb_task_name)
@@ -86,6 +97,7 @@ Liverpool::~Liverpool() {
 }
 
 void Liverpool::ProcessCommands() {
+    const Vulkan::CpuProfile::Section commands{Vulkan::CpuProfile::Pm4Commands};
     // Process incoming commands with high priority
     while (num_commands) {
         // sanctuary: commands touch the caches and the scheduler: the draw recording thread must
@@ -97,12 +109,19 @@ void Liverpool::ProcessCommands() {
         }
         Common::UniqueFunction<void> callback{};
         {
+            // sanctuary: the guest enqueues under the same lock, and so does the presenter unless
+            // presents have a queue of their own: a slow one there shows up here.
+            const auto lock_start = Vulkan::CpuProfile::Now();
             std::scoped_lock lk{submit_mutex};
+            Vulkan::CpuProfile::WaitSince(Vulkan::CpuProfile::Pm4Lock, lock_start);
             callback = std::move(command_queue.front());
             command_queue.pop();
             --num_commands;
         }
         callback();
+        // sanctuary: how many guest commands (flips, buffer flushes, texture resolves) this
+        // thread ran, to read "commands X ms" as per-command cost (SANCTUARY_FRAME_STATS).
+        Vulkan::CpuProfile::Count(Vulkan::CpuProfile::CmdCount);
     }
 }
 
@@ -135,6 +154,9 @@ void Liverpool::Process(std::stop_token stoken) {
         if (stoken.stop_requested()) {
             break;
         }
+        // sanctuary: the lap starts here: the sleep above is Idle, and would otherwise be billed to
+        // the first bucket of the next packet (SANCTUARY_FRAME_STATS).
+        Vulkan::CpuProfile::Begin();
 
         VideoCore::StartCapture();
 
@@ -156,6 +178,9 @@ void Liverpool::Process(std::stop_token stoken) {
                 task = queue.submits.front();
             }
             task.resume();
+            // sanctuary: the task ran to its next suspension; this loop's own bookkeeping is not
+            // part of it (the task's Sections restart the lap themselves).
+            Vulkan::CpuProfile::Begin();
 
             if (task.done()) {
                 task.destroy();
@@ -440,8 +465,12 @@ bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_ENTER(ccb_task_name);
+    Vulkan::CpuProfile::Begin();
 
     while (!ccb.empty()) {
+        // sanctuary: the constant engine's buffers are parsed on this thread too (they interleave
+        // with the packets of the graphics buffer): charged like a nested buffer.
+        const Vulkan::CpuProfile::Section nested{Vulkan::CpuProfile::Pm4Indirect};
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
@@ -524,7 +553,7 @@ u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
     return checksum;
 }
 
-void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header, u64& checksum,
+void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header, u64* checksum,
                                              RegDirty* dirty) {
     const u32 count = header->type3.NumWords();
     const auto* payload = reinterpret_cast<const u32*>(header + 2);
@@ -642,7 +671,9 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     default:
         return;
     }
-    checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
+    if (checksum) {
+        *checksum = HashRegisterPacket(*checksum, reinterpret_cast<const u32*>(header), count + 1);
+    }
 }
 
 // sanctuary: SANCTUARY_DCB_STATS=1 — structure of graphics command buffers (read-only scan, printed every
@@ -752,12 +783,19 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq) {
     FIBER_ENTER(dcb_task_name);
+    Vulkan::CpuProfile::Begin();
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     if (draw_prep) {
         draw_prep->BeginSubmission(seq, regs, gfx_reg_checksum);
     }
+    // sanctuary: the register checksum only matches prepared draws to this thread's state. With
+    // draw preparation off (DW8XL's profile) hashing every register word cost about 0.2 us per
+    // draw for nothing. Switched on mid-run, the checksums differ until the next submission and
+    // prepared draws are not used meanwhile.
+    u64* const reg_checksum =
+        SanctuaryToggle::Disabled(SanctuaryToggle::DrawPreparation) ? nullptr : &gfx_reg_checksum;
     static const bool dcb_stats = EmulatorSettingsImpl::Flag("SANCTUARY_DCB_STATS", false);
     const int dcb_depth = g_dcb_depth;
     if (dcb_stats) {
@@ -778,6 +816,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
+        // sanctuary: the whole packet is charged to Pm4Header (the glue: header read, switch,
+        // NextPacket, PlayCommands); the Sections inside cut the pieces out of it
+        // (SANCTUARY_FRAME_STATS: "CPU stage A detail").
+        const Vulkan::CpuProfile::Section packet{Vulkan::CpuProfile::Pm4Header};
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -798,11 +840,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
-            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
+            {
+                const Vulkan::CpuProfile::Section registers{Vulkan::CpuProfile::Pm4Regs};
+                ApplyGraphicsRegisterPacket(regs, header, reg_checksum, &pipe_dirty);
+            }
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
                 !(opcode == PM4ItOpcode::DmaData &&
                   reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
+                const Vulkan::CpuProfile::Section drain{Vulkan::CpuProfile::Pm4Drain};
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                 // They may write guest memory: not before fences deferred earlier.
                 rasterizer->WaitDeferredSignals();
@@ -1109,6 +1155,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchDirect: {
+                const Vulkan::CpuProfile::Section dispatch{Vulkan::CpuProfile::Pm4Dispatch};
                 const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
                 auto& cs_program = GetCsRegs();
                 cs_program.dim_x = dispatch_direct->dim_x;
@@ -1128,6 +1175,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchIndirect: {
+                const Vulkan::CpuProfile::Section dispatch{Vulkan::CpuProfile::Pm4Dispatch};
                 const auto* dispatch_indirect =
                     reinterpret_cast<const PM4CmdDispatchIndirect*>(header);
                 auto& cs_program = GetCsRegs();
@@ -1158,6 +1206,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::EventWrite: {
+                const Vulkan::CpuProfile::Section events{Vulkan::CpuProfile::Pm4Events};
                 const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
                 LOG_DEBUG(Render, "Encountered EventWrite: event_type = {}, event_index = {}",
                           magic_enum::enum_name(event->event_type.Value()),
@@ -1187,6 +1236,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::EventWriteEos: {
+                const Vulkan::CpuProfile::Section events{Vulkan::CpuProfile::Pm4Events};
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
                 if (rasterizer &&
                     rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos))) {
@@ -1195,6 +1245,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::EventWriteEop: {
+                const Vulkan::CpuProfile::Section events{Vulkan::CpuProfile::Pm4Events};
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
                 if (rasterizer) {
                     if (rasterizer->RunInOrder(&RunEventWriteEop, event_eop, sizeof(*event_eop))) {
@@ -1206,6 +1257,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DmaData: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
@@ -1220,6 +1272,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WriteData: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 ASSERT(!write_data->wr_one_addr.Value());
@@ -1240,6 +1293,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::CopyData: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 const auto* copy_data = reinterpret_cast<const PM4CmdCopyData*>(header);
                 LOG_WARNING(Render,
                             "unhandled IT_COPY_DATA src_sel = {}, dst_sel = {}, "
@@ -1250,6 +1304,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::MemSemaphore: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
                 if (mem_semaphore->IsSignaling()) {
                     mem_semaphore->Signal();
@@ -1266,6 +1321,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::Rewind: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 if (!rasterizer) {
                     break;
                 }
@@ -1276,6 +1332,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                const Vulkan::CpuProfile::Section mem_ops{Vulkan::CpuProfile::Pm4MemOps};
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -1313,6 +1370,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::IndirectBuffer: {
+                const Vulkan::CpuProfile::Section indirect{Vulkan::CpuProfile::Pm4Indirect};
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
                 if (indirect_buffer->chain) {
                     // A chained buffer replaces the current one: the CP never comes back to the
@@ -1420,6 +1478,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
+    Vulkan::CpuProfile::Begin();
     auto& queue = asc_queues[{vqid}];
 
     struct IndirectPatch {

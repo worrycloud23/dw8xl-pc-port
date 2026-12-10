@@ -338,7 +338,7 @@ void VideoOutDriver::Flip(const Request& req) {
         intervals.push_back(frame_ms);
         last = now;
         // Stall diagnostics: what happened during a long frame.
-        static u64 last_gpu_ns, last_images, last_image_bytes, last_buffer_bytes;
+        static u64 last_gpu_time, last_images, last_image_bytes, last_buffer_bytes;
         static u64 last_t[6], last_minflt, last_sigf, last_pc, last_pp, last_rc, last_rp;
         const u64 pc = SanctuaryStats::protect_calls.load(), pp = SanctuaryStats::protect_pages.load(),
                   rc = SanctuaryStats::protect_revoke_calls.load(), rp = SanctuaryStats::protect_revoke_pages.load();
@@ -391,9 +391,18 @@ void VideoOutDriver::Flip(const Request& req) {
         static u64 last_flip_tsc = __rdtsc(), window_tsc = last_flip_tsc;
         const auto profile = Vulkan::CpuProfile::Take();
         const u64 flip_tsc = __rdtsc();
+        // Stage A active (awake) vs. the CPU time the thread really ran: the difference is time it
+        // spent blocked (the submit lock, the queue locks) or off the CPU.
+        u64 frame_active = 0, frame_lock = 0;
         if (stall) {
-            Vulkan::CpuProfile::Print("       ", Vulkan::CpuProfile::Delta(profile, last_profile),
-                                      1.0, flip_tsc - last_flip_tsc, false);
+            const auto frame_profile = Vulkan::CpuProfile::Delta(profile, last_profile);
+            Vulkan::CpuProfile::Print("       ", frame_profile, 1.0, flip_tsc - last_flip_tsc,
+                                      false);
+            const u64 wall = flip_tsc - last_flip_tsc;
+            frame_active = wall > frame_profile[Vulkan::CpuProfile::StageA][Vulkan::CpuProfile::Idle]
+                               ? wall - frame_profile[Vulkan::CpuProfile::StageA][Vulkan::CpuProfile::Idle]
+                               : 0;
+            frame_lock = frame_profile[Vulkan::CpuProfile::StageA][Vulkan::CpuProfile::Pm4Lock];
         }
         last_profile = profile;
         last_flip_tsc = flip_tsc;
@@ -422,19 +431,18 @@ void VideoOutDriver::Flip(const Request& req) {
                   vol = SanctuaryStats::gpu_vol_switches.load();
         u64 gpu_ns = 0;
 #ifdef _WIN32
-        // sanctuary: Windows has no per-thread clock id; the thread's user + kernel time instead.
+        // sanctuary: Windows has no per-thread clock id. GetThreadTimes only lands on the 15.6 ms
+        // timer tick (every "on CPU" used to read 15.6 / 31.2 / 140.6), which is far too coarse to
+        // tell "blocked on a lock" from "not scheduled": QueryThreadCycleTime counts the cycles the
+        // thread actually ran, at TSC resolution (the same clock CyclesPerMs calibrates).
         static HANDLE gpu_thread = nullptr;
         if (!gpu_thread) {
             if (const unsigned long id = SanctuaryStats::gpu_thread_id.load()) {
                 gpu_thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
             }
         }
-        if (FILETIME created, exited, kernel, user;
-            gpu_thread && GetThreadTimes(gpu_thread, &created, &exited, &kernel, &user)) {
-            const auto ns = [](const FILETIME& t) {
-                return ((u64(t.dwHighDateTime) << 32) | t.dwLowDateTime) * 100;
-            };
-            gpu_ns = ns(kernel) + ns(user);
+        if (ULONG64 cycles = 0; gpu_thread && QueryThreadCycleTime(gpu_thread, &cycles)) {
+            gpu_ns = cycles;
         }
 #else
         if (const int clock = SanctuaryStats::gpu_thread_clock.load(); clock != -1) {
@@ -447,9 +455,17 @@ void VideoOutDriver::Flip(const Request& req) {
         const u64 image_bytes = SanctuaryStats::image_upload_bytes.load();
         const u64 buffer_bytes = SanctuaryStats::buffer_upload_bytes.load();
         if (stall) {
-            std::printf("       GPU thread on CPU %.1f ms; %llu images registered, "
+            const double cpm = Vulkan::CpuProfile::CyclesPerMs();
+#ifdef _WIN32
+            const double on_cpu = (gpu_ns - last_gpu_time) / cpm; // cycles
+#else
+            const double on_cpu = (gpu_ns - last_gpu_time) / 1e6; // nanoseconds
+#endif
+            const double active = frame_active / cpm;
+            std::printf("       GPU thread on CPU %.1f ms of %.1f active (%.1f ms off CPU, "
+                        "%.1f of it in the submit lock); %llu images registered, "
                         "%.1f MB image uploads, %.1f MB buffer uploads\n",
-                        (gpu_ns - last_gpu_ns) / 1e6,
+                        on_cpu, active, std::max(0.0, active - on_cpu), frame_lock / cpm,
                         static_cast<unsigned long long>(images - last_images),
                         (image_bytes - last_image_bytes) / 1e6,
                         (buffer_bytes - last_buffer_bytes) / 1e6);
@@ -505,7 +521,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_user = user_us;
         last_invol = invol;
         last_vol = vol;
-        last_gpu_ns = gpu_ns;
+        last_gpu_time = gpu_ns;
         last_images = images;
         last_image_bytes = image_bytes;
         last_buffer_bytes = buffer_bytes;
@@ -563,8 +579,10 @@ void VideoOutDriver::Flip(const Request& req) {
                                 proxy / frames, native / frames);
                 }
             }
-            Vulkan::CpuProfile::Print("", Vulkan::CpuProfile::Delta(profile, window_profile),
-                                      frames, flip_tsc - window_tsc, true);
+            const auto window_delta = Vulkan::CpuProfile::Delta(profile, window_profile);
+            Vulkan::CpuProfile::Print("", window_delta, frames, flip_tsc - window_tsc, true);
+            // sanctuary: the per-draw split of stage A (SANCTUARY_PERF_DIAG=1).
+            Vulkan::CpuProfile::PrintStageADetail("", window_delta, frames);
             window_profile = profile;
             window_tsc = flip_tsc;
             presenter->GetRasterizer().GetPipelineCache().ReportCompilerStats();

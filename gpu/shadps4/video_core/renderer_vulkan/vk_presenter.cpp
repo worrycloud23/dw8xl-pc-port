@@ -655,6 +655,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    bool from_proxy = false; ///< a scene proxy larger than the guest buffer
     if (upscaled) {
         const auto device = instance.GetDevice();
         image_view = Check(device.createImageView({
@@ -688,15 +689,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     vk::ImageLayout::eTransferSrcOptimal, image.info.size.width,
                     image.info.size.height, "display", frame_dump_index);
         }
-        // sanctuary: a display buffer drawn at a larger render resolution (scene proxies, e.g.
+        // sanctuary: a display buffer drawn at a larger raster size (scene proxies, e.g.
         // 3840x2160 for a 1920x1080 guest) is shown from its proxy: resolving it to the guest
-        // size first threw the extra pixels away.
+        // size first threw the extra pixels away. The proxy of either stage (the next frame's
+        // scene may have started): the one holding the newest content.
         auto& scene_targets = rasterizer->GetSceneTargets();
-        const auto proxy_size = scene_targets.ProxySize(image);
         std::optional<SceneTargets::Target> proxy;
-        if (scene_targets.Reduced() && proxy_size.width > image.info.size.width &&
-            scene_targets.Eligible(image)) {
-            proxy = scene_targets.SampleProxy(image, view_info);
+        if (image.scene_proxy) {
+            proxy = scene_targets.DisplayProxy(image, view_info);
             // Diagnostics for black flashes at larger render sizes: frames that switch between
             // the proxy and the guest-size buffer (the first 200 switches).
             static int last = -1, switches = 0;
@@ -712,7 +712,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }
         if (proxy) {
             image_view = proxy->view;
-            image_size = vk::Extent2D{proxy_size.width, proxy_size.height};
+            image_size = proxy->extent;
+            from_proxy = true;
             if (frame_dump) {
                 const auto to = [&](vk::ImageLayout from, vk::ImageLayout layout) {
                     const vk::ImageMemoryBarrier2 barrier{
@@ -738,8 +739,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             if (!logged) {
                 logged = true;
                 std::printf("Presenter: display buffer %ux%u shown at its render size %ux%u\n",
-                            image.info.size.width, image.info.size.height, proxy_size.width,
-                            proxy_size.height);
+                            image.info.size.width, image.info.size.height, image_size.width,
+                            image_size.height);
             }
         } else {
             image_view = *image.FindView(view_info).image_view;
@@ -864,8 +865,6 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             cmdbuf.copyImageToBuffer(frame->image, vk::ImageLayout::eGeneral, buffer, regions);
             static u64 probe_frame = 0;
             const u64 number = ++probe_frame;
-            const bool from_proxy = image_size.width > 1920 && image_size.height > 1080 &&
-                                    image_size.height * 16 == image_size.width * 9;
             draw_scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer,
                                                    allocation, info, number, from_proxy,
                                                    w = image_size.width, h = image_size.height,

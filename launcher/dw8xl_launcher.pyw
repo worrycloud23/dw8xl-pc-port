@@ -58,6 +58,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk   # noqa: E402
 
 import game_profiles                                   # noqa: E402
 from i18n import tr                                    # noqa: E402
+import exit_diagnosis                                  # noqa: E402
 
 TITLE = 'DW8XL Port'
 CONFIG = DATA / 'launcher.json'
@@ -77,20 +78,48 @@ INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rc
                 'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'mouse_lock': '0',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
-                'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100'}
+                'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0'}
 # dw8xl.ini glyph_style: the button icons in the game (run.py, scripts/button_icons.py).
 GLYPH_STYLES = [('auto', tr('自动（按连接的手柄）')), ('xbox', 'Xbox'), ('playstation', 'PlayStation')]
 TEMPORAL_AA = [('off', tr('关')), ('fsr3', 'FSR 3'), ('dlss', tr('DLSS（NVIDIA RTX）'))]
+# dw8xl.ini preset: the 3D scene's size for FSR 3 / DLSS, the output divided by
+# SceneResolution::PresetScale (docs/RESOLUTION.md); stored values, listed by size. The in-game menu
+# changes it live.
+PRESETS = [('0', tr('原生（只抗锯齿）')), ('5', tr('超级质量（77%）')), ('1', tr('质量（67%）')),
+           ('2', tr('平衡（59%）')), ('3', tr('性能（50%）')), ('4', tr('超高性能（33%）'))]
 MIRRORS = [('', tr('官方源')), ('tuna', tr('清华 TUNA 镜像')), ('ustc', tr('中科大 USTC 镜像'))]   # scripts/toolchain.py
 DISPLAY_MODES = [('windowed', tr('窗口')), ('borderless', tr('无边框全屏')), ('fullscreen', tr('独占全屏'))]
 ANISOTROPY = ['0', '2', '4', '8', '16']
 # dw8xl.ini render_resolution: the wide sizes patches/DW8XL.xml supports (1080 lines; run.py).
 ASPECTS = [('native', tr('16:9（1920×1080）')), ('2560x1080', tr('21:9 超宽（2560×1080）')),
            ('3840x1080', tr('32:9 超宽（3840×1080）'))]
-# dw8xl.ini output_res: the size the 3D scene is drawn at and shown (16:9 only; the game itself stays
-# 1920x1080 and the runtime draws its scene at this size).
-OUTPUT_RESOLUTIONS = [('1920x1080', tr('1920×1080（原生）')), ('2560x1440', tr('2560×1440（实验性）')),
-                      ('3840x2160', tr('3840×2160（实验性）'))]
+# dw8xl.ini output_res: the size the 3D scene and the HUD are drawn at and shown (the game itself keeps
+# its size; docs/RESOLUTION.md). Per aspect ratio (ASPECTS key), its native size first. Older launchers
+# stored 1920x1080 with the ultrawide sizes too: the runtime reads 1920x1080 as native for every aspect.
+OUTPUT_RESOLUTIONS = {
+    'native': [('1920x1080', tr('1920×1080（原生）')), ('2560x1440', tr('2560×1440（实验性）')),
+               ('3840x2160', tr('3840×2160（实验性）'))],
+    '2560x1080': [('2560x1080', tr('2560×1080（原生）')), ('3440x1440', tr('3440×1440（实验性）')),
+                  ('5120x2160', tr('5120×2160（实验性）'))],
+    '3840x1080': [('3840x1080', tr('3840×1080（原生）')), ('5120x1440', tr('5120×1440（实验性）'))],
+}
+
+
+def output_choices(aspect):
+    """(output_res, label) choices for an ASPECTS key; a size set by hand gets the 16:9 list."""
+    return OUTPUT_RESOLUTIONS.get(aspect, OUTPUT_RESOLUTIONS['native'])
+
+
+def output_label(aspect, value):
+    """The label of an output_res value: 1920x1080 is native for every aspect; a size the list has not
+    got (set by hand) is shown as it is."""
+    choices = output_choices(aspect)
+    return choices[0][1] if value == '1920x1080' else dict(choices).get(value, value)
+
+
+def output_value(aspect, label):
+    """The output_res value of a label (the inverse of output_label)."""
+    return {n: k for k, n in output_choices(aspect)}.get(label, label)
 # dw8xl.ini camera_distance: percent of the game's battle camera distance (Camera Distance patch).
 LANGUAGES = [('auto', '自动 / Auto'), ('zh', '中文'), ('en', 'English')]   # i18n.py; shown as they are
 CAMERA_DISTANCES = [('100', tr('默认')), ('115', '115%'), ('130', '130%'), ('150', '150%'), ('175', '175%'),
@@ -374,6 +403,7 @@ class Launcher(tk.Tk):
             'anisotropy': tk.StringVar(value=ini['anisotropy'] if ini['anisotropy'] in ANISOTROPY else '16'),
             'fxaa': tk.BooleanVar(value=ini['fxaa'] == '1'),
             'temporal_aa': tk.StringVar(value=dict(TEMPORAL_AA).get(ini['temporal_aa'], tr('关'))),
+            'preset': tk.StringVar(value=dict(PRESETS).get(ini['preset'], PRESETS[0][1])),
             'frame_gen': tk.BooleanVar(value=ini['frame_generation'] == '1'),
             'object_motion': tk.BooleanVar(value=ini['object_motion'] == '1'),
             'rcas': tk.BooleanVar(value=ini['rcas'] == '1'),
@@ -385,7 +415,7 @@ class Launcher(tk.Tk):
             'glyph_style': tk.StringVar(value=dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1])),
             # A size the list has not got (set by hand) is shown as it is and kept.
             'aspect': tk.StringVar(value=dict(ASPECTS).get(ini['render_resolution'], ini['render_resolution'])),
-            'output_res': tk.StringVar(value=dict(OUTPUT_RESOLUTIONS).get(ini['output_res'], ini['output_res'])),
+            'output_res': tk.StringVar(value=output_label(ini['render_resolution'], ini['output_res'])),
             'camera_distance': tk.StringVar(value=dict(CAMERA_DISTANCES).get(ini['camera_distance'],
                                                                               ini['camera_distance'])),
             'perf_stats': tk.BooleanVar(value=bool(self.cfg['perf_stats'])),
@@ -458,6 +488,10 @@ class Launcher(tk.Tk):
         self.wrap_width = width
         for label in self.wrap_labels:
             label.config(wraplength=width)
+
+    def aspect_key(self):
+        """The dw8xl.ini render_resolution of the aspect choice (ASPECTS; a size set by hand as it is)."""
+        return {n: k for k, n in ASPECTS}.get(self.v['aspect'].get(), self.v['aspect'].get())
 
     def tip(self, widget, text):
         """A hover hint on a widget: the label stays short, the explanation lives in the tooltip."""
@@ -559,6 +593,12 @@ class Launcher(tk.Tk):
         ttk.Label(aa, text=tr('时间抗锯齿')).pack(side='left')
         ttk.Combobox(aa, textvariable=self.v['temporal_aa'], state='readonly', width=18,
                      values=[n for _, n in TEMPORAL_AA]).pack(side='left', padx=(4, 0))
+        ttk.Label(aa, text=tr('超分档位')).pack(side='left', padx=(12, 0))
+        preset = ttk.Combobox(aa, textvariable=self.v['preset'], state='readonly', width=14,
+                              values=[n for _, n in PRESETS])
+        preset.pack(side='left', padx=(4, 0))
+        self.tip(preset, tr('FSR 3 / DLSS 时 3D 场景先按这个比例缩小渲染，再放大到「渲染分辨率」，界面保持清晰：'
+                            '更流畅，画面略软。原生 = 不缩小，只做抗锯齿（DLSS 下即 DLAA）。游戏里也能改。'))
         fxaa = ttk.Checkbutton(aa, variable=self.v['fxaa'], text=tr('FXAA'))
         fxaa.pack(side='left', padx=12)
         self.tip(fxaa, tr('配合 FSR 3 / DLSS 可再平滑光效边缘，略微变软。'))
@@ -579,11 +619,19 @@ class Launcher(tk.Tk):
                               values=[n for _, n in ASPECTS])
         self.tip(aspect, tr('超宽画面：3D 场景铺满全宽，界面和过场影片保持 16:9 居中；16:9 屏幕上会上下留黑边。'))
         self.row(page, 9, tr('画面比例'), aspect)
-        output_res = ttk.Combobox(page, textvariable=self.v['output_res'], state='readonly',
-                                  width=24, values=[n for _, n in OUTPUT_RESOLUTIONS])
-        self.tip(output_res, tr('3D 场景按 2560×1440 或 3840×2160 绘制（实验性，只用于 16:9，对显卡要求高，'
-                                '界面仍按 1080p 绘制后放大）；选了超宽画面时按 1920×1080。'))
+        output_res = ttk.Combobox(page, textvariable=self.v['output_res'], state='readonly', width=24,
+                                  values=[n for _, n in output_choices(self.aspect_key())])
+        self.tip(output_res, tr('3D 场景和界面按这个尺寸绘制（界面素材仍是 1080p 的）；高于原生的尺寸是实验性的，'
+                                '对显卡要求高。可选的尺寸随「画面比例」变化。'))
         self.row(page, 10, tr('渲染分辨率'), output_res)
+
+        def aspect_changed(_event=None):
+            # The other aspect ratio's sizes: the same size if it has it, else its native size.
+            choices = output_choices(self.aspect_key())
+            output_res['values'] = [n for _, n in choices]
+            if self.v['output_res'].get() not in output_res['values']:
+                self.v['output_res'].set(choices[0][1])
+        aspect.bind('<<ComboboxSelected>>', aspect_changed)
         camera = ttk.Combobox(page, textvariable=self.v['camera_distance'], state='readonly',
                               width=8, values=[n for _, n in CAMERA_DISTANCES])
         self.tip(camera, tr('战斗中镜头离人物的远近。'))
@@ -997,8 +1045,8 @@ class Launcher(tk.Tk):
         self.cfg.pop('pad_layout', None)
         CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         temporal_aa = {n: k for k, n in TEMPORAL_AA}.get(self.v['temporal_aa'].get(), 'off')
-        aspect = {n: k for k, n in ASPECTS}.get(self.v['aspect'].get(), self.v['aspect'].get())
-        output_res = {n: k for k, n in OUTPUT_RESOLUTIONS}.get(self.v['output_res'].get(), '1920x1080')
+        aspect = self.aspect_key()
+        output_res = output_value(aspect, self.v['output_res'].get())
         write_ini({'display_mode': {n: k for k, n in DISPLAY_MODES}.get(self.v['display'].get(), 'windowed'),
                    'anisotropy': self.v['anisotropy'].get(), 'fxaa': int(self.v['fxaa'].get()),
                    'rcas': int(self.v['rcas'].get()), 'rcas_strength': int(self.v['rcas_strength'].get()),
@@ -1008,11 +1056,11 @@ class Launcher(tk.Tk):
                    'mouse_lock': int(self.v['mouse_lock'].get()),
                    'glyph_style': {n: k for k, n in GLYPH_STYLES}.get(self.v['glyph_style'].get(), 'auto'),
                    'temporal_aa': temporal_aa,
+                   'preset': {n: k for k, n in PRESETS}.get(self.v['preset'].get(), '0'),
                    'frame_generation': int(self.v['frame_gen'].get() and temporal_aa != 'off'),
                    'object_motion': int(self.v['object_motion'].get()),
                    'render_resolution': aspect,
-                   # The scene proxies take 1920x1080 targets only: wide sizes keep the native output.
-                   'output_res': output_res if aspect == 'native' else '1920x1080',
+                   'output_res': output_res,
                    'camera_distance': {n: k for k, n in CAMERA_DISTANCES}.get(self.v['camera_distance'].get(),
                                                                              self.v['camera_distance'].get())})
         self.v['task'].set(tr('设置已保存'))
@@ -1089,8 +1137,53 @@ class Launcher(tk.Tk):
     def game_ended(self, code):
         self.deiconify()
         self.play_button.config(state='normal')
-        if code and messagebox.askyesno(TITLE, tr('游戏异常退出（代码 {code}）。是否打开日志？').format(code=code)):
-            self.open_log()
+        if code:
+            self.show_exit_error(code)
+
+    def show_exit_error(self, code):
+        """The reason in plain words, what to try and the log lines it is based on
+        (exit_diagnosis.py), instead of a bare exit code."""
+        result = exit_diagnosis.diagnose(code, exit_diagnosis.read_tail(LOG))
+        window = tk.Toplevel(self)
+        window.title(f"{TITLE} - {tr('游戏异常退出')}")
+        window.transient(self)
+        frame = ttk.Frame(window, padding=14)
+        frame.pack(fill='both', expand=True)
+        import tkinter.font as tkfont
+        window.bold = tkfont.nametofont('TkDefaultFont').copy()   # kept: Tk drops unreferenced fonts
+        window.bold.configure(weight='bold')
+        # Tk wraps at spaces only: the ones inside Chinese text would break the line early.
+        keep = (lambda text: text.replace(' ', ' ')) if exit_diagnosis.is_chinese() else str
+        ttk.Label(frame, text=keep(result.reason), wraplength=560, justify='left',
+                  font=window.bold).pack(anchor='w')
+        if result.advice:
+            ttk.Label(frame, text=tr('可以试试：')).pack(anchor='w', pady=(10, 2))
+            items = ttk.Frame(frame)
+            items.pack(anchor='w', padx=(8, 0))
+            for number, advice in enumerate(result.advice, 1):
+                ttk.Label(items, text=f'{number}.').grid(row=number, column=0, sticky='nw')
+                ttk.Label(items, text=keep(advice), wraplength=530, justify='left').grid(
+                    row=number, column=1, sticky='w', padx=(4, 0))
+        ttk.Label(frame, text=tr('日志里的关键信息（退出代码 {code}）：').format(code=result.code),
+                  foreground='#666').pack(anchor='w', pady=(10, 2))
+        if result.evidence:
+            lines = tk.Text(frame, height=min(6, len(result.evidence)), width=90, wrap='none',
+                            font=('Consolas', 8))
+            lines.insert('1.0', '\n'.join(result.evidence))
+            lines.config(state='disabled')
+            lines.pack(fill='x')
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor='e', pady=(12, 0))
+
+        def copy():
+            window.clipboard_clear()
+            window.clipboard_append(result.text())
+            copy_button.config(text=tr('已复制'))
+        ttk.Button(buttons, text=tr('打开日志'), command=self.open_log).pack(side='left', padx=(0, 6))
+        copy_button = ttk.Button(buttons, text=tr('复制错误信息'), command=copy)
+        copy_button.pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text=tr('关闭'), command=window.destroy).pack(side='left')
+        window.focus_set()
 
     def open_saves(self):
         folder = DATA / 'user' / 'savedata'

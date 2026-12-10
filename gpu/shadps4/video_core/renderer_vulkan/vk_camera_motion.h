@@ -11,6 +11,7 @@
 
 #include "common/types.h"
 #include "sanctuary_settings.h"
+#include "video_core/renderer_vulkan/scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/texture_cache/image.h"
@@ -54,14 +55,29 @@ public:
     /// time, but with it off the camera was still resolved from every object block (CPU on the
     /// draw recording thread for nothing, GitHub #29's log).
     [[nodiscard]] bool Enabled() const noexcept {
-        return debug_overlay ||
+        return debug_overlay || for_sanitize ||
                SanctuarySettings::Get().gtao.load(std::memory_order_relaxed) != SanctuarySettings::GtaoOff ||
                (for_upscaler &&
                 (SanctuarySettings::Get().upscaler.load(std::memory_order_relaxed) != SanctuarySettings::UpscalerOff ||
-                 // DW8XL at 2560x1440 / 3840x2160 output: the scene is drawn at that size (scene
-                 // proxies, started at the G-buffer this class finds) also without an upscaler.
-                 (Dw8Layout() && SanctuarySettings::Get().output_res.load(std::memory_order_relaxed) !=
-                                     SanctuarySettings::OutputDefault)));
+                 // DW8XL at an output other than the guest frame (2560x1440, 3840x2160, ...): the
+                 // scene is drawn at that size (scene proxies, started at the G-buffer this class
+                 // finds) also without an upscaler.
+                 (Dw8Layout() && OutputBeyondGuest())));
+    }
+
+    /// The output setting differs from the guest frame (SceneResolution::EffectiveOutput).
+    [[nodiscard]] static bool OutputBeyondGuest() noexcept {
+        const auto output = SanctuarySettings::Get().output_size.load(std::memory_order_relaxed);
+        const auto guest = SceneResolution::GuestFromEnvironment();
+        return SceneResolution::EffectiveOutput(guest, {SanctuarySettings::OutputWidth(output),
+                                                        SanctuarySettings::OutputHeight(output)}) != guest;
+    }
+
+    /// sanctuary (GitHub #15): the AMD scene-colour clean-up finds the scene colour through the
+    /// scene depth and runs on frames with a camera, so the camera is tracked while it is on even
+    /// with the upscaler off (v0.1.12 skipped it there: no depth, no scene colour, no clean-up).
+    void TrackForSanitize(bool on) noexcept {
+        for_sanitize = on;
     }
 
     /// Both cameras and the scene depth of the current frame are known.
@@ -170,6 +186,7 @@ private:
     Runtime& runtime;
     bool debug_overlay = false;
     bool for_upscaler = false;
+    bool for_sanitize = false; ///< GitHub #15: the AMD clean-up needs the scene depth and camera
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;

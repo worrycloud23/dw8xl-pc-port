@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
+#include "video_core/renderer_vulkan/vk_amd_paths.h"
 #include "sanctuary_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_lighting_test.h"
@@ -36,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/vk_slow_laps.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -71,6 +73,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    camera_motion->TrackForSanitize(upscaler->SanitizeOn());
     frame_generation =
         std::make_unique<FrameGeneration>(instance, scheduler, texture_cache, runtime);
     fxaa = std::make_unique<Fxaa>(instance, scheduler, texture_cache, runtime);
@@ -128,19 +131,17 @@ inline AmdGpu::CbDbExtent Rasterizer::DbExtent() const {
 }
 
 namespace {
+/// The ultrawide patch's widths (SceneResolution::GuestFromEnvironment): `from` the canvas
+/// (the game's 16:9 viewports), `to` the guest frame; both zero without the patch.
 struct WideViewportSizes {
     float from = 0.0f, to = 0.0f;
 };
 const WideViewportSizes& WideViewport() {
     static const WideViewportSizes sizes = [] {
-        WideViewportSizes out;
-        if (const char* v = std::getenv("SANCTUARY_WIDE_VIEWPORT")) {
-            unsigned from = 0, to = 0;
-            if (std::sscanf(v, "%u:%u", &from, &to) == 2 && from && to > from) {
-                out = {float(from), float(to)};
-            }
-        }
-        return out;
+        const auto guest = SceneResolution::GuestFromEnvironment();
+        const auto canvas = SceneResolution::Canvas;
+        return guest.width > canvas.width ? WideViewportSizes{float(canvas.width), float(guest.width)}
+                                          : WideViewportSizes{};
     }();
     return sizes;
 }
@@ -621,9 +622,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         if (camera_motion->Enabled() && std::popcount(key.mrt_mask & ~(1u << Shader::MotionVectors::Output)) == 3 &&
             db_desc.first) {
             const auto& depth = texture_cache.GetImage(db_desc.first);
-            const auto& wide = WideViewport();
-            const u32 width = wide.from ? u32(wide.to) : 1920;
-            gbuffer_draw = depth.info.size.width == width && depth.info.size.height == 1080 &&
+            gbuffer_draw = SceneResolution::Size{depth.info.size.width, depth.info.size.height} ==
+                               scene_targets->Geometry().guest &&
                            depth.info.guest_samples == 1;
         }
     }
@@ -968,20 +968,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-#ifdef __GLIBCXX__
-    for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
-         block = dirty.blocks._Find_next(block)) {
-        blocks[num_blocks++] = static_cast<u16>(block);
-    }
-#else
-    if (dirty.blocks.any()) {
-        for (size_t block = 0; block < dirty.blocks.size(); ++block) {
-            if (dirty.blocks.test(block)) {
-                blocks[num_blocks++] = static_cast<u16>(block);
-            }
-        }
-    }
-#endif
+    dirty.blocks.ForEach([&](u32 block) { blocks[num_blocks++] = static_cast<u16>(block); });
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
@@ -996,6 +983,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             auto& ring = rings[num_stages];
             ring.clear();
             if (constant_ring && !SanctuaryToggle::Disabled(SanctuaryToggle::ConstantRing)) {
+                CpuProfile::Scope scope{CpuProfile::RingCopy};
                 CollectRingBindings(*stage, used_prepared, ring);
             }
             ++num_stages;
@@ -1017,7 +1005,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         size += sizeof(AmdGpu::Regs);
     }
 
-    u8* out = draw_pipe->Begin(size);
+    u64 ring_bytes = 0;
+    u8* out = [&] {
+        const u64 queue_start = CpuProfile::Stamp();
+        u8* const begin = draw_pipe->Begin(size);
+        if (queue_start) {
+            CpuProfile::Add(CpuProfile::PipeQueue, __rdtsc() - queue_start);
+        }
+        return begin;
+    }();
     u8* const start = out;
     auto& packet = *reinterpret_cast<DrawPacket*>(out);
     packet.kind = cs         ? (indirect ? PacketKind::IndirectDispatch : PacketKind::Dispatch)
@@ -1038,11 +1034,17 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     out += sizeof(DrawPacket);
     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
     out += AlignPacket(num_blocks * sizeof(u16));
-    for (u32 i = 0; i < num_blocks; ++i) {
-        std::memcpy(out,
-                    liverpool->regs.reg_array.data() + blocks[i] * AmdGpu::RegDirty::BlockWords,
-                    AmdGpu::RegDirty::BlockWords * sizeof(u32));
-        out += AmdGpu::RegDirty::BlockWords * sizeof(u32);
+    {
+        const u64 reg_start = CpuProfile::Stamp();
+        for (u32 i = 0; i < num_blocks; ++i) {
+            std::memcpy(out,
+                        liverpool->regs.reg_array.data() + blocks[i] * AmdGpu::RegDirty::BlockWords,
+                        AmdGpu::RegDirty::BlockWords * sizeof(u32));
+            out += AmdGpu::RegDirty::BlockWords * sizeof(u32);
+        }
+        if (reg_start) {
+            CpuProfile::Add(CpuProfile::RegCopy, __rdtsc() - reg_start);
+        }
     }
     u32 stage_index = 0;
     for (const auto* stage : stages) {
@@ -1060,11 +1062,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
+        ring_bytes += ring.size() * sizeof(RingBinding);
+        const u64 user_start = CpuProfile::Stamp();
         std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
         std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
                     stage->flattened_ud_buf.size() * sizeof(u32));
         out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
                            sizeof(u32));
+        if (user_start) {
+            CpuProfile::Add(CpuProfile::UserCopy, __rdtsc() - user_start);
+        }
     }
     if (cs) {
         std::memcpy(out, cs, sizeof(AmdGpu::ComputeProgram));
@@ -1079,7 +1086,26 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         out += sizeof(AmdGpu::Regs);
     }
     dirty.Clear();
-    draw_pipe->Commit(static_cast<u32>(out - start));
+    {
+        const u64 queue_start = CpuProfile::Stamp();
+        draw_pipe->Commit(static_cast<u32>(out - start));
+        if (queue_start) {
+            CpuProfile::Add(CpuProfile::PipeQueue, __rdtsc() - queue_start);
+        }
+    }
+    if (CpuProfile::Enabled()) {
+        CpuProfile::Add(CpuProfile::PacketBytes, static_cast<u64>(out - start));
+        CpuProfile::Add(CpuProfile::RegBytes, u64{num_blocks} * AmdGpu::RegDirty::BlockWords * 4);
+        u64 user_bytes = 0;
+        for (const auto* stage : stages) {
+            if (stage) {
+                user_bytes += stage->user_data.size() * sizeof(u32) +
+                              stage->flattened_ud_buf.size() * sizeof(u32);
+            }
+        }
+        CpuProfile::Add(CpuProfile::UserBytes, user_bytes);
+        CpuProfile::Add(CpuProfile::RingBytes, ring_bytes);
+    }
     PrintPipeStats();
 }
 
@@ -1517,6 +1543,150 @@ void Rasterizer::DiagPassBoundary(bool force) {
     diag_addresses = force ? std::array<VAddr, 8>{} : addresses;
 }
 
+// sanctuary (GitHub #15): which draw puts the first Inf into DW8XL's scene colour on AMD. The pass
+// statistics name one shader per pass, but the material and effects passes are hundreds of draws
+// with dozens of shaders. SANCTUARY_DIAG_DRAWS=1 (scene colour 0x10353e0000) or =<hex address>:
+// during an F11 capture, after each draw into that target its RGB channels are read back and a
+// line is printed whenever the NaN, Inf or negative count grows. Waits for the GPU per draw.
+void Rasterizer::DiagDrawCheck(const GraphicsPipeline* pipeline) {
+    static const VAddr watched = [] {
+        const char* v = std::getenv("SANCTUARY_DIAG_DRAWS");
+        if (!v || !*v || *v == '0') {
+            return VAddr(0);
+        }
+        const VAddr address = (v[0] == '1' && v[1] == '\0') ? VAddr(0x10353e0000ULL)
+                                                            : VAddr(std::strtoull(v, nullptr, 16));
+        std::printf("Diag draws: checking every draw into %#llx during a capture\n",
+                    static_cast<unsigned long long>(address));
+        return address;
+    }();
+    if (!watched) {
+        return;
+    }
+    // The draw recorded last; checked at the start of the next one, once its commands ran.
+    struct Pending {
+        VideoCore::ImageId target{};
+        u64 vs = 0, ps = 0;
+        u32 indices = 0, draw = 0, pass = 0;
+        u32 blend = 0, mask = 0, export_format = 0;
+        boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> images;
+    };
+    static bool was_recording = false;
+    static bool has_pending = false;
+    static Pending pending;
+    static std::array<u64, 5> last{};
+    static u32 draws = 0, printed = 0, checked = 0, detailed = 0;
+    const bool recording = FrameCapture::IsRecording();
+    if (recording != was_recording) {
+        if (was_recording) {
+            // The line that shows the check ran, also when no draw added anything.
+            std::printf("Diag draws: %u draws into %#llx checked, %u added NaN/Inf/negatives\n",
+                        checked, static_cast<unsigned long long>(watched), printed);
+        }
+        checked = 0;
+        was_recording = recording;
+        has_pending = false;
+        last = {};
+        draws = 0;
+        printed = 0;
+        detailed = 0;
+    }
+    if (!pipeline) {
+        if (!has_pending || !recording) {
+            return;
+        }
+        has_pending = false;
+        std::array<u64, 5> counts{};
+        float max_rgb = 0.0f, max_alpha = 0.0f;
+        if (!texture_cache.DiagCountBad(pending.target, counts, &max_rgb, &max_alpha)) {
+            return;
+        }
+        ++checked;
+        const bool grew = counts[0] > last[0] || counts[1] > last[1] || counts[2] > last[2] ||
+                          counts[3] > last[3] || counts[4] > last[4];
+        if (grew && printed < 300) {
+            ++printed;
+            const auto d = [&](u32 i) { return static_cast<long long>(counts[i] - last[i]); };
+            std::printf("Diag draw: #%u [p%03u] vs %016llx ps %016llx indices %u: nan %llu (%+lld) "
+                        "inf %llu (%+lld) neg %llu (%+lld) alpha bad %llu (%+lld) alpha out of "
+                        "0..1 %llu (%+lld); max rgb %g alpha %g\n",
+                        pending.draw, pending.pass, static_cast<unsigned long long>(pending.vs),
+                        static_cast<unsigned long long>(pending.ps), pending.indices,
+                        static_cast<unsigned long long>(counts[0]), d(0),
+                        static_cast<unsigned long long>(counts[1]), d(1),
+                        static_cast<unsigned long long>(counts[2]), d(2),
+                        static_cast<unsigned long long>(counts[3]), d(3),
+                        static_cast<unsigned long long>(counts[4]), d(4), max_rgb, max_alpha);
+            // The first few offending draws: their blend state and what they sampled.
+            if (detailed < 4 && pending.draw > 0) {
+                ++detailed;
+                AmdGpu::BlendControl bc{};
+                std::memcpy(&bc, &pending.blend, sizeof(bc));
+                std::printf("Diag draw detail: #%u blend %08x (en %u color src %u dst %u func %u, "
+                            "separate alpha %u src %u dst %u func %u) target mask %08x export "
+                            "format %u\n",
+                            pending.draw, pending.blend, u32(bc.enable), u32(bc.color_src_factor),
+                            u32(bc.color_dst_factor), u32(bc.color_func),
+                            u32(bc.separate_alpha_blend), u32(bc.alpha_src_factor),
+                            u32(bc.alpha_dst_factor), u32(bc.alpha_func), pending.mask,
+                            pending.export_format);
+                for (u32 i = 0; i < pending.images.size(); ++i) {
+                    const auto image_id = pending.images[i];
+                    if (!image_id) {
+                        continue;
+                    }
+                    const auto& image = texture_cache.GetImage(image_id);
+                    std::array<u64, 5> c{};
+                    float image_rgb = 0.0f, image_alpha = 0.0f;
+                    const bool read =
+                        texture_cache.DiagCountBad(image_id, c, &image_rgb, &image_alpha);
+                    if (read) {
+                        std::printf("Diag draw detail: #%u texture %u %#llx %ux%u %s: nan %llu "
+                                    "inf %llu neg %llu alpha bad %llu alpha out of 0..1 %llu; "
+                                    "max rgb %g alpha %g\n",
+                                    pending.draw, i,
+                                    static_cast<unsigned long long>(image.info.guest_address),
+                                    image.info.size.width, image.info.size.height,
+                                    vk::to_string(image.info.pixel_format).c_str(),
+                                    static_cast<unsigned long long>(c[0]),
+                                    static_cast<unsigned long long>(c[1]),
+                                    static_cast<unsigned long long>(c[2]),
+                                    static_cast<unsigned long long>(c[3]),
+                                    static_cast<unsigned long long>(c[4]), image_rgb, image_alpha);
+                    } else {
+                        std::printf("Diag draw detail: #%u texture %u %#llx %ux%u %s\n",
+                                    pending.draw, i,
+                                    static_cast<unsigned long long>(image.info.guest_address),
+                                    image.info.size.width, image.info.size.height,
+                                    vk::to_string(image.info.pixel_format).c_str());
+                    }
+                }
+            }
+        }
+        last = counts;
+        return;
+    }
+    const auto& regs = Regs();
+    if (!recording || !regs.color_buffers[0] || regs.color_buffers[0].Address() != watched ||
+        !cb_descs[0].first) {
+        return;
+    }
+    const auto& stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    pending.target = cb_descs[0].first;
+    pending.vs = vs ? vs->pgm_hash : 0;
+    pending.ps = ps ? ps->pgm_hash : 0;
+    pending.indices = regs.num_indices;
+    pending.draw = draws++;
+    pending.pass = diag_pass;
+    std::memcpy(&pending.blend, &regs.blend_control[0], sizeof(pending.blend));
+    pending.mask = regs.color_target_mask.raw;
+    pending.export_format = u32(pipeline->GetGraphicsKey().color_buffers[0].export_format);
+    pending.images.assign(bound_images.begin(), bound_images.end());
+    has_pending = true;
+}
+
 u64 Rasterizer::FeedbackEpoch() {
     const auto& regs = Regs();
     std::array<VAddr, AmdGpu::NUM_COLOR_BUFFERS> targets{};
@@ -1533,16 +1703,25 @@ u64 Rasterizer::FeedbackEpoch() {
     return feedback_epoch;
 }
 
-/// sanctuary (GitHub #15): the draw that starts DW8XL's post chain (a target smaller than the
-/// scene, no depth) is where the scene color is complete: the AMD scene-color clean-up goes here,
-/// before the bloom downscale reads it. Runs whatever the upscaler's setting is.
-void Rasterizer::MaybeSanitizeScene() {
-    if (!upscaler->SanitizeOn() || !Dw8Layout() || !cb_descs[0].first || db_desc.first) {
+/// DW8XL: the post chain starts with a draw into a target smaller than the guest frame (the
+/// 480x270 downsample of the scene color), without depth: the scene, transparents included, is
+/// complete. The AMD scene-color clean-up (GitHub #15, whatever the upscaler's setting is) and
+/// the upscaler's pass before post run here, before the bloom downscale reads the scene.
+void Rasterizer::MaybeStartPost() {
+    if (!Dw8Layout() || !cb_descs[0].first || db_desc.first) {
         return;
     }
     const auto& target = texture_cache.GetImage(cb_descs[0].first);
-    if (target.info.size.width < 1920 && target.info.size.height < 1080) {
+    if (!scene_targets->Geometry().BelowGuest({target.info.size.width, target.info.size.height})) {
+        return;
+    }
+    if (upscaler->SanitizeOn()) {
         upscaler->SanitizeScene();
+    }
+    // Frame generation works on guest-size frames: not at a larger output (Scaled).
+    if (upscaler->Enabled() && upscaler->RunBeforePost() && frame_generation->Enabled() &&
+        !upscaler->Scaled()) {
+        frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
     }
 }
 
@@ -1558,6 +1737,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
     DiagPassBoundary(false);
+    DiagDrawCheck(nullptr);
     const auto& regs = Regs();
     // sanctuary: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
@@ -1611,17 +1791,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     CpuProfile::Mark(CpuProfile::FrameHooks);
     PrepareRenderState(pipeline);
     CpuProfile::Mark(CpuProfile::RenderState);
-    // DW8XL: the post chain starts with a draw into a target smaller than the scene (the
-    // 480x270 downsample of the scene color): the scene, transparents included, is complete.
-    MaybeSanitizeScene();
-    if (Dw8Layout() && upscaler->Enabled() && cb_descs[0].first && !db_desc.first) {
-        const auto& target = texture_cache.GetImage(cb_descs[0].first);
-        if (target.info.size.width < 1920 && target.info.size.height < 1080) {
-            if (upscaler->RunBeforePost() && frame_generation->Enabled()) {
-                frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
-            }
-        }
-    }
+    MaybeStartPost();
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -1642,6 +1812,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
     CpuProfile::Count(CpuProfile::Draws);
+    SlowLaps::Start();
+    DiagDrawCheck(pipeline);
     // knack_pc diagnostic: SANCTUARY_DIAG_IMAGES=1 with SANCTUARY_CAPTURE_PS: a recorded frame also writes
     // the textures of that pixel shader's first draws (out/diag, or SANCTUARY_DIAG_DIR). With
     // SANCTUARY_DIAG_ADDR only that image, first draw only (TextureCache::DiagDumpImage).
@@ -1671,7 +1843,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
+    SlowLaps::Lap("diagnostics");
     const auto state = BeginRendering(pipeline);
+    SlowLaps::End("begin rendering", 20.0);
     CpuProfile::Mark(CpuProfile::BeginRendering);
 
     if (!inputs_resolved) {
@@ -1802,11 +1976,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     UpdateDynamicState(pipeline, is_indexed);
     CpuProfile::Mark(CpuProfile::DynamicState);
     stream_out_discard = false;
+    SlowLaps::Start();
     MarkPass(pipeline, state);
+    SlowLaps::Lap("profiler mark");
     scheduler.BeginRendering(state);
+    SlowLaps::Lap("scheduler begin");
     if (auto* profiler = GpuProfiler::Get()) {
         profiler->CountDraw();
     }
+    SlowLaps::End("pass start", 20.0);
     CpuProfile::Mark(CpuProfile::BeginRendering);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -1914,7 +2092,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         VideoCore::ImageId depth_id{};
         const auto target_id = cb_descs[0].first;
         const auto& target = texture_cache.GetImage(target_id);
-        if (gtao_input.captured && !scene_targets->Reduced() && target_scale[0] == 1.0f &&
+        if (gtao_input.captured && !scene_targets->Redirected() && target_scale[0] == 1.0f &&
             target_scale[1] == 1.0f && target.info.pixel_format == vk::Format::eR8Unorm) {
             const u32 w = target.info.size.width;
             const u32 h = target.info.size.height;
@@ -2056,17 +2234,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     motion_draw = false;
     motion_geometry = 0;
     PrepareRenderState(pipeline);
-    // DW8XL: the post chain starts with a draw into a target smaller than the scene (the
-    // 480x270 downsample of the scene color): the scene, transparents included, is complete.
-    MaybeSanitizeScene();
-    if (Dw8Layout() && upscaler->Enabled() && cb_descs[0].first && !db_desc.first) {
-        const auto& target = texture_cache.GetImage(cb_descs[0].first);
-        if (target.info.size.width < 1920 && target.info.size.height < 1080) {
-            if (upscaler->RunBeforePost() && frame_generation->Enabled()) {
-                frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
-            }
-        }
-    }
+    MaybeStartPost();
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -2535,14 +2703,25 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     gtao_input = {};
     // sanctuary: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
-    // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
+    // log2(render / output)). Shadows, post-processing and UI keep the guest's bias. Diablo
+    // III's G-buffer has five or more targets; DW8XL's three, and its material and effect
+    // passes draw with the scene depth: the geometry the upscaler jitters (PrepareRenderState).
     sampler_lod_bias = 0.0f;
+    const auto scene_material = [&] {
+        const auto& key = static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey();
+        if (!Dw8Layout()) return std::popcount(key.mrt_mask & 0xff) >= 5;
+        const auto& regs = Regs();
+        return db_desc.first &&
+               (db_desc.first == camera_motion->Depth() ||
+                db_desc.first == camera_motion->GeometryDepth()) &&
+               (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1);
+    };
     if (!pipeline->IsCompute() && !SanctuaryToggle::Disabled(SanctuaryToggle::SceneMipBias) &&
-        std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
-                      0xff) >= 5) {
+        scene_material()) {
         sampler_lod_bias = upscaler->SceneMipBias();
+        // Reported when it changes (0 after the upscale, the post chain's draws, is not news).
         static float reported = 0.0f;
-        if (sampler_lod_bias != reported) {
+        if (sampler_lod_bias != 0.0f && sampler_lod_bias != reported) {
             reported = sampler_lod_bias;
             std::printf("Upscaler: scene texture LOD bias %.2f\n", sampler_lod_bias);
         }
@@ -3338,7 +3517,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     boost::container::small_vector<bool, 16> binding_proxy_ok;
     std::array<bool, 4> gtao_native{};
     const bool sample_proxies = !SanctuaryToggle::Disabled(SanctuaryToggle::SampleSceneProxies) &&
-                                !on_helper && scene_targets->Reduced();
+                                !on_helper && scene_targets->Redirected();
 
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
@@ -3540,7 +3719,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image.binding.native_sampled = 1u;
             // SANCTUARY_SCENE_DEBUG / first occurrences: why a scene target this draw renders to
             // is read natively (it keeps the draw native: a resolve and a refill of its proxy).
-            if (binding.is_target && image.scene_proxy && !on_helper && scene_targets->Reduced() &&
+            if (binding.is_target && image.scene_proxy && !on_helper && scene_targets->Redirected() &&
                 !image.info.props.is_depth) {
                 static u32 reported = 0;
                 if (scene_debug_frame || reported < 16) {
@@ -3582,12 +3761,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 continue;
             }
             // knack_pc: a color target the draw also samples is read from a copy taken once per
-            // pass (TextureCache::FeedbackCopy) with SANCTUARY_FEEDBACK_COPY=1; else the feedback loop
-            // layout. Off by default: it did not change Knack's smoke noise (2026-10-22).
-            static const bool feedback_copy = [] {
-                const char* v = std::getenv("SANCTUARY_FEEDBACK_COPY");
-                return v && *v == '1';
-            }();
+            // pass (TextureCache::FeedbackCopy); else the feedback loop layout. It did not change
+            // Knack's smoke noise (2026-10-22). sanctuary (GitHub #15): on by default without the
+            // feedback loop layout (AmdPathsOff::FeedbackCopy).
+            static const bool feedback_copy =
+                AmdPathsOff::FeedbackCopy(instance.IsAttachmentFeedbackLoopLayoutSupported());
             if (feedback_copy && binding.is_target && !binding.force_general && !is_storage &&
                 !image.info.props.is_depth) {
                 const auto copy_id = texture_cache.FeedbackCopy(image_id, FeedbackEpoch());
@@ -3752,6 +3930,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     sig.raster_scaling = upscaler->RasterScaling();
     sig.upscaler_state = upscaler->RedirectState();
     sig.generation = texture_cache.RegistryGeneration();
+    sig.scene_generation = scene_targets->Generation();
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
@@ -3902,6 +4081,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                 usable = !image.binding.is_bound && !image.binding.needs_rebind;
             }
         }
+        SlowLaps::Lap("memo check");
         if (usable) {
             ++begin_memo_hits;
             attachment_feedback_loop = false;
@@ -4011,7 +4191,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Geometry().Pushed()) : 0;
+    SlowLaps::Lap("scene check");
     if (SanctuaryStats::enabled) {
         SanctuaryStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         SanctuaryStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -4036,10 +4217,14 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             last_targets[cb].generation = ~0ULL; // FindImage may rewrite the description
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
+            SlowLaps::Lap("color find image", image->info.guest_address);
         }
         texture_cache.UpdateImage(image_id);
+        SlowLaps::Lap("color update image", image->info.guest_address);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
+        SlowLaps::Lap("color backing samples", image->info.guest_address);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
+        SlowLaps::Lap("color target view", image->info.guest_address);
         const auto slice = image_view.info.range.base.layer;
         const auto mip = image_view.info.range.base.level;
 
@@ -4075,6 +4260,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                                  vk::AccessFlagBits2::eColorAttachmentRead,
                                              desc.view_info.range);
         }
+        SlowLaps::Lap("color transition", image->info.guest_address);
 
         state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
         state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
@@ -4094,10 +4280,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
             attachment_feedback_loop |= feedback;
+            SlowLaps::Lap("color scene proxy", image->info.guest_address);
         }
         image->usage.render_target = 1u;
         if (cb == 0 && upscaler->Enabled()) {
             color_redirected = upscaler->RedirectColor(image_id, desc.view_info, redirect);
+            SlowLaps::Lap("upscaler color", image->info.guest_address);
             if (color_redirected) {
                 guest_extent = {image->info.size.width, image->info.size.height};
                 original_color = {attachment.image_view, attachment.image_layout};
@@ -4115,6 +4303,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
+        SlowLaps::Lap("depth target view", image.info.guest_address);
 
         const auto slice = image_view.info.range.base.layer;
         const bool is_depth_clear =
@@ -4157,6 +4346,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                              vk::AccessFlagBits2::eDepthStencilAttachmentRead,
                                          desc.view_info.range, contents_may_change);
+        SlowLaps::Lap("depth transition", image.info.guest_address);
 
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);
@@ -4183,11 +4373,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info, contents_may_change);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
+            SlowLaps::Lap("depth scene proxy", image.info.guest_address);
         }
         image.usage.depth_target = true;
         if (upscaler->Enabled()) {
             VulkanUpscalerTarget depth_redirect;
             depth_redirected = upscaler->RedirectDepth(image_id, depth_redirect);
+            SlowLaps::Lap("upscaler depth", image.info.guest_address);
             if (depth_redirected) {
                 guest_extent = {image.info.size.width, image.info.size.height};
                 attachment.image_view = depth_redirect.view;
@@ -4257,14 +4449,15 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     if (state.num_layers == std::numeric_limits<u16>::max()) {
         state.num_layers = 1;
     }
+    SlowLaps::Lap("redirect check");
 
     if (reduced) {
-        // Half-resolution passes keep the scene's factor (proxy / native = scene / 1920).
-        const auto size = scene_targets->Size();
-        const auto proxy = pass_size.value_or(size);
+        // Half-resolution passes keep the scene's factor (proxy / guest = raster / guest).
+        const auto& geometry = scene_targets->Geometry();
+        const auto proxy = pass_size.value_or(geometry.raster);
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
+        target_scale = geometry.Scale();
     }
     if (census_on) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};
@@ -4301,6 +4494,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const bool scene = samples == 1 || !camera_motion->GeometryDepth() ||
                            db_desc.first == camera_motion->GeometryDepth();
         object_motion->Attach(state, state.width, state.height, samples, scene);
+        SlowLaps::Lap("object motion");
     }
     return state;
 }
@@ -4652,7 +4846,9 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                 (regs.screen_scissor.bottom_right_x <= s16(wide.from) || ui_shader) &&
                 regs.color_buffers[0].Pitch() >= u32(wide.to)) {
                 wide_shift = s16((wide.to - wide.from) / 2);
-                viewport.x = float(wide_shift);
+                // In guest pixels; the window coordinates are already in target pixels
+                // (PushData xoffset/xscale times target_scale).
+                viewport.x = float(wide_shift) * target_scale[0];
             }
             viewport.width = float(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB));
             viewport.height = float(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB));

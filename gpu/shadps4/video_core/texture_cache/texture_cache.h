@@ -271,6 +271,11 @@ public:
     /// Reset when a capture starts, printed as one line when it ends (the pass number in that line
     /// is the `#N` index of user/captures/frame_*.txt).
     static void DiagStatsReset();
+    /// sanctuary (GitHub #15): SANCTUARY_DIAG_DRAWS: counts of an RGBA16F image (waits for the
+    /// GPU): RGB NaN, RGB Inf, RGB negative, alpha NaN/Inf, alpha outside [0, 1]; then the largest
+    /// finite RGB and alpha. False for other formats.
+    bool DiagCountBad(ImageId image_id, std::array<u64, 5>& counts, float* max_rgb = nullptr,
+                      float* max_alpha = nullptr);
     static void DiagStatsSummary();
 
     /// knack_pc: a copy of `target` to sample while it is a bound render target. On the PS4 the
