@@ -33,6 +33,13 @@ public:
         }
         return tick;
     }
+    /// Diagnostics: the copies a wait for [address, address + size) waits for.
+    template <typename Callback>
+    void ForEachRequired(std::uint64_t address, std::uint64_t size, Callback&& callback) const {
+        for (const auto& entry : entries) {
+            if (entry.valid && entry.watched && OverlapsPage(entry, address, size)) callback(entry);
+        }
+    }
     template <typename Callback>
     void Cancel(std::uint64_t address, std::uint64_t size, Callback&& cancel) {
         for (auto& entry : entries) {

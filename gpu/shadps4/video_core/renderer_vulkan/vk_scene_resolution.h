@@ -82,6 +82,9 @@ public:
     std::optional<Target> DisplayProxy(const VideoCore::Image& image,
                                        const VideoCore::ImageViewInfo& info);
     void NativeAccess(VideoCore::Image&, vk::AccessFlags2);
+    /// A native pass about to overwrite all of `image` (a full depth and stencil clear): its
+    /// proxies' content is dropped instead of being resolved first.
+    void Discard(VideoCore::Image&);
     /// The proxy of `image` for sampling when it holds the current content (else nullopt: the
     /// native image is current). Transitions only after other use (attachment, copy).
     /// Mipmapped targets have one proxy per level: views of one level only.

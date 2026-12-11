@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 namespace SanctuarySettings {
 
@@ -16,6 +17,12 @@ enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, Upsca
 /// FSR 4 v07 or FSR 4.1.1: the same inputs, settings and placement in the frame.
 inline bool IsFsr4(int upscaler) {
     return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
+}
+/// FSR 3 and FSR 4 sharpen their own output (the menu's sharpness, RCAS inside FSR); the
+/// presenter's RCAS then stays off so the picture is sharpened once. DLSS ignores a sharpness
+/// (NVIDIA removed it): the presenter's RCAS sharpens it, as with no upscaler.
+inline bool UpscalerSharpens(int upscaler) {
+    return upscaler == UpscalerFsr3 || IsFsr4(upscaler);
 }
 /// Upscaler presets (dw8xl.ini preset; the scale is SceneResolution::PresetScale). The values are
 /// stored: new presets are appended, the menus order them by size.
@@ -49,9 +56,15 @@ struct Values {
     /// cannot run falls through to FSR 3.1, so this is what the picture is made with.
     std::atomic<int> active_upscaler{UpscalerOff};
     std::atomic<int> preset{NativeAA};
+    /// DLSS model (dw8xl.ini dlss_preset): an NVSDK_NGX_DLSS_Hint_Render_Preset value of
+    /// DlssPresets, 0 for NVIDIA's default per mode. Live: the DLSS feature is recreated.
+    std::atomic<int> dlss_preset{0};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
     std::atomic<bool> jitter{true};
+    /// How far the jitter moves, in percent of a pixel (dw8xl.ini jitter_amount: 50, 75 or 100).
+    /// 50 (GitHub #21): far ground shadows flicker less; 100 smooths edges a little more. Live.
+    std::atomic<int> jitter_amount{50};
     std::atomic<bool> reactive{false};
     /// DW8XL: also jitter blended effects drawn on the scene depth (glows on characters).
     std::atomic<bool> jitter_effects{false};
@@ -167,6 +180,14 @@ bool GraphicsNeedRestart();
 void Save();
 
 const char* PresetName(int preset);
+/// DLSS models offered (dlss_preset): NVIDIA's default per mode, then presets J..M (DLSS 4
+/// transformer models; DLSS 310 deprecates the older ones). Values as NVSDK_NGX_DLSS_Hint_Render_Preset.
+inline constexpr int DlssPresets[] = {0, 11, 10, 13, 12};
+inline constexpr int DlssPresetCount = int(sizeof(DlssPresets) / sizeof(DlssPresets[0]));
+/// "default", or the preset's letter ("K").
+const char* DlssPresetName(int value);
+/// From DlssPresetName's names or a number; unknown values give 0 (the default).
+int DlssPresetFromName(const std::string& name);
 /// The standard mode of a preset (NativeAA .. UltraPerformance) for upscalers with a fixed set
 /// of modes (FSR 4's models): Ultra Quality uses Quality's.
 int StandardMode(int preset);

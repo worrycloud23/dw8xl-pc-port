@@ -148,6 +148,15 @@ bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
         if (const u64 tick = pending_readbacks.RequiredTick(address, size)) {
             ++readbacks_waited;
             waited = !scheduler.IsFree(tick);
+            if (diag && waited && source == ReadbackSource::ImageRefresh) {
+                // Which copies an image upload waits for (an image or a hot buffer readback).
+                pending_readbacks.ForEachRequired(address, size, [&](const auto& entry) {
+                    std::printf("Readback wait: image refresh at %#llx +%#llx waits for the "
+                                "copy of %#llx +%#llx\n",
+                                 (unsigned long long)address, (unsigned long long)size,
+                                 (unsigned long long)entry.address, (unsigned long long)entry.size);
+                });
+            }
             const auto start = diag ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
             scheduler.Wait(tick);
@@ -1427,7 +1436,8 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
-    RefreshImage(new_image);
+    // CopyImage below brings the source's contents: its range's readbacks are not waited for.
+    RefreshImage(new_image, {src_image.info.guest_address, src_image.info.guest_size});
     if (src_image.info.resources.layers != info.resources.layers) {
         std::printf("ExpandImage: %ux%u fmt %d type %d layers %u (target %d) at %#llx -> type %d "
                     "layers %u, guest size %#llx -> %#llx\n",
@@ -1782,12 +1792,27 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     return image.FindView(desc.view_info, false);
 }
 
-void TextureCache::RefreshImage(Image& image) {
+void TextureCache::RefreshImage(Image& image, std::pair<VAddr, u64> gpu_copied) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.guest_samples > 1) {
         return;
     }
-    ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
-                     ReadbackSource::ImageRefresh);
+    // sanctuary: the memory of a range the GPU copy overwrites need not be current. DW8XL turns
+    // a 256x256 target it renders and reads back every frame into a cube map at battle start
+    // (ExpandImage): waiting for that readback stalled the first frame on the GPU (123 ms).
+    const VAddr begin = image.info.guest_address;
+    const VAddr end = begin + image.info.guest_size;
+    const auto [skip, skip_size] = gpu_copied;
+    if (skip_size && skip >= begin && skip + skip_size <= end) {
+        if (skip > begin) {
+            ResolveReadbacks(begin, skip - begin, true, ReadbackSource::ImageRefresh);
+        }
+        if (skip + skip_size < end) {
+            ResolveReadbacks(skip + skip_size, end - skip - skip_size, true,
+                             ReadbackSource::ImageRefresh);
+        }
+    } else {
+        ResolveReadbacks(begin, image.info.guest_size, true, ReadbackSource::ImageRefresh);
+    }
     SanctuaryStats::Timer timer{SanctuaryStats::t_refresh};
 
     RENDERER_TRACE;

@@ -380,25 +380,44 @@ void ImageTab() {
                       "resolution: faster, a little softer. The HUD stays sharp. Native: anti-aliasing "
                       "only (DLAA with DLSS).");
         }
+        if (s.upscaler == SanctuarySettings::UpscalerDlss) {
+            using namespace SanctuarySettings;
+            static const char* const model_labels[] = {
+                "Default (NVIDIA's choice per mode)", "K (transformer, sharpest)",
+                "J (like K, less ghosting)", "M (transformer, for Performance)",
+                "L (transformer, for Ultra performance)"};
+            static_assert(std::size(model_labels) == DlssPresetCount);
+            ChoiceRow("DLSS model", s.dlss_preset, model_labels, DlssPresets, DlssPresetCount,
+                      "Which DLSS model draws the picture. Default: NVIDIA picks per mode (K for "
+                      "native and Quality, M for Performance, L for Ultra performance).");
+        }
         ImGui::BeginDisabled(fsr3 && !dw8);
         CheckRow("FXAA", s.fxaa,
                  fsr3 && dw8 ? "Also smooths what FSR 3 / DLSS leave jagged (glow edges), a little soft."
                  : fsr3      ? "Not used while FSR 3 is on."
                              : "Cheap smoothing of the 3D picture (the HUD stays sharp), a little soft.");
         ImGui::EndDisabled();
-        // sanctuary: FSR 3's own sharpening (RCAS inside FSR, above 100% one more pass).
-        if (fsr3) {
-            Row("FSR 3 sharpness");
+        // sanctuary: FSR's own sharpening (RCAS inside FSR, above 100% one more pass). It
+        // replaces the Sharpening (RCAS) below, so the picture is sharpened once.
+        if (SanctuarySettings::UpscalerSharpens(s.upscaler)) {
+            Row("FSR sharpness");
             int v = int(s.sharpness.load() * 100.0f + 0.5f);
             if (ImGui::SliderInt("##value", &v, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
                 s.sharpness = float(std::clamp(v, 0, 200)) / 100.0f;
                 s.sharpen = v > 0;
                 dirty = true;
             }
-            Help("Sharpens FSR 3's picture (it is softer than the raw image). 30% is AMD's default.");
+            Help("Sharpens FSR's picture (it is softer than the raw image). 30% is AMD's default. "
+                 "Sharpening (RCAS) below is not used then, so edges are sharpened once.");
             ImGui::PopID();
         }
         if (fsr3) {
+            static const char* const jitter_labels[] = {"50% (steadier far shadows)", "75%",
+                                                        "100% (smoothest edges)"};
+            static const int jitter_values[] = {50, 75, 100};
+            ChoiceRow("Jitter amount", s.jitter_amount, jitter_labels, jitter_values, 3,
+                      "How far the picture shifts between frames for anti-aliasing. More smooths "
+                      "edges a little more; less keeps far ground shadows from flickering.");
             CheckRow("FSR 3 effects mask", s.reactive,
                      "Effects and glows rely less on earlier frames (fewer trails on them). "
                      "Experimental: turn off if the picture shakes.");
@@ -438,9 +457,15 @@ void ImageTab() {
                  fsr3 ? "FSR 3 (Anti-aliasing) already enlarges the picture."
                       : "Used when the Render resolution is below the window: sharper than a plain stretch.");
         ImGui::EndDisabled();
-        CheckRow("Sharpening (RCAS)", s.rcas, "Adds back detail after smoothing or enlarging.");
+        // One sharpening: with FSR 3 / FSR 4 the FSR sharpness above replaces RCAS.
+        const bool fsr_sharpens = SanctuarySettings::UpscalerSharpens(s.upscaler);
+        ImGui::BeginDisabled(fsr_sharpens);
+        CheckRow("Sharpening (RCAS)", s.rcas,
+                 fsr_sharpens ? "Not used with FSR: FSR sharpness (Anti-aliasing) sharpens instead."
+                              : "Adds back detail after smoothing or enlarging.");
         ImGui::BeginDisabled(!s.rcas);
         SliderRow("Sharpening strength", s.rcas_strength, 0, 100, "%d%%", "How strong the sharpening is.");
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::EndTable();
     }

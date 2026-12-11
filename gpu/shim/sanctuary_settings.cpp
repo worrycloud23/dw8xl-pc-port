@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -67,12 +68,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         // ignored (see temporal_aa)
     } else if (key == "preset") {
         v.preset = std::clamp(i, 0, PresetCount - 1);
+    } else if (key == "dlss_preset") {
+        v.dlss_preset = DlssPresetFromName(value);
     } else if (key == "sharpen") {
         v.sharpen = i != 0;
     } else if (key == "sharpness") {
         v.sharpness = Clamp(f, 0.0f, 2.0f);
     } else if (key == "jitter") {
         v.jitter = i != 0;
+    } else if (key == "jitter_amount") {
+        v.jitter_amount = std::clamp(i, 25, 100);
     } else if (key == "reactive") {
         v.reactive = i != 0;
     } else if (key == "jitter_effects") {
@@ -209,6 +214,7 @@ void Load() {
         {"SANCTUARY_REACTIVE", "reactive"},              {"SANCTUARY_REACTIVE_SCALE", "reactive_scale"},
         {"SANCTUARY_REACTIVE_THRESHOLD", "reactive_threshold"}, {"SANCTUARY_REACTIVE_MAX", "reactive_max"},
         {"SANCTUARY_UPSCALE_PRESET", "preset"},            {"SANCTUARY_OBJECT_MOTION", "object_motion"},
+        {"SANCTUARY_DLSS_PRESET", "dlss_preset"},
         {"SANCTUARY_FRAME_GENERATION", "frame_generation"},
         {"SANCTUARY_JITTER_LIGHTS", "jitter_lights"},
         {"SANCTUARY_ASYNC_SHADERS", "async_shaders"},      {"SANCTUARY_DEFERRED_READBACK", "deferred_readback"},
@@ -362,6 +368,8 @@ static void SaveOwnKeys(FILE* file) {
                  v.debug_view.load(), int(v.show_fps.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
                  int(v.jitter_effects.load()));
+    std::fprintf(file, "dlss_preset=%s\n", DlssPresetName(v.dlss_preset));
+    std::fprintf(file, "jitter_amount=%d\n", v.jitter_amount.load());
     std::fprintf(file, "output_res=%ux%u\n", unsigned(OutputWidth(v.output_size)),
                  unsigned(OutputHeight(v.output_size)));
     std::fprintf(file,
@@ -401,6 +409,25 @@ const char* PresetName(int preset) {
                                                        "Performance", "Ultra Performance",
                                                        "Ultra Quality"};
     return names[std::clamp(preset, 0, PresetCount - 1)];
+}
+
+const char* DlssPresetName(int value) {
+    static constexpr const char* letters[] = {"default", "A", "B", "C", "D", "E", "F", "G", "H",
+                                              "I", "J", "K", "L", "M", "N", "O"};
+    return value > 0 && value < int(std::size(letters)) ? letters[value] : letters[0];
+}
+
+int DlssPresetFromName(const std::string& name) {
+    int value = 0;
+    if (name.size() == 1 && std::isalpha(static_cast<unsigned char>(name[0]))) {
+        value = std::toupper(static_cast<unsigned char>(name[0])) - 'A' + 1;
+    } else if (!name.empty() && std::isdigit(static_cast<unsigned char>(name[0]))) {
+        value = std::atoi(name.c_str());
+    }
+    for (const int offered : DlssPresets) {
+        if (value == offered) return value;
+    }
+    return 0;
 }
 
 int StandardMode(int preset) {

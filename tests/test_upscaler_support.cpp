@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <string>
 #include <unistd.h>
 #include "sanctuary_settings.h"
 
@@ -85,6 +86,18 @@ int main() {
     Load();
     assert(s.preset == UltraQuality && RenderPreset() == UltraQuality);
     assert(StandardMode(UltraQuality) == Quality && StandardMode(Performance) == Performance);
+    // DLSS model: stored by letter, unknown or retired presets read as the default.
+    assert(DlssPresetFromName("K") == 11 && DlssPresetFromName("k") == 11 &&
+           DlssPresetFromName("13") == 13 && DlssPresetFromName("default") == 0 &&
+           DlssPresetFromName("F") == 0 && DlssPresetFromName("") == 0);
+    assert(std::string(DlssPresetName(11)) == "K" && std::string(DlssPresetName(0)) == "default");
+    s.dlss_preset = 12;
+    s.jitter_amount = 75;
+    Save();
+    s.dlss_preset = 0;
+    s.jitter_amount = 50;
+    Load();
+    assert(s.dlss_preset == 12 && s.jitter_amount == 75);
     std::remove(path);
     std::puts("Upscaler support: saved choices and FSR 3.1 fallback PASS");
 }

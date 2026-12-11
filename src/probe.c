@@ -1053,6 +1053,19 @@ int main(int argc, char **argv) {
 #endif
     setvbuf(stdout, NULL, _IONBF, 0);
     log_start_writer();
+#ifdef _WIN32
+    /* SANCTUARY_CPU_AFFINITY=<hex mask> (testing): run on these hardware threads only, e.g. F for
+     * the first four, to see how a CPU with fewer threads copes. Set before any thread starts;
+     * the thread pools size themselves from it (SanctuaryThreads::Available). */
+    { const char *mask = getenv("SANCTUARY_CPU_AFFINITY");
+      if (mask && *mask) {
+          const unsigned long long bits = strtoull(mask, NULL, 16);
+          if (bits && SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)bits))
+              printf("CPU affinity: mask %llx (SANCTUARY_CPU_AFFINITY)\n", bits);
+          else
+              printf("CPU affinity: mask %s not applied\n", mask);
+      } }
+#endif
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */

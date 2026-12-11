@@ -245,8 +245,9 @@ public:
     /// Creates a new image with provided image info and copies subresources from image_id
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
-    /// Reuploads image contents.
-    void RefreshImage(Image& image);
+    /// Reuploads image contents. `gpu_copied` (address, size): a guest range the caller copies
+    /// in on the GPU right after (ExpandImage), whose pending readbacks need not be waited for.
+    void RefreshImage(Image& image, std::pair<VAddr, u64> gpu_copied = {});
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: sanctuary, added to the S#'s bias (reduced scene rendering).

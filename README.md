@@ -102,8 +102,10 @@ Settings are stored in `UserData\dw8xl.ini`; the in-game menu edits the same fil
 | Frame generation | FSR 3 inserts a frame between two real ones; needs temporal AA and a 120 Hz+ display |
 | FXAA | Can be combined with FSR 3 / DLSS to further smooth thin glowing edges |
 
-DLSS needs NVIDIA's runtime DLL, which is not part of this repository; release builds include it
-when it was available at packaging time. Technical details: [docs/UPSCALER.md](docs/UPSCALER.md).
+DLSS needs NVIDIA's files, which NVIDIA's license keeps out of this project's downloads: the
+launcher's **Download and install DLSS** (Build runtime page) fetches them from NVIDIA's GitHub
+repository and builds the bridge on your PC (a GitHub mirror can be chosen). The DLSS model (default,
+K, J, M, L) is chosen in the launcher or the in-game menu. Technical details: [docs/UPSCALER.md](docs/UPSCALER.md).
 
 ### Performance and experimental options
 

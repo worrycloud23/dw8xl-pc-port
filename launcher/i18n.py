@@ -179,9 +179,10 @@ EN = {
     '配合 FSR 3 / DLSS 可再平滑光效边缘，略微变软。':
         'With FSR 3 / DLSS it smooths the edges of effects further, slightly softer.',
     '抗锯齿': 'Anti-aliasing',
-    'FSR RCAS 锐化': 'FSR RCAS sharpening',
-    '强度 0–100：数值越大，边缘越锐利，也越容易出现白边。':
-        'Strength 0–100: higher values sharpen edges more, and white fringes show up sooner.',
+    'RCAS 锐化': 'RCAS sharpening',
+    '强度 0–100：数值越大，边缘越锐利，也越容易出现白边。选 FSR 3 时不用它：FSR 3 自己锐化（游戏内「FSR sharpness」），画面只锐化一次。':
+        'Strength 0–100: higher values sharpen edges more, and white fringes show up sooner. Not used with '
+        'FSR 3: FSR 3 sharpens its own picture (FSR sharpness in the game menu), so edges are sharpened once.',
     '锐化': 'Sharpening',
     '帧生成': 'Frame generation',
     'FSR 3 帧生成（实验性）': 'FSR 3 frame generation (experimental)',
@@ -432,6 +433,75 @@ EN = {
     '工具链安装不完整': 'the toolchain installation is incomplete',
     '编译运行时（首次约 15–30 分钟）…': 'Building the runtime (first build about 15–30 minutes) …',
     '没有生成 dw8xl-runtime.exe': 'dw8xl-runtime.exe was not built',
+    # DLSS model and setup (launcher, scripts/dlss_setup.py)
+    'DLSS 模型': 'DLSS model',
+    '默认（按超分档位自动选）': 'Default (by upscaling mode)',
+    'K（Transformer，最清晰）': 'K (transformer, sharpest)',
+    'J（与 K 相近，拖影略少）': 'J (like K, a little less ghosting)',
+    'M（适合「性能」档）': 'M (for Performance)',
+    'L（适合「超高性能」档）': 'L (for Ultra performance)',
+    'DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
+    '性能用 M，超高性能用 L）。游戏里也能改。':
+        'Which DLSS model draws the picture. Default: NVIDIA picks by the upscaling mode (K for native, '
+        'Ultra quality, Quality and Balanced, M for Performance, L for Ultra performance). Also in the game menu.',
+    'DLSS（NVIDIA RTX 显卡）': 'DLSS (NVIDIA RTX graphics cards)',
+    '下载并安装 DLSS': 'Download and install DLSS',
+    '删除 DLSS 编译工具（释放约 1.7 GB）': 'Delete the DLSS build tools (frees about 1.7 GB)',
+    'GitHub 下载源': 'GitHub source',
+    'GitHub 官方': 'GitHub (official)',
+    'ghfast.top 加速': 'ghfast.top mirror',
+    'gh-proxy.com 加速': 'gh-proxy.com mirror',
+    '状态：已安装（DLSS {version}）': 'Status: installed (DLSS {version})',
+    '已安装': 'installed',
+    '安装 DLSS 时下载的 NVIDIA SDK 和微软编译器只在安装时用到。删除后 DLSS 照常能用，只是以后重新安装 DLSS 时要再下载。':
+        "The NVIDIA SDK and the Microsoft compiler downloaded for DLSS are only needed while installing it. "
+        "DLSS keeps working without them; installing DLSS again downloads them again.",
+    'NVIDIA 的许可不允许下载包附带 DLSS，所以要在你的电脑上安装：「下载并安装 DLSS」从 NVIDIA 的 GitHub '
+    '下载 DLSS SDK（约 63 MB，逐个校验，用加速镜像也安全），从微软下载编译器（不安装到系统），'
+    '编译后装进 Runtime\\bin。装好后在「时间抗锯齿」里选 DLSS，模型在这里或「显示与画质」页选。'
+    '以后重新编译运行时会自动带上 DLSS。':
+        "NVIDIA's license keeps DLSS out of the download, so it is installed on your PC: Download and install "
+        "DLSS gets the DLSS SDK from NVIDIA's GitHub (about 63 MB; every file is checked, so a mirror is safe) "
+        "and a compiler from Microsoft (nothing is installed on the system), builds the bridge and puts it into "
+        "Runtime\\bin. Then choose DLSS as Temporal AA; the model is chosen here or on the Display page. "
+        "Runtime builds keep DLSS.",
+    'DLSS 还没有安装，暂时不能选。\n\n'
+    '在「编译运行时」页点「下载并安装 DLSS」即可安装（需要 NVIDIA RTX 显卡）。现在去安装吗？':
+        'DLSS is not installed yet, so it cannot be chosen.\n\n'
+        'Install it with Download and install DLSS on the Build runtime page (needs an NVIDIA RTX card). '
+        'Go there now?',
+    '未安装（见「编译运行时」页）': 'not installed (see Build runtime)',
+    '状态：已编译好，编译运行时后自动装上': 'Status: built; added with the next runtime build',
+    '状态：未安装，点下面的「下载并安装 DLSS」': 'Status: not installed; use Download and install DLSS below',
+    '将在你的电脑上下载并编译 DLSS 所需的文件：\n\n'
+    '1. NVIDIA DLSS SDK {version}（约 63 MB），来自 NVIDIA 的 GitHub 仓库。\n'
+    '   使用即表示同意 NVIDIA DLSS SDK 许可：\n   {nvidia}\n'
+    '2. 便携版 MSVC 编译器和 Windows SDK，来自微软服务器，不安装到系统（解压后约 1.6 GB，配置好后可删除）。\n'
+    '   使用即表示同意 Visual Studio 生成工具许可：\n   {msvc}\n\n'
+    'DLSS 文件只供你自己使用，请不要再分发。同意并继续？':
+        'This downloads and builds the files DLSS needs, on your PC:\n\n'
+        "1. NVIDIA DLSS SDK {version} (about 63 MB) from NVIDIA's GitHub repository.\n"
+        '   Using it means accepting the NVIDIA DLSS SDK license:\n   {nvidia}\n'
+        "2. A portable MSVC compiler and Windows SDK from Microsoft's servers, not installed (1.6 GB unpacked, can be deleted afterwards).\n"
+        '   Using it means accepting the Visual Studio Build Tools license:\n   {msvc}\n\n'
+        'The DLSS files are for your own use; please do not share them. Accept and continue?',
+    'DLSS 安装失败，见下方日志': 'DLSS installation failed, see the log below',
+    'DLSS 安装失败：{error}\n\n最后的输出：\n{tail}\n\n下载失败时可以换一个「GitHub 下载源」再试。':
+        'DLSS installation failed: {error}\n\nLast output:\n{tail}\n\nIf a download failed, try another GitHub source.',
+    'DLSS 安装完成': 'DLSS installed',
+    'DLSS 已安装。在「显示与画质」页的「时间抗锯齿」里选 DLSS 即可使用（需要 NVIDIA RTX 显卡）。':
+        'DLSS is installed. Choose DLSS as Temporal AA on the Display page (needs an NVIDIA RTX card).',
+    '没有可删除的 DLSS 编译工具。': 'There are no DLSS build tools to delete.',
+    '删除 {folder} 里为安装 DLSS 下载的 NVIDIA SDK 和微软编译器（约 1.7 GB）？\n\n'
+    '已安装的 DLSS 不受影响，游戏照常可以用 DLSS；只是以后重新安装 DLSS 时需要再下载。':
+        'Delete the NVIDIA SDK and the Microsoft compiler downloaded for installing DLSS (about 1.7 GB) in {folder}?\n\n'
+        'The installed DLSS is not affected and the game keeps using it; installing DLSS again downloads them again.',
+    '下载 NVIDIA DLSS SDK …': 'Downloading the NVIDIA DLSS SDK …',
+    '下载便携版 MSVC …': 'Downloading a portable MSVC …',
+    '编译 DLSS 桥接库 …': 'Building the DLSS bridge …',
+    '下载失败：{path}（{errors}）': 'Download failed: {path} ({errors})',
+    '源代码里没有 {files}': 'The source has no {files}',
+    'DLSS 桥接库编译失败（cl.exe 返回 {code}）': 'Building the DLSS bridge failed (cl.exe returned {code})',
 }
 
 LANG = choose_language()

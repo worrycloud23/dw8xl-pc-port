@@ -756,7 +756,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // sanctuary: FSR 1, RCAS and its strength come from the in-game menu, every frame.
     const auto& graphics = SanctuarySettings::Get();
     fsr_settings.enable = graphics.fsr1;
-    fsr_settings.use_rcas = graphics.rcas;
+    // One sharpening: FSR 3 / FSR 4 already sharpened the picture (UpscalerSharpens).
+    fsr_settings.use_rcas =
+        graphics.rcas && !SanctuarySettings::UpscalerSharpens(graphics.upscaler.load());
     fsr_settings.rcas_attenuation = SanctuaryGraphics::RcasAttenuation(graphics.rcas_strength);
     SanctuarySettings::Get().image_width = int(image_size.width);
     SanctuarySettings::Get().image_height = int(image_size.height);

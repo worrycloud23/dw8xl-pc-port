@@ -13,6 +13,11 @@
 #include "sanctuary_toggles.h"
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(
+    unsigned long, unsigned long, void**, unsigned long*);
+extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleW(const wchar_t*);
+#endif
 
 namespace Vulkan {
 SceneTargets::SceneTargets(const Instance& i, Scheduler& s, Runtime& r,
@@ -143,6 +148,22 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         }
     }
 }
+void SceneTargets::Discard(VideoCore::Image& image) {
+    if (!image.scene_proxy) return;
+    const u32 levels = std::min(16u, image.info.resources.levels);
+    for (u32 level = 0; level < levels; ++level) {
+        for (u32 stage = 0; stage < u32(stages.size()); ++stage) {
+            if (const auto it = entries.find(Key(image.image_uid, level, stage)); it != entries.end()) {
+                if (debug && it->second->state.dirty) {
+                    std::printf("Scene discard: %s %ux%u level %u (cleared natively)\n",
+                                vk::to_string(image.info.pixel_format).c_str(),
+                                image.info.size.width, image.info.size.height, level);
+                }
+                it->second->state.NativeWrite();
+            }
+        }
+    }
+}
 void SceneTargets::SetStage(bool post) {
     const u32 before = Index();
     post_stage = post;
@@ -175,9 +196,20 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     const Runtime::TransferMark mark{runtime, to_native ? "scene proxy resolve" : "scene proxy fill",
                                      original};
     if (debug) {
-        std::printf("Scene %s: %s %ux%u level %u\n", to_native ? "resolve" : "fill",
+        std::printf("Scene %s: %s %ux%u level %u", to_native ? "resolve" : "fill",
                     vk::to_string(original.info.pixel_format).c_str(), original.info.size.width,
                     original.info.size.height, e.level);
+#ifdef _WIN32
+        // Who asked for it: return addresses as offsets into the exe, for llvm-symbolizer.
+        void* frames[10];
+        const unsigned n = RtlCaptureStackBackTrace(1, 10, frames, nullptr);
+        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        std::printf(" from");
+        for (unsigned i = 0; i < n; ++i) {
+            std::printf(" %llx", (unsigned long long)(reinterpret_cast<uintptr_t>(frames[i]) - base));
+        }
+#endif
+        std::printf("\n");
     }
     const vk::Image src = to_native ? vk::Image(e.image) : original.GetImage();
     const vk::Image dst = to_native ? original.GetImage() : vk::Image(e.image);

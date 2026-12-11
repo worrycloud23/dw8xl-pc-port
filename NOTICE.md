@@ -76,8 +76,9 @@ here with the date of the change. Later changes are recorded in the git history 
   `vk_object_motion.cpp`; test in `tests/test_motion_history.cpp`).
 - FSR 3 frame generation with this game's HUD (`vk_frame_generation.cpp`); windows smaller than
   the game's image keep image-size frames (`vk_presenter.cpp`).
-- Optional NVIDIA DLSS: `gpu/dlss_bridge` built with a portable MSVC (`tools/portable_msvc.py`,
-  `tools/build_dlss_bridge.py`); `tools/make_release.py` ships NVIDIA's DLLs and license when built.
+- Optional NVIDIA DLSS: `gpu/dlss_bridge` built with a portable MSVC (`scripts/portable_msvc.py`)
+  on the player's PC by the launcher (`scripts/dlss_setup.py`), or by `tools/build_dlss_bridge.py`;
+  DLSS model choice (`dlss_preset`).
 - Frame capture (`vk_frame_capture.cpp`, `core/libraries/videoout/driver.cpp`): more draws per
   pass, recording from one submitted flip to the next (`SANCTUARY_CAPTURE_BY_FLIP`).
 - In-game menu and launcher: temporal anti-aliasing (off / FSR 3 / DLSS), sharpness, frame

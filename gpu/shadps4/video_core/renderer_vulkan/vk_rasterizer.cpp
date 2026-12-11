@@ -619,12 +619,16 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // DW8XL: its G-buffer has three targets, with the active scene depth.
     if (Dw8Layout()) {
         gbuffer_draw = false;
-        if (camera_motion->Enabled() && std::popcount(key.mrt_mask & ~(1u << Shader::MotionVectors::Output)) == 3 &&
+        if (std::popcount(key.mrt_mask & ~(1u << Shader::MotionVectors::Output)) == 3 &&
             db_desc.first) {
             const auto& depth = texture_cache.GetImage(db_desc.first);
-            gbuffer_draw = SceneResolution::Size{depth.info.size.width, depth.info.size.height} ==
-                               scene_targets->Geometry().guest &&
-                           depth.info.guest_samples == 1;
+            const bool scene = SceneResolution::Size{depth.info.size.width, depth.info.size.height} ==
+                                   scene_targets->Geometry().guest &&
+                               depth.info.guest_samples == 1;
+            gbuffer_draw = scene && camera_motion->Enabled();
+            if (scene) {
+                last_gbuffer_flip = FrameCapture::Flips();
+            }
         }
     }
     if (gbuffer_draw) {
@@ -790,9 +794,10 @@ bool Rasterizer::DrawPipeWanted() {
     if (env && env[0]) {
         return env[0] == '1';
     }
-    // Stage B spins while draws flow. Measured ahead with 16 threads (+19%) and with 4 cores /
-    // 8 threads (taskset, Steam Deck-like: +18%).
-    return SanctuaryThreads::Available() >= 8;
+    // Stage B spins while draws flow. Measured ahead with 16 threads (+19%), with 4 cores /
+    // 8 threads (taskset, Steam Deck-like: +18%) and with 4 cores / 4 threads (DW8XL, crowded
+    // battle, SANCTUARY_CPU_AFFINITY=55: 45 -> 50 FPS at 2700 draws, even at 4000).
+    return SanctuaryThreads::Available() >= 4;
 }
 
 bool Rasterizer::UseDrawPipe() const {
@@ -3177,6 +3182,16 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Perform image copy
     VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
     VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
+    if (scene_debug_frame) {
+        std::printf("Scene compute copy: %s %ux%u at %#llx (proxy %d) -> %s %ux%u at %#llx (proxy %d, "
+                    "eligible %d)\n",
+                    vk::to_string(src_image.info.pixel_format).c_str(), src_image.info.size.width,
+                    src_image.info.size.height, (unsigned long long)src_image.info.guest_address,
+                    int(src_image.scene_proxy), vk::to_string(dst_image.info.pixel_format).c_str(),
+                    dst_image.info.size.width, dst_image.info.size.height,
+                    (unsigned long long)dst_image.info.guest_address, int(dst_image.scene_proxy),
+                    int(scene_targets->Eligible(dst_image)));
+    }
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }
@@ -4130,14 +4145,22 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
     // SANCTUARY_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the
     // native size (see NoteFrameStart).
-    const bool debug_pass = scene_debug_frame && scene_started;
+    const bool debug_pass = scene_debug_frame;
     std::string why;
     if (debug_pass) {
-        why = fmt::format("pass vs {:08x} ps {:08x} mrt {:#x} samples {} raster_scaling {}:",
+        // Before the scene (scene_started false) too: what those native passes do to the proxied
+        // targets (a full clear needs no resolve first).
+        why = fmt::format("pass vs {:08x} ps {:08x} mrt {:#x} samples {} raster_scaling {} scene {} "
+                          "clears: cb0 {} depth {} stencil {}:",
                           pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                           key.mrt_mask ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash
                                        : 0,
-                          key.mrt_mask, u32(key.num_samples), upscaler->RasterScaling());
+                          key.mrt_mask, u32(key.num_samples), upscaler->RasterScaling(),
+                          scene_started,
+                          regs.color_buffers[0] &&
+                              texture_cache.IsMetaCleared(regs.color_buffers[0].CmaskAddress(), 0),
+                          u32(regs.depth_render_control.depth_clear_enable),
+                          u32(regs.depth_render_control.stencil_clear_enable));
     }
     // Only this pass's attachments: slots past the mask's width keep earlier passes' targets,
     // often the G-buffer images the lighting passes sample (bound), which kept those native.
@@ -4340,6 +4363,16 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto ds = GetEffectiveDepthStencilState(regs);
         const bool contents_may_change = is_depth_clear || is_stencil_clear ||
                                          ds.depth_write_enable || ds.stencil_write_enable;
+        // DW8XL starts its frame natively with a pass that clears the scene depth and stencil:
+        // the proxy's newest depth (last frame's) was resolved first for nothing.
+        const auto& range = desc.view_info.range;
+        if (!reduced && image.scene_proxy && is_depth_clear &&
+            (is_stencil_clear || !regs.depth_buffer.StencilValid()) &&
+            state.width >= image.info.size.width && state.height >= image.info.size.height &&
+            image.info.resources.levels == 1 && image.info.resources.layers == 1 &&
+            range.base.level == 0 && range.base.layer == 0) {
+            scene_targets->Discard(image);
+        }
         if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
@@ -4729,14 +4762,6 @@ std::vector<u64> HashList(const char* name, const char* fallback) {
     }
     return out;
 }
-// Sprites the game places in the full render width (projected from the 3D scene: the health bars
-// over soldiers and officers): left where they are. SANCTUARY_WIDE_WORLD_PS overrides the list
-// (comma-separated pixel shader hashes).
-bool Dw8WorldSprite(u64 ps_hash) {
-    static const std::vector<u64> hashes = HashList("SANCTUARY_WIDE_WORLD_PS",
-                                                    "838da27fe94dd284,0307797e86317548");
-    return std::find(hashes.begin(), hashes.end(), ps_hash) != hashes.end();
-}
 // Full-screen pictures drawn over the full render width (movies): fitted into the centered 16:9
 // area, pillarboxed like the rest of the 2D. SANCTUARY_WIDE_FIT_PS overrides the list.
 bool Dw8FitSprite(u64 ps_hash) {
@@ -4813,6 +4838,7 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
         vk::Viewport viewport{};
         s16 wide_shift = 0;
         float scissor_x_scale = 1.0f;
+        const char* wide_case = "none"; // F11 capture note (ultrawide HUD placement)
         const bool transformed_menu = vs_hash == Dw8MenuTransformVs;
         const bool ui_shader = vs_hash == Dw8SpriteVs || transformed_menu;
 
@@ -4846,6 +4872,7 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                 (regs.screen_scissor.bottom_right_x <= s16(wide.from) || ui_shader) &&
                 regs.color_buffers[0].Pitch() >= u32(wide.to)) {
                 wide_shift = s16((wide.to - wide.from) / 2);
+                wide_case = "screen-centered";
                 // In guest pixels; the window coordinates are already in target pixels
                 // (PushData xoffset/xscale times target_scale).
                 viewport.x = float(wide_shift) * target_scale[0];
@@ -4863,12 +4890,18 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
             if (const auto& wide = WideViewport(); wide.from) {
                 const bool native = std::abs(xscale * 2.0f - wide.from) < 0.5f;
                 const bool full = std::abs(xscale * 2.0f - wide.to) < 0.5f;
-                // The font also draws HUD text without depth testing. Solid-color
-                // draws include both world bars and full-screen scene fades.
-                const bool world = full && vs_hash == Dw8SpriteVs && Dw8WorldSprite(ps_hash) &&
-                                   (ps_hash != 0x0307797e86317548ULL ||
-                                    (regs.depth_control.depth_enable &&
-                                     regs.depth_control.depth_func == AmdGpu::CompareFunc::LessEqual));
+                // Sprites the game places in the full render width, projected from the 3D scene
+                // (health bars, the target officer's arrow: GitHub #25), are left where they
+                // are: those tested against the depth of a scene drawn this frame. HUD text
+                // draws without depth testing; menus over a paused battle test depth but no
+                // G-buffer was drawn for frames, and the battlefield map's lines (the colour
+                // shader of the health bars) draw without depth. The flip count runs on the
+                // game's thread, a few frames ahead of the recording.
+                const bool depth_tested =
+                    regs.depth_buffer.DepthValid() && regs.depth_control.depth_enable &&
+                    regs.depth_control.depth_func == AmdGpu::CompareFunc::LessEqual;
+                const bool scene_frame = FrameCapture::Flips() - last_gbuffer_flip <= 3;
+                const bool world = full && vs_hash == Dw8SpriteVs && depth_tested && scene_frame;
                 const bool sprite = ui_shader && !world;
                 const auto& target = regs.color_buffers[0];
                 // Both fades draw a 1920-wide quad. The menu uses a full-width
@@ -4884,26 +4917,33 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                     target.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
                     target.GetNumberFmt() == AmdGpu::NumberFormat::Float)) {
                     scissor_x_scale = wide.to / wide.from;
+                    wide_case = fade ? "fade-stretched" : "panel-stretched";
                     xscale *= scissor_x_scale;
                     xoffset *= scissor_x_scale;
                 } else if (full && ((sprite && (transformed_menu || Dw8FitSprite(ps_hash))) ||
                                     (!ui_shader && Dw8CenterCopy(vs_hash, ps_hash) &&
                                      target.Pitch() >= u32(wide.to)))) {
                     xscale *= wide.from / wide.to;
+                    wide_case = "fit";
                     if (transformed_menu || !ui_shader)
                         wide_shift = s16((wide.to - wide.from) / 2);
                 } else if (full && !ui_shader && Dw8StageMap(vs_hash, ps_hash) &&
                            target.Pitch() >= u32(wide.to)) {
                     const float k = wide.to / wide.from;
+                    wide_case = "stage-map";
                     xoffset -= Dw8StageMapCenter * xscale * (k - 1.0f);
                     xscale *= k;
                 } else if (native && !sprite && regs.screen_scissor.bottom_right_x >= wide.to) {
                     xscale *= wide.to / wide.from;
                     xoffset *= wide.to / wide.from;
+                    wide_case = "scene-stretched";
                 } else if ((native || (full && sprite)) &&
                            regs.color_buffers[0].Pitch() >= u32(wide.to)) {
                     wide_shift = s16((wide.to - wide.from) / 2);
                     xoffset += wide_shift;
+                    wide_case = "centered";
+                } else if (world) {
+                    wide_case = "world";
                 }
             }
             const auto yoffset = vp_ctl.yoffset_enable ? vp.yoffset : 0.f;
@@ -4918,6 +4958,15 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
         }
 
         viewports.push_back(viewport);
+        if (FrameCapture::IsRecording() && WideViewport().from) {
+            // Which ultrawide placement each draw got (a misplaced HUD element: find its shaders).
+            const auto line = fmt::format("\n  vp{} vs {:016x} ps {:016x}: {} xscale {:.1f} xoffset "
+                                          "{:.1f} shift {} clip {} -> x {:.1f} w {:.1f}",
+                                          i, vs_hash, ps_hash, wide_case, vp.xscale, vp.xoffset,
+                                          wide_shift, regs.IsClipDisabled() ? "off" : "on",
+                                          viewport.x, viewport.width);
+            FrameCapture::Note(line.c_str());
+        }
 
         auto vp_scsr = scsr;
         if (wide_shift) {

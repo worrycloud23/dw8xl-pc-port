@@ -71,10 +71,12 @@ configuration), or confirm that all of this program's code may be used under GPL
 DLSS Super Resolution is optional and lives outside the GPL program. `gpu/dlss_bridge` (MIT,
 adapted from IFreemz/shadPS4-Bloodborne-DLSS-FSR) is built into `sanctuary_dlss.dll` with the
 NVIDIA DLSS SDK (<https://github.com/NVIDIA/DLSS>, NVIDIA RTX SDKs license) by
-`tools/build_dlss_bridge.py`, using a Microsoft MSVC fetched by `tools/portable_msvc.py`
-(Visual Studio Build Tools license). The runtime loads `sanctuary_dlss.dll` and NVIDIA's
-`nvngx_dlss.dll` from `Runtime/bin` only if they are present; a release built with them includes
-NVIDIA's license in `Runtime/licenses/nvidia-dlss`. `tools/make_release.py --no-dlss` leaves them out.
+the launcher on the player's PC (`scripts/dlss_setup.py`, which downloads the SDK files from NVIDIA's
+repository after the player accepts NVIDIA's license) or `tools/build_dlss_bridge.py`, using a
+Microsoft MSVC fetched by `scripts/portable_msvc.py` (Visual Studio Build Tools license). Releases do
+not include NVIDIA's files. The runtime loads `sanctuary_dlss.dll` and NVIDIA's `nvngx_dlss.dll` from
+`Runtime/bin` only if they are present; the launcher puts NVIDIA's license in
+`Runtime/licenses/nvidia-dlss` with them.
 
 ## Game data
 

@@ -372,6 +372,8 @@ private:
     u32 split_draws = 0;
     std::unique_ptr<SceneTargets> scene_targets;
     bool scene_started = false;
+    /// DW8XL: FrameCapture::Flips() at the last G-buffer draw (ultrawide world sprites).
+    u64 last_gbuffer_flip = ~0ull >> 1;
     VideoCore::ImageId last_frame_color{}; ///< the last colour target drawn before this draw
     std::unique_ptr<ObjectMotion> object_motion;
     bool motion_draw = false;

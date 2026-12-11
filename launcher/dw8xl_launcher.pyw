@@ -59,6 +59,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk   # noqa: E402
 import game_profiles                                   # noqa: E402
 from i18n import tr                                    # noqa: E402
 import exit_diagnosis                                  # noqa: E402
+import dlss_setup                                      # noqa: E402
 
 TITLE = 'DW8XL Port'
 CONFIG = DATA / 'launcher.json'
@@ -71,14 +72,15 @@ BUILD_DIR = DATA / 'build' / 'source'
 SOURCE_ZIP = APP / 'Source' / 'dw8xl-source.zip'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': False,
+DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
             'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'shared_memory': True,
-            'mirror': '', 'language': 'auto'}
+            'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
                 'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'mouse_lock': '0',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
-                'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0'}
+                'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
+                'dlss_preset': 'default'}
 # dw8xl.ini glyph_style: the button icons in the game (run.py, scripts/button_icons.py).
 GLYPH_STYLES = [('auto', tr('自动（按连接的手柄）')), ('xbox', 'Xbox'), ('playstation', 'PlayStation')]
 TEMPORAL_AA = [('off', tr('关')), ('fsr3', 'FSR 3'), ('dlss', tr('DLSS（NVIDIA RTX）'))]
@@ -87,6 +89,10 @@ TEMPORAL_AA = [('off', tr('关')), ('fsr3', 'FSR 3'), ('dlss', tr('DLSS（NVIDIA
 # changes it live.
 PRESETS = [('0', tr('原生（只抗锯齿）')), ('5', tr('超级质量（77%）')), ('1', tr('质量（67%）')),
            ('2', tr('平衡（59%）')), ('3', tr('性能（50%）')), ('4', tr('超高性能（33%）'))]
+# dw8xl.ini dlss_preset: the DLSS model (SanctuarySettings::DlssPresets); the in-game menu changes it live.
+DLSS_MODELS = [('default', tr('默认（按超分档位自动选）')), ('K', tr('K（Transformer，最清晰）')),
+               ('J', tr('J（与 K 相近，拖影略少）')), ('M', tr('M（适合「性能」档）')),
+               ('L', tr('L（适合「超高性能」档）'))]
 MIRRORS = [('', tr('官方源')), ('tuna', tr('清华 TUNA 镜像')), ('ustc', tr('中科大 USTC 镜像'))]   # scripts/toolchain.py
 DISPLAY_MODES = [('windowed', tr('窗口')), ('borderless', tr('无边框全屏')), ('fullscreen', tr('独占全屏'))]
 ANISOTROPY = ['0', '2', '4', '8', '16']
@@ -404,6 +410,8 @@ class Launcher(tk.Tk):
             'fxaa': tk.BooleanVar(value=ini['fxaa'] == '1'),
             'temporal_aa': tk.StringVar(value=dict(TEMPORAL_AA).get(ini['temporal_aa'], tr('关'))),
             'preset': tk.StringVar(value=dict(PRESETS).get(ini['preset'], PRESETS[0][1])),
+            'dlss_preset': tk.StringVar(value=dict(DLSS_MODELS).get(ini['dlss_preset'].upper() if ini['dlss_preset'] != 'default'
+                                                                     else 'default', DLSS_MODELS[0][1])),
             'frame_gen': tk.BooleanVar(value=ini['frame_generation'] == '1'),
             'object_motion': tk.BooleanVar(value=ini['object_motion'] == '1'),
             'rcas': tk.BooleanVar(value=ini['rcas'] == '1'),
@@ -422,6 +430,9 @@ class Launcher(tk.Tk):
             'shared_memory': tk.BooleanVar(value=bool(self.cfg['shared_memory'])),
             'diagnostics': tk.BooleanVar(value=bool(self.cfg['diagnostics'])),
             'mirror': tk.StringVar(value=dict(MIRRORS).get(self.cfg['mirror'], MIRRORS[0][1])),
+            'dlss_mirror': tk.StringVar(value=dict(dlss_setup.MIRROR_NAMES).get(self.cfg['dlss_mirror'],
+                                                                            dlss_setup.MIRROR_NAMES[1][1])),
+            'dlss_status': tk.StringVar(), 'dlss_short': tk.StringVar(),
             'language': tk.StringVar(value=dict(LANGUAGES).get(self.cfg['language'], LANGUAGES[0][1])),
             'status': tk.StringVar(), 'game_status': tk.StringVar(), 'update_status': tk.StringVar(),
             'addcont_status': tk.StringVar(),
@@ -448,6 +459,7 @@ class Launcher(tk.Tk):
     # ---------------------------------------------------------------- layout
     def build_ui(self):
         self.symbol_font = symbol_font(self)
+        self.dlss_model_boxes = []
         self.wrap_labels = []                # notes whose wraplength follows the window width
         root = ttk.Frame(self, padding=8)
         root.grid(sticky='nsew')
@@ -466,7 +478,8 @@ class Launcher(tk.Tk):
         self.page_display(self.add_tab(tr('显示与画质')))
         self.page_keys(self.add_tab(tr('键盘键位')))
         self.page_pad(self.add_tab(tr('手柄')))
-        self.page_build(self.add_tab(tr('编译运行时')))
+        self.build_tab = self.add_tab(tr('编译运行时'))
+        self.page_build(self.build_tab)
         self.page_advanced(self.add_tab(tr('高级')))
         ttk.Label(root, textvariable=self.v['task'], foreground='#555').grid(row=2, column=0, sticky='w', pady=(6, 0))
         ttk.Button(root, text=tr('保存设置'), command=self.save).grid(row=2, column=1, sticky='e', pady=(6, 0), padx=6)
@@ -591,8 +604,11 @@ class Launcher(tk.Tk):
                                                  width=6, values=ANISOTROPY))
         aa = ttk.Frame(page)
         ttk.Label(aa, text=tr('时间抗锯齿')).pack(side='left')
-        ttk.Combobox(aa, textvariable=self.v['temporal_aa'], state='readonly', width=18,
-                     values=[n for _, n in TEMPORAL_AA]).pack(side='left', padx=(4, 0))
+        temporal = ttk.Combobox(aa, textvariable=self.v['temporal_aa'], state='readonly', width=18,
+                                values=[n for _, n in TEMPORAL_AA])
+        temporal.pack(side='left', padx=(4, 0))
+        temporal.bind('<<ComboboxSelected>>', self.temporal_aa_chosen)
+        self.temporal_aa_shown = self.v['temporal_aa'].get()
         ttk.Label(aa, text=tr('超分档位')).pack(side='left', padx=(12, 0))
         preset = ttk.Combobox(aa, textvariable=self.v['preset'], state='readonly', width=14,
                               values=[n for _, n in PRESETS])
@@ -603,27 +619,39 @@ class Launcher(tk.Tk):
         fxaa.pack(side='left', padx=12)
         self.tip(fxaa, tr('配合 FSR 3 / DLSS 可再平滑光效边缘，略微变软。'))
         self.row(page, 5, tr('抗锯齿'), aa)
+        dlss = ttk.Frame(page)
+        model = ttk.Combobox(dlss, textvariable=self.v['dlss_preset'], state='readonly', width=26,
+                             values=[n for _, n in DLSS_MODELS])
+        model.pack(side='left')
+        self.dlss_model_boxes.append(model)
+        self.tip(model, tr('DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
+                           '性能用 M，超高性能用 L）。游戏里也能改。'))
+        ttk.Label(dlss, textvariable=self.v['dlss_short'], foreground='#666').pack(side='left', padx=8)
+        self.row(page, 6, tr('DLSS 模型'), dlss)
         sharpen = ttk.Frame(page)
-        rcas = ttk.Checkbutton(sharpen, variable=self.v['rcas'], text=tr('FSR RCAS 锐化'))
+        rcas = ttk.Checkbutton(sharpen, variable=self.v['rcas'], text=tr('RCAS 锐化'))
         rcas.pack(side='left')
-        self.tip(rcas, tr('强度 0–100：数值越大，边缘越锐利，也越容易出现白边。'))
-        ttk.Scale(sharpen, from_=0, to=100, variable=self.v['rcas_strength'], length=160).pack(side='left', padx=6)
-        self.row(page, 6, tr('锐化'), sharpen)
+        self.tip(rcas, tr('强度 0–100：数值越大，边缘越锐利，也越容易出现白边。'
+                          '选 FSR 3 时不用它：FSR 3 自己锐化（游戏内「FSR sharpness」），画面只锐化一次。'))
+        strength = ttk.Scale(sharpen, from_=0, to=100, variable=self.v['rcas_strength'], length=160)
+        strength.pack(side='left', padx=6)
+        self.rcas_widgets = (rcas, strength)
+        self.row(page, 7, tr('锐化'), sharpen)
         frame_gen = ttk.Checkbutton(page, variable=self.v['frame_gen'], text=tr('FSR 3 帧生成（实验性）'))
         self.tip(frame_gen, tr('在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。'))
-        self.row(page, 7, tr('帧生成'), frame_gen)
+        self.row(page, 8, tr('帧生成'), frame_gen)
         motion = ttk.Checkbutton(page, variable=self.v['object_motion'], text=tr('人物运动矢量'))
         self.tip(motion, tr('告诉 FSR 3 / DLSS 每个人物怎么移动（减少人群中的闪烁和拖影）；画面异常时可关闭'))
-        self.row(page, 8, tr('运动矢量'), motion)
+        self.row(page, 9, tr('运动矢量'), motion)
         aspect = ttk.Combobox(page, textvariable=self.v['aspect'], state='readonly', width=27,
                               values=[n for _, n in ASPECTS])
         self.tip(aspect, tr('超宽画面：3D 场景铺满全宽，界面和过场影片保持 16:9 居中；16:9 屏幕上会上下留黑边。'))
-        self.row(page, 9, tr('画面比例'), aspect)
+        self.row(page, 10, tr('画面比例'), aspect)
         output_res = ttk.Combobox(page, textvariable=self.v['output_res'], state='readonly', width=24,
                                   values=[n for _, n in output_choices(self.aspect_key())])
         self.tip(output_res, tr('3D 场景和界面按这个尺寸绘制（界面素材仍是 1080p 的）；高于原生的尺寸是实验性的，'
                                 '对显卡要求高。可选的尺寸随「画面比例」变化。'))
-        self.row(page, 10, tr('渲染分辨率'), output_res)
+        self.row(page, 11, tr('渲染分辨率'), output_res)
 
         def aspect_changed(_event=None):
             # The other aspect ratio's sizes: the same size if it has it, else its native size.
@@ -635,16 +663,16 @@ class Launcher(tk.Tk):
         camera = ttk.Combobox(page, textvariable=self.v['camera_distance'], state='readonly',
                               width=8, values=[n for _, n in CAMERA_DISTANCES])
         self.tip(camera, tr('战斗中镜头离人物的远近。'))
-        self.row(page, 11, tr('镜头距离'), camera)
+        self.row(page, 12, tr('镜头距离'), camera)
         dof = ttk.Frame(page)
         dof_check = ttk.Checkbutton(dof, variable=self.v['depth_of_field'], text=tr('远景 / 近景模糊'))
         dof_check.pack(side='left')
         self.tip(dof_check, tr('战斗中远处背景（和贴近镜头的物体）的模糊。强度 0–100：100 为游戏原样，'
                                '数值越小越清晰；关闭等于 0。'))
         ttk.Scale(dof, from_=0, to=100, variable=self.v['dof_strength'], length=160).pack(side='left', padx=6)
-        self.row(page, 12, tr('景深'), dof)
-        self.note(page, 13, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
-        self.note(page, 14, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
+        self.row(page, 13, tr('景深'), dof)
+        self.note(page, 14, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
+        self.note(page, 15, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
                               'Alt+F4 直接退出。'))
 
     def page_keys(self, page):
@@ -701,6 +729,36 @@ class Launcher(tk.Tk):
         self.build_bar.grid(row=2, column=0, columnspan=3, sticky='ew')
         self.build_log = scrolledtext.ScrolledText(page, width=86, height=14, font=('Consolas', 8), state='disabled')
         self.build_log.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+        dlss = ttk.LabelFrame(page, text=tr('DLSS（NVIDIA RTX 显卡）'), padding=8)
+        dlss.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(14, 0))
+        ttk.Label(dlss, textvariable=self.v['dlss_status']).grid(row=0, column=0, columnspan=2, sticky='w')
+        buttons = ttk.Frame(dlss)
+        buttons.grid(row=1, column=0, columnspan=2, sticky='w', pady=6)
+        self.dlss_button = ttk.Button(buttons, text=tr('下载并安装 DLSS'), command=self.setup_dlss)
+        self.dlss_button.pack(side='left')
+        remove = ttk.Button(buttons, text=tr('删除 DLSS 编译工具（释放约 1.7 GB）'), command=self.remove_dlss_downloads)
+        remove.pack(side='left', padx=6)
+        self.tip(remove, tr('安装 DLSS 时下载的 NVIDIA SDK 和微软编译器只在安装时用到。'
+                            '删除后 DLSS 照常能用，只是以后重新安装 DLSS 时要再下载。'))
+        ttk.Label(buttons, text=tr('GitHub 下载源')).pack(side='left', padx=(12, 4))
+        ttk.Combobox(buttons, textvariable=self.v['dlss_mirror'], state='readonly', width=18,
+                     values=[n for _, n in dlss_setup.MIRROR_NAMES]).pack(side='left')
+        choice = ttk.Frame(dlss)
+        choice.grid(row=2, column=0, columnspan=2, sticky='w')
+        ttk.Label(choice, text=tr('DLSS 模型')).pack(side='left', padx=(0, 8))
+        model = ttk.Combobox(choice, textvariable=self.v['dlss_preset'], state='readonly', width=26,
+                             values=[n for _, n in DLSS_MODELS])
+        model.pack(side='left')
+        self.tip(model, tr('DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
+                           '性能用 M，超高性能用 L）。游戏里也能改。'))
+        self.dlss_model_boxes.append(model)
+        explain = ttk.Label(dlss, foreground='#666', justify='left', wraplength=600, text=tr(
+            'NVIDIA 的许可不允许下载包附带 DLSS，所以要在你的电脑上安装：「下载并安装 DLSS」从 NVIDIA 的 GitHub '
+            '下载 DLSS SDK（约 63 MB，逐个校验，用加速镜像也安全），从微软下载编译器（不安装到系统），'
+            '编译后装进 Runtime\\bin。装好后在「时间抗锯齿」里选 DLSS，模型在这里或「显示与画质」页选。'
+            '以后重新编译运行时会自动带上 DLSS。'))
+        explain.grid(row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        self.wrap_labels.append(explain)
         self.note(page, 4, tr('首次编译会自动下载便携版 MSYS2 编译工具链（约 1.5 GB，放在 UserData\\toolchain，'
                               '不会安装到系统），然后用随附的源代码编译 dw8xl-runtime.exe 并安装到 Runtime\\bin。'
                               '在中国大陆下载很慢时，可把「下载源」改为清华或中科大镜像。'))
@@ -959,6 +1017,7 @@ class Launcher(tk.Tk):
                  tr('工具链：{}').format(tr('已就绪 {}').format(TOOLCHAIN) if tc.ready() else tr('未下载（编译时自动下载）')),
                  tr('源代码：{}').format(source)]
         self.v['status'].set('\n'.join(lines))
+        self.refresh_dlss_status()
 
     def build_runtime(self):
         import runtime_install
@@ -995,6 +1054,8 @@ class Launcher(tk.Tk):
             count, packages, _ = runtime_install.install_runtime(exe, RUNTIME, tc.clang_bin)
             self.log_build(f'Installed {RUNTIME / "bin" / "dw8xl-runtime.exe"} with {count} DLLs '
                            f'({packages} MSYS2 packages, licenses in Runtime\\licenses)')
+            if dlss_setup.Setup(DATA).install(RUNTIME / 'bin', RUNTIME / 'licenses'):
+                self.log_build(f'DLSS: {", ".join(dlss_setup.DLLS)} from {DATA / "dlss"}')
 
         def done(error):
             self.build_bar.stop()
@@ -1029,6 +1090,113 @@ class Launcher(tk.Tk):
             shutil.rmtree(BUILD_DIR.parent, ignore_errors=True)
             self.refresh_build_status()
 
+    # ---------------------------------------------------------------- DLSS
+    def dlss_source(self):
+        """gpu/dlss_bridge comes from the release's source zip or this source tree."""
+        if SOURCE_ZIP.is_file():
+            return SOURCE_ZIP
+        if (RUNTIME / 'gpu' / 'dlss_bridge').is_dir():
+            return RUNTIME
+        return None
+
+    @staticmethod
+    def dlss_installed():
+        """Both DLLs are next to dw8xl-runtime.exe (DLSS can be chosen)."""
+        return all((RUNTIME / 'bin' / name).is_file() for name in dlss_setup.DLLS)
+
+    def temporal_aa_chosen(self, _event=None):
+        """DLSS cannot be chosen before it is set up: back to the previous choice, and the way to
+        set it up."""
+        dlss = dict(TEMPORAL_AA)['dlss']
+        if self.v['temporal_aa'].get() == dlss and not self.dlss_installed():
+            self.v['temporal_aa'].set(self.temporal_aa_shown if self.temporal_aa_shown != dlss
+                                      else dict(TEMPORAL_AA)['fsr3'])
+            if messagebox.askyesno(TITLE, tr('DLSS 还没有安装，暂时不能选。\n\n'
+                                             '在「编译运行时」页点「下载并安装 DLSS」即可安装（需要 NVIDIA RTX 显卡）。'
+                                             '现在去安装吗？')):
+                self.tabs.select(self.build_tab)
+        self.temporal_aa_shown = self.v['temporal_aa'].get()
+        self.update_sharpening()
+
+    def update_sharpening(self):
+        """One sharpening: FSR 3 sharpens its own output, so RCAS is not used with it
+        (SanctuarySettings::UpscalerSharpens)."""
+        fsr3 = self.v['temporal_aa'].get() == dict(TEMPORAL_AA)['fsr3']
+        for widget in self.rcas_widgets:
+            widget.state(['disabled'] if fsr3 else ['!disabled'])
+
+    def refresh_dlss_status(self):
+        setup = dlss_setup.Setup(DATA)
+        installed = self.dlss_installed()
+        # A DLSS choice saved before (or the DLLs removed since) would run FSR 3.1: shown as it.
+        if not installed and self.v['temporal_aa'].get() == dict(TEMPORAL_AA)['dlss']:
+            self.v['temporal_aa'].set(dict(TEMPORAL_AA)['fsr3'])
+            self.temporal_aa_shown = self.v['temporal_aa'].get()
+        for box in self.dlss_model_boxes:
+            box.config(state='readonly' if installed else 'disabled')
+        self.update_sharpening()
+        if installed:
+            text = tr('状态：已安装（DLSS {version}）').format(version=dlss_setup.SDK_TAG)
+        elif setup.ready():
+            text = tr('状态：已编译好，编译运行时后自动装上')
+        else:
+            text = tr('状态：未安装，点下面的「下载并安装 DLSS」')
+        self.v['dlss_status'].set(text)
+        self.v['dlss_short'].set(tr('已安装') if installed else tr('未安装（见「编译运行时」页）'))
+
+    def setup_dlss(self):
+        source = self.dlss_source()
+        if not source:
+            messagebox.showerror(TITLE, tr('找不到源代码（Source\\dw8xl-source.zip）。'))
+            return
+        if not messagebox.askyesno(TITLE, tr(
+                '将在你的电脑上下载并编译 DLSS 所需的文件：\n\n'
+                '1. NVIDIA DLSS SDK {version}（约 63 MB），来自 NVIDIA 的 GitHub 仓库。\n'
+                '   使用即表示同意 NVIDIA DLSS SDK 许可：\n   {nvidia}\n'
+                '2. 便携版 MSVC 编译器和 Windows SDK，来自微软服务器，不安装到系统（解压后约 1.6 GB，配置好后可删除）。\n'
+                '   使用即表示同意 Visual Studio 生成工具许可：\n   {msvc}\n\n'
+                'DLSS 文件只供你自己使用，请不要再分发。同意并继续？').format(
+                    version=dlss_setup.SDK_TAG, nvidia=dlss_setup.NVIDIA_LICENSE_URL,
+                    msvc=dlss_setup.MSVC_LICENSE_URL)):
+            return
+        self.save()
+        setup = dlss_setup.Setup(DATA, self.cfg['dlss_mirror'])
+        self.build_bar.start(12)
+        self.dlss_button.config(state='disabled')
+        self.build_tail.clear()
+
+        def work():
+            self.log_build(f'DLSS setup, data folder {DATA.resolve()}')
+            setup.run(source, self.log_build, self.set_task)
+            if (RUNTIME / 'bin').is_dir():
+                setup.install(RUNTIME / 'bin', RUNTIME / 'licenses')
+                self.log_build(f'Installed {", ".join(dlss_setup.DLLS)} into {RUNTIME / "bin"}')
+
+        def done(error):
+            self.build_bar.stop()
+            self.dlss_button.config(state='normal')
+            self.refresh_dlss_status()
+            if error:
+                self.set_task(tr('DLSS 安装失败，见下方日志'))
+                tail = '\n'.join(line[:160] for line in self.build_tail)
+                messagebox.showerror(TITLE, tr('DLSS 安装失败：{error}\n\n最后的输出：\n{tail}\n\n'
+                                               '下载失败时可以换一个「GitHub 下载源」再试。').format(error=error, tail=tail))
+            else:
+                self.set_task(tr('DLSS 安装完成'))
+                messagebox.showinfo(TITLE, tr('DLSS 已安装。在「显示与画质」页的「时间抗锯齿」里选 DLSS 即可使用'
+                                              '（需要 NVIDIA RTX 显卡）。'))
+        self.run_task(work, done)
+
+    def remove_dlss_downloads(self):
+        setup = dlss_setup.Setup(DATA)
+        if not setup.root.exists():
+            messagebox.showinfo(TITLE, tr('没有可删除的 DLSS 编译工具。'))
+            return
+        if messagebox.askokcancel(TITLE, tr('删除 {folder} 里为安装 DLSS 下载的 NVIDIA SDK 和微软编译器（约 1.7 GB）？\n\n'
+                                            '已安装的 DLSS 不受影响，游戏照常可以用 DLSS；'
+                                            '只是以后重新安装 DLSS 时需要再下载。').format(folder=setup.root)):
+            setup.remove_downloads()
+
     # ---------------------------------------------------------------- settings & play
     def save(self):
         DATA.mkdir(parents=True, exist_ok=True)
@@ -1041,6 +1209,7 @@ class Launcher(tk.Tk):
                         pad=pad, perf_stats=self.v['perf_stats'].get(), diagnostics=self.v['diagnostics'].get(),
                         shared_memory=self.v['shared_memory'].get(),
                         mirror={n: c for c, n in MIRRORS}[self.v['mirror'].get()],
+                        dlss_mirror={n: c for c, n in dlss_setup.MIRROR_NAMES}.get(self.v['dlss_mirror'].get(), 'ghfast'),
                         language={n: c for c, n in LANGUAGES}.get(self.v['language'].get(), 'auto'))
         self.cfg.pop('pad_layout', None)
         CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -1057,6 +1226,7 @@ class Launcher(tk.Tk):
                    'glyph_style': {n: k for k, n in GLYPH_STYLES}.get(self.v['glyph_style'].get(), 'auto'),
                    'temporal_aa': temporal_aa,
                    'preset': {n: k for k, n in PRESETS}.get(self.v['preset'].get(), '0'),
+                   'dlss_preset': {n: k for k, n in DLSS_MODELS}.get(self.v['dlss_preset'].get(), 'default'),
                    'frame_generation': int(self.v['frame_gen'].get() and temporal_aa != 'off'),
                    'object_motion': int(self.v['object_motion'].get()),
                    'render_resolution': aspect,

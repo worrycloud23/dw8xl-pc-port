@@ -68,10 +68,17 @@ python tools/make_release.py --out dist/DW8XL --no-runtime   # 不含运行时�
 ## Optional: DLSS
 
 DLSS Super Resolution needs `sanctuary_dlss.dll` (the MIT bridge in `gpu/dlss_bridge`) and NVIDIA's
-`nvngx_dlss.dll` next to `dw8xl-runtime.exe`. The bridge links NVIDIA's MSVC-only static library, so
-it is built with MSVC:
+`nvngx_dlss.dll` next to `dw8xl-runtime.exe`. NVIDIA's license does not let releases include them, so
+players get them from the launcher: **Build runtime** page, **Download and install DLSS**
+(`scripts/dlss_setup.py`). It downloads the pinned DLSS SDK files from NVIDIA's GitHub repository
+(SHA-256 checked, so a GitHub mirror can be used), a portable MSVC from Microsoft, builds the bridge
+and keeps both DLLs in `UserData/dlss`; they are copied into `Runtime/bin` again after every runtime
+build. The same from a shell:
+`python scripts/dlss_setup.py --data <UserData> --install Runtime/bin --accept-licenses`.
 
-1. `python tools/portable_msvc.py --accept-license` downloads MSVC and the Windows SDK into
+For a development tree (the bridge links NVIDIA's MSVC-only static library, so it is built with MSVC):
+
+1. `python scripts/portable_msvc.py --accept-license` downloads MSVC and the Windows SDK into
    `toolchain/msvc` (nothing is installed; this accepts the Visual Studio Build Tools license).
 2. Put the DLSS SDK (<https://github.com/NVIDIA/DLSS>: `include/`, `lib/Windows_x86_64/x64/nvsdk_ngx_s.lib`,
    `lib/Windows_x86_64/rel/nvngx_dlss.dll`, `LICENSE.txt`) in `toolchain/dlss-sdk`, and the Vulkan

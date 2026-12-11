@@ -95,7 +95,9 @@ DW8XL PC Port 在 x86-64 Windows 上原生运行 PS4 版游戏自身的可执行
 | 帧生成 | FSR 3 在两帧之间插入一帧；需要开启时间抗锯齿和 120Hz 以上显示器 |
 | FXAA | 可与 FSR 3 / DLSS 叠加，进一步平滑人物身上细亮的光边 |
 
-DLSS 需要 NVIDIA 的运行库 DLL，本仓库不包含；打包时如果有该文件，发布包会附带。
+DLSS 需要 NVIDIA 的文件，NVIDIA 的许可不允许本项目的下载包附带。启动器「编译运行时」页的
+「下载并安装 DLSS」会从 NVIDIA 的 GitHub 仓库下载并在你的电脑上编译（可选 GitHub 加速镜像）。
+DLSS 模型（默认、K、J、M、L）可在启动器或游戏内菜单里选。
 技术细节见 [docs/UPSCALER.md](docs/UPSCALER.md)。
 
 ### 性能与实验性选项

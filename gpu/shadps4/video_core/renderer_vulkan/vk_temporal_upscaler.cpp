@@ -294,10 +294,14 @@ bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
 
 bool TemporalUpscaler::RasterScaling() const {
     // After the upscaler's pass before post: redirected in a post stage above the guest size
-    // (the output's raster, docs/RESOLUTION.md), else the post chain is native.
+    // (the output's raster, docs/RESOLUTION.md). Without a dispatch (upscaler off, no camera)
+    // the scene stage stays: still redirected when it already is at the output's raster (one
+    // stage, e.g. 3840x2160 without an upscaler: GitHub #24, #25), else the post chain is native.
     if (scaled_session) return false;
     if (!done_this_frame) return scene_targets.Redirected();
-    return scene_targets.InPost() && scene_targets.PostGeometry().Redirected();
+    if (scene_targets.InPost()) return scene_targets.PostGeometry().Redirected();
+    return scene_targets.Redirected() &&
+           scene_targets.Size() == scene_targets.PostGeometry().raster;
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -432,8 +436,9 @@ bool TemporalUpscaler::OnFrameStart() {
     // sanctuary (GitHub #21): the jitter spans half a pixel, not a full one. Far ground shadows
     // come from a coarse shadow cascade whose acne pattern changes with the sub-pixel position;
     // at full amplitude it toggled between lit and black every frame and the upscaler showed it
-    // as flickering dark patches. SANCTUARY_JITTER_SCALE (0..1, default 0.5) and
-    // SANCTUARY_JITTER_PHASES (cap on the sequence length) override it for testing.
+    // as flickering dark patches. The menu's jitter amount (default 50%) sets it;
+    // SANCTUARY_JITTER_SCALE (0..1) and SANCTUARY_JITTER_PHASES (cap on the sequence length)
+    // override it for testing.
     static const u32 phase_cap = [] {
         const char* v = std::getenv("SANCTUARY_JITTER_PHASES");
         const u32 n = v ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 0;
@@ -442,15 +447,18 @@ bool TemporalUpscaler::OnFrameStart() {
         }
         return n;
     }();
-    static const float jitter_scale = [] {
+    static const float env_scale = [] {
         const char* v = std::getenv("SANCTUARY_JITTER_SCALE");
-        const float f = v ? std::strtof(v, nullptr) : 0.5f;
-        const float s = (f > 0.0f && f <= 1.0f) ? f : 1.0f;
-        if (s != 1.0f) {
-            std::printf("DW8XL (#21): jitter scale %.2f\n", s);
+        const float f = v ? std::strtof(v, nullptr) : 0.0f;
+        if (f > 0.0f && f <= 1.0f) {
+            std::printf("DW8XL (#21): jitter scale %.2f (SANCTUARY_JITTER_SCALE)\n", f);
+            return f;
         }
-        return s;
+        return 0.0f;
     }();
+    const float jitter_scale =
+        env_scale > 0.0f ? env_scale
+                         : float(SanctuarySettings::Get().jitter_amount.load(std::memory_order_relaxed)) / 100.0f;
     const u32 used_phases = phase_cap ? std::min(phases, phase_cap) : phases;
     jitter_index = jitter_index % used_phases + 1;
     jitter = {(Halton(jitter_index, 2) - 0.5f) * jitter_scale,
@@ -1486,7 +1494,9 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
                                     u32 h) {
     const auto& settings = SanctuarySettings::Get();
     const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
-    if (!settings.sharpen || extra <= 0.0f) {
+    // Only FSR's sharpness goes on above 100%; DLSS is sharpened by the presenter's RCAS.
+    if (!settings.sharpen || extra <= 0.0f ||
+        !SanctuarySettings::UpscalerSharpens(settings.upscaler.load())) {
         return;
     }
     const auto device = instance.GetDevice();
@@ -1799,11 +1809,15 @@ void TemporalUpscaler::Run() {
         CachedView(color, color.info.pixel_format, vk::ImageAspectFlagBits::eColor);
 
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
+    // A reduced scene is read from its proxies (below): bringing the guest-size images up to
+    // date first resolved both every frame for nothing (depth through a resample draw).
+    if (!reduced) {
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+        runtime.Transit(&color, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
     vk::Image input_color = color.GetImage(), input_depth = depth.GetImage();
     vk::ImageView input_color_view = color_view, input_depth_view = depth_view;
     if (reduced) {
@@ -3005,7 +3019,10 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
                                   const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh,
                                   float frame_ms, bool hdr) {
     Dlss* dlss = Dlss::Get();
-    const Dlss::FeatureDesc desc{w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), hdr};
+    // The model (dlss_preset) is chosen in the menu: a change recreates the feature.
+    const Dlss::FeatureDesc desc{
+        w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), hdr,
+        u32(std::max(0, SanctuarySettings::Get().dlss_preset.load(std::memory_order_relaxed)))};
     bool ok = true;
     if (!dlss->HasFeature(desc)) {
         // The previous feature may still be in use by submitted work; `cmdbuf` stays open.
