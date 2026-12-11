@@ -325,6 +325,9 @@ void GameTab() {
     if (BeginRows("##controller")) {
         SliderRow("Vibration", s.vibration, 0, 100, "%d%%",
                   "Strength of the controller's vibration. 0% turns it off.");
+        SliderRow("Controller speaker", s.pad_speaker, 0, 100, "%d%%",
+                  "Plays the game's controller-speaker sounds (voices, weapon hits) on a PS4 / PS5 "
+                  "controller connected by USB. 0% keeps them on the PC's speakers.");
         CheckRow("Keep mouse in window", s.mouse_lock,
                  "While you play, the mouse stays in the game window; this menu and other windows get it back.");
         ImGui::EndTable();

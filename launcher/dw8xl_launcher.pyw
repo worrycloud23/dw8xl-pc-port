@@ -76,7 +76,7 @@ DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'use_update': F
             'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'shared_memory': True,
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
-                'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'mouse_lock': '0',
+                'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'pad_speaker': '0', 'mouse_lock': '0',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
                 'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
@@ -419,6 +419,7 @@ class Launcher(tk.Tk):
             'depth_of_field': tk.BooleanVar(value=ini['depth_of_field'] != '0'),
             'dof_strength': tk.IntVar(value=int(ini['dof_strength'] or 100)),
             'vibration': tk.IntVar(value=int(ini['vibration'] or 100)),
+            'pad_speaker': tk.IntVar(value=int(ini['pad_speaker'] or 0)),
             'mouse_lock': tk.BooleanVar(value=ini['mouse_lock'] == '1'),
             'glyph_style': tk.StringVar(value=dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1])),
             # A size the list has not got (set by hand) is shown as it is and kept.
@@ -435,7 +436,7 @@ class Launcher(tk.Tk):
             'dlss_status': tk.StringVar(), 'dlss_short': tk.StringVar(),
             'language': tk.StringVar(value=dict(LANGUAGES).get(self.cfg['language'], LANGUAGES[0][1])),
             'status': tk.StringVar(), 'game_status': tk.StringVar(), 'update_status': tk.StringVar(),
-            'addcont_status': tk.StringVar(),
+            'addcont_status': tk.StringVar(), 'pad_speaker_text': tk.StringVar(),
             'task': tk.StringVar(value=tr('就绪')),
         }
         self.key_vars = {b: tk.StringVar(value=self.cfg['keys'].get(b, '')) for b, _ in KEY_ROWS}
@@ -712,8 +713,20 @@ class Launcher(tk.Tk):
         self.row(page, 11, tr('按键图标'), ttk.Combobox(page, textvariable=self.v['glyph_style'], state='readonly',
                                                      width=36, values=[n for _, n in GLYPH_STYLES]))
         self.row(page, 12, tr('震动强度'), ttk.Scale(page, from_=0, to=100, variable=self.v['vibration'], length=220))
-        self.row(page, 13, tr('鼠标'), ttk.Checkbutton(page, variable=self.v['mouse_lock'], text=tr('把鼠标锁在游戏窗口内')))
-        self.note(page, 14, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
+        speaker = ttk.Frame(page)
+        ttk.Scale(speaker, from_=0, to=100, variable=self.v['pad_speaker'], length=220).pack(side='left')
+        ttk.Label(speaker, textvariable=self.v['pad_speaker_text']).pack(side='left', padx=6)
+
+        def speaker_text(*_):
+            percent = int(self.v['pad_speaker'].get())
+            self.v['pad_speaker_text'].set(f'{percent}%' if percent else tr('关（在电脑上播放）'))
+        self.v['pad_speaker'].trace_add('write', speaker_text)
+        speaker_text()
+        self.row(page, 13, tr('手柄喇叭'), speaker)
+        self.tip(speaker, tr('把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，'
+                             '数值是音量；0 = 留在电脑音箱里。蓝牙连接的手柄不支持。'))
+        self.row(page, 14, tr('鼠标'), ttk.Checkbutton(page, variable=self.v['mouse_lock'], text=tr('把鼠标锁在游戏窗口内')))
+        self.note(page, 15, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
 
     def page_build(self, page):
         ttk.Label(page, textvariable=self.v['status'], justify='left').grid(row=0, column=0, columnspan=3, sticky='w')
@@ -1222,6 +1235,7 @@ class Launcher(tk.Tk):
                    'depth_of_field': int(self.v['depth_of_field'].get()),
                    'dof_strength': int(self.v['dof_strength'].get()),
                    'show_fps': int(self.v['show_fps'].get()), 'vibration': int(self.v['vibration'].get()),
+                   'pad_speaker': int(self.v['pad_speaker'].get()),
                    'mouse_lock': int(self.v['mouse_lock'].get()),
                    'glyph_style': {n: k for k, n in GLYPH_STYLES}.get(self.v['glyph_style'].get(), 'auto'),
                    'temporal_aa': temporal_aa,

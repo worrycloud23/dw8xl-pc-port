@@ -145,6 +145,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.anisotropy = SanctuaryGraphics::ParseAnisotropy(i);
     } else if (key == "vibration") {
         v.vibration = value.empty() ? 100 : std::clamp(i, 0, 100);
+    } else if (key == "pad_speaker") {
+        v.pad_speaker = std::clamp(i, 0, 100);
     } else if (key == "mouse_prompt_distance") {
         v.mouse_prompt_distance = value.empty() ? 48 : std::clamp(i, 16, 200);
     } else if (key == "mouse_lock") {
@@ -221,6 +223,7 @@ void Load() {
         {"SANCTUARY_STALE_READBACK", "stale_readback"},     {"SANCTUARY_FSR1", "fsr1"},
         {"SANCTUARY_RCAS", "rcas"},                        {"SANCTUARY_FRAMES_AHEAD", "frames_queued"},
         {"SANCTUARY_ANISOTROPY", "anisotropy"},            {"SANCTUARY_VIBRATION", "vibration"},
+        {"SANCTUARY_PAD_SPEAKER", "pad_speaker"},
         {"SANCTUARY_MOUSE_PROMPT_DISTANCE", "mouse_prompt_distance"}, {"SANCTUARY_MOUSE_LOCK", "mouse_lock"},
         {"SANCTUARY_MOUSE_AIM_STYLE", "mouse_aim_style"}, {"SANCTUARY_VSYNC", "vsync"}, {"SANCTUARY_MOUSE_AIM_SENSITIVITY", "mouse_aim_sensitivity"},
         {"SANCTUARY_GTAO", "gtao"},                        {"SANCTUARY_SPLIT_SUBMIT", "split_submit"},
@@ -395,6 +398,7 @@ static void SaveOwnKeys(FILE* file) {
     std::fprintf(file, "fxaa=%d\nsplit_submit=%d\n", int(v.fxaa.load()), int(v.split_submit.load()));
     const int gtao = v.gtao.load();
     std::fprintf(file, "gtao=%s\n", gtao == GtaoHigh ? "high" : gtao == GtaoLow ? "low" : "off");
+    std::fprintf(file, "pad_speaker=%d\n", v.pad_speaker.load());
     std::fprintf(file, "anisotropy=%d\nvibration=%d\nmouse_prompt_distance=%d\nmouse_lock=%d\nmouse_aim_style=%d\n"
                        "mouse_aim_sensitivity=%d\n",
                  v.anisotropy.load(), v.vibration.load(), v.mouse_prompt_distance.load(), int(v.mouse_lock.load()),

@@ -38,18 +38,29 @@ GAME_ICONS = {
     'c164163ec0a81254': ('labelled', 128, 64, ('options',)),
     '6308c1ff2d97a354': ('labelled', 128, 64, ('touchpad_right',)),  # "PAD BUTTON"
 }
+# GitHub #18: the outlined BC3 glyph atlas (256x128, 64x64 cells) of the camp talk prompt above an
+# officer and of other 3D prompts: its cells, left to right and top to bottom.
+GLYPH_ATLASES = {
+    '08dc0e73e2d74d15': ('circle', 'cross', 'triangle', 'square', 'l1', 'l2', 'r1', 'r2'),
+}
+GLYPH_CELL = 64
 HEADER = 148  # DDS header + DX10 header
+DXGI_RGBA8, DXGI_BC3 = 28, 77
 
 
-def dds_bytes(width, height, rgba):
-    """RGBA8 DDS with the DX10 header (DXGI_FORMAT_R8G8B8A8_UNORM), one mip: what the runtime
-    checks against the texture it replaces."""
-    flags = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000  # caps, height, width, pitch, pixel format
-    header = struct.pack('<4sIIIIIII44x', b'DDS ', 124, flags, height, width, width * 4, 0, 1)
+def dds_bytes(width, height, data, dxgi=DXGI_RGBA8):
+    """DDS with the DX10 header, one mip: RGBA8 unorm (or BC3 unorm blocks), what the runtime checks
+    against the texture it replaces."""
+    flags = 0x1 | 0x2 | 0x4 | 0x1000  # caps, height, width, pixel format
+    if dxgi == DXGI_RGBA8:
+        flags, pitch = flags | 0x8, width * 4
+    else:
+        flags, pitch = flags | 0x80000, len(data)  # linear size
+    header = struct.pack('<4sIIIIIII44x', b'DDS ', 124, flags, height, width, pitch, 0, 1)
     header += struct.pack('<II4sIIIII', 32, 0x4, b'DX10', 0, 0, 0, 0, 0)  # pixel format: FourCC
     header += struct.pack('<IIIII', 0x1000, 0, 0, 0, 0)
-    header += struct.pack('<IIIII', 28, 3, 0, 1, 0)  # RGBA8 unorm, 2D, one layer
-    return header + rgba
+    header += struct.pack('<IIIII', dxgi, 3, 0, 1, 0)  # 2D, one layer
+    return header + data
 
 
 def parse_map(spec):
@@ -103,4 +114,30 @@ def build(out_dir, pad_map=''):
             continue
         (out_dir / f'{hash_}_{width}x{height}_RGBA8.dds').write_bytes(dds_bytes(width, height, rgba))
         count += 1
+    for hash_, buttons in GLYPH_ATLASES.items():
+        atlas = glyph_atlas(buttons, mapping)
+        if atlas is not None:
+            width, height, blocks = atlas
+            (out_dir / f'{hash_}_{width}x{height}_BC3.dds').write_bytes(
+                dds_bytes(width, height, blocks, DXGI_BC3))
+            count += 1
     return count
+
+
+def glyph_atlas(buttons, mapping):
+    """The atlas from the BC3 glyph_<LABEL>.dds cells (64x64, 16x16 blocks of 16 bytes), or None
+    when a button has no Xbox glyph (the game's atlas stays then)."""
+    columns = 4
+    cells = [piece('glyph', label_for(b, mapping) or '') for b in buttons]
+    cell_bytes = (GLYPH_CELL // 4) ** 2 * 16
+    if any(cell is None or len(cell) != cell_bytes for cell in cells):
+        return None
+    rows = (len(cells) + columns - 1) // columns
+    row_bytes = GLYPH_CELL // 4 * 16  # one block row of one cell
+    out = bytearray()
+    for row in range(rows):
+        for block_row in range(GLYPH_CELL // 4):
+            for column in range(columns):
+                cell = cells[row * columns + column]
+                out += cell[block_row * row_bytes:(block_row + 1) * row_bytes]
+    return GLYPH_CELL * columns, GLYPH_CELL * rows, bytes(out)

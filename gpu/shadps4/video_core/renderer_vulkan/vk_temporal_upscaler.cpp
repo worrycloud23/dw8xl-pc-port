@@ -1598,16 +1598,23 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     // must use that size, or each frame would recreate the context (native <-> reduced).
     const bool reduced = ReducedScene(color);
     const u32 ow = color.info.size.width, oh = color.info.size.height;
+    // DW8XL upscales in Run (RunBeforePost) on the HDR scene color at every output size. The
+    // context is created here as Run does, or each frame created it twice (GitHub #27: with the
+    // mask at 2560x1440 a "tonemapped frame" and an "HDR scene color" context in turn, 20 FPS).
+    const bool scaled = Scaled() && !(Dw8Layout() && !scaled_session);
     // Scaled presets: the scene fills the top-left of its aligned targets (see RunScaled).
-    const auto scene = Scaled() ? SceneSize(ow, oh) : std::array<u32, 2>{ow, oh};
+    const auto scene = scaled ? SceneSize(ow, oh) : std::array<u32, 2>{ow, oh};
     const u32 w = reduced ? scene_targets.Size().width : scene[0];
     const u32 h = reduced ? scene_targets.Size().height : scene[1];
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)) {
         return;
     }
-    if (!EnsureResources(w, h, Scaled() ? target_width : ow,
-                         Scaled() ? target_height : oh, !Scaled())) {
+    const bool post_proxy = reduced && scene_targets.PostGeometry().Redirected();
+    const auto post = scene_targets.PostGeometry().raster;
+    const u32 out_w = scaled ? target_width : post_proxy ? post.width : ow;
+    const u32 out_h = scaled ? target_height : post_proxy ? post.height : oh;
+    if (!EnsureResources(w, h, out_w, out_h, !scaled)) {
         failed = true;
         return;
     }

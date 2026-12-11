@@ -8,6 +8,8 @@
  * ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/sanctuarygpu.h"
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,6 +214,8 @@ typedef struct {
     int stats;
     uint64_t stat_start_ns, stat_last_ns, stat_max_gap_ns; /* SANCTUARY_AUDIO_STATS */
     unsigned stat_starved, stat_buffers; int stat_min_queued;
+    /* GitHub #26: a pad speaker port playing on a controller's audio device (0: the PC's). */
+    SDL_AudioDeviceID pad_device; int pad_channels; uint64_t pad_probe_ns;
 } Port;
 typedef struct { uint16_t output; uint8_t channel, reserved; int16_t volume; uint16_t reroute; uint64_t flag, reserved64[2]; } PortState;
 _Static_assert(sizeof(PortState)==32,"AudioOut port state layout");
@@ -271,6 +275,82 @@ static size_t downmix_stereo(unsigned char *buf, size_t frames, int is_float) {
         }
     }
     return frames*2*(is_float ? 4u : 2u);
+}
+/* GitHub #26: the audio device of a PS4 / PS5 controller. Windows has one only for a controller
+   connected by USB ("Wireless Controller"); SANCTUARY_PAD_SPEAKER_DEVICE=<part of a name> picks
+   another device. 0 when there is none. */
+static SDL_AudioDeviceID pad_speaker_device(char *name, size_t size) {
+    const char *wanted=getenv("SANCTUARY_PAD_SPEAKER_DEVICE");
+    static const char *const known[]={"wireless controller","dualsense","dualshock"};
+    char want[128]="";
+    for (size_t k=0;wanted && wanted[k] && k+1<sizeof(want);++k) { want[k]=(char)tolower((unsigned char)wanted[k]); want[k+1]=0; }
+    int count=0;
+    SDL_AudioDeviceID *ids=SDL_GetAudioPlaybackDevices(&count), found=0;
+    for (int i=0;ids && i<count && !found;++i) {
+        const char *device=SDL_GetAudioDeviceName(ids[i]);
+        if (!device) continue;
+        char lower[256]; size_t k=0;
+        for (;device[k] && k+1<sizeof(lower);++k) lower[k]=(char)tolower((unsigned char)device[k]);
+        lower[k]=0;
+        if (want[0]) { if (strstr(lower,want)) found=ids[i]; }
+        else for (size_t j=0;j<sizeof(known)/sizeof(*known);++j) if (strstr(lower,known[j])) found=ids[i];
+        if (found) snprintf(name,size,"%s",device);
+    }
+    SDL_free(ids);
+    return found;
+}
+/* Puts a pad speaker port on the controller (percent > 0 and one is connected) or back on the
+   PC's device; looked up again every 3 s, so plugging the controller in or out is followed.
+   Called with p->lock held. */
+static void pad_speaker_route(Port *p, int percent) {
+    char name[256]="";
+    SDL_AudioDeviceID device=0;
+    if (percent>0 && p->channels<=2) {
+        device=pad_speaker_device(name,sizeof(name));
+        p->pad_probe_ns=now_ns()+3000000000u;
+    }
+    if (p->stream && device==p->pad_device) return;
+    for (int attempt=0;attempt<2;++attempt) {
+        int channels=p->channels;
+        SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16,p->channels,48000};
+        if (device) {
+            SDL_AudioSpec format; int frames;
+            channels=SDL_GetAudioDeviceFormat(device,&format,&frames) ? format.channels : 2;
+            channels=channels<2 ? 2 : channels>8 ? 8 : channels;
+            spec=(SDL_AudioSpec){SDL_AUDIO_F32,channels,48000};
+        }
+        if (p->stream) SDL_DestroyAudioStream(p->stream);
+        p->stream=SDL_OpenAudioDeviceStream(device ? device : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
+        if (p->stream || !device) {
+            p->pad_device=p->stream ? device : 0;
+            p->pad_channels=p->stream && device ? channels : 0;
+            if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
+            printf("Runtime: controller speaker sounds (port %d) -> %s\n",(int)(p-ports),
+                   p->pad_device ? name : p->stream ? "the PC's speakers" : "nothing (no audio device)");
+            return;
+        }
+        fprintf(stderr,"Runtime: controller audio device '%s' failed (%s)\n",name,SDL_GetError());
+        device=0;
+    }
+}
+/* The pad speaker buffer (1 or 2 channels, volume applied) as float frames of the controller's
+   device: the speaker gets the mono mix on its first two channels, the rest (a DualSense's
+   haptics) stays silent. In place, last frame first. Returns the new byte count. */
+static size_t pad_speaker_frames(const Port *p, unsigned char *buf, int percent) {
+    const float gain=(float)percent/100.0f;
+    const int out=p->pad_channels;
+    for (size_t f=(size_t)p->frames;f-- > 0;) {
+        float sum=0.0f;
+        for (int c=0;c<p->channels;++c) {
+            size_t at=f*(size_t)p->channels+(size_t)c;
+            if (p->is_float) { float v; memcpy(&v,buf+at*4,4); sum+=v; }
+            else { int16_t v; memcpy(&v,buf+at*2,2); sum+=(float)v/32768.0f; }
+        }
+        float frame[8]={0};
+        frame[0]=frame[1]=sum/(float)p->channels*gain;
+        memcpy(buf+f*(size_t)out*4,frame,(size_t)out*4);
+    }
+    return (size_t)p->frames*(size_t)out*4;
 }
 static Port *port_of(int32_t handle, int32_t *error) {
     int id=handle & 0xff;
@@ -365,6 +445,11 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
         }
         if (p->downmix) bytes=downmix_stereo(converted,(size_t)p->frames,p->is_float);
+        if (p->type==4 && sdl_ready>0) {
+            const int percent=sanctuarygpu_pad_speaker_percent();
+            if (percent>0 ? now_ns()>=p->pad_probe_ns : p->pad_device!=0) pad_speaker_route(p,percent);
+            if (p->pad_device) bytes=pad_speaker_frames(p,converted,percent);
+        }
         if (p->dump) fwrite(converted,1,bytes,p->dump);
         if (p->stats) {
             uint64_t now=now_ns();

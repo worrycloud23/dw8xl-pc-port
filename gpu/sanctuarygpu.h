@@ -49,6 +49,8 @@ int sanctuarygpu_png_decode(const void *png, uint64_t size, void *out, uint64_t 
 int sanctuarygpu_overlay_captures_input(void);
 /* Controller vibration strength set in the menu, 0 (off) to 100 (the game's own). */
 int sanctuarygpu_vibration_percent(void);
+/* GitHub #26: controller speaker volume in percent; 0 keeps those sounds on the PC. */
+int sanctuarygpu_pad_speaker_percent(void);
 /* The video decoder handed the game a picture: a cutscene is on screen (the presenter draws
  * black bars outside its 16:9 picture when the render resolution is not 16:9). */
 void sanctuarygpu_movie_picture(void);

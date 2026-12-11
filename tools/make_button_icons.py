@@ -3,7 +3,8 @@
 
 Each Xbox button gets its pieces here, drawn at the size and place of the PlayStation icons they
 cover: icon_<LABEL>.dds (64x64, a lone button), half_<LABEL>.dds (60x48, one plate of the L1 R1 /
-L2 R2 bars) and labelled_<LABEL>.dds (128x64, the OPTIONS / PAD BUTTON prompt). Which piece goes
+L2 R2 bars), labelled_<LABEL>.dds (128x64, the OPTIONS / PAD BUTTON prompt) and glyph_<LABEL>.dds
+(a 64x64 BC3 cell of the outlined glyph atlas of the 3D prompts, GitHub #18). Which piece goes
 over which game texture follows the player's button map, so run.py puts them together at every
 start (scripts/button_icons.py). Nothing is taken from the game or from Microsoft. Needs Pillow:
 run it again after changing a drawing and commit the .dds files (players need no Pillow).
@@ -14,11 +15,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from button_icons import ICON_DIR, LABELS, dds_bytes  # noqa: E402
+from button_icons import DXGI_BC3, GLYPH_CELL, ICON_DIR, LABELS, dds_bytes  # noqa: E402
 
 FONT = ROOT / 'gpu' / 'third_party' / 'imgui' / 'misc' / 'fonts' / 'Roboto-Medium.ttf'  # Apache-2.0
 SS = 4  # drawn at 4x, then reduced: smooth edges
@@ -139,6 +140,90 @@ PIECES = {'icon': ((64, 64), lone, LABELS),
           'half': ((60, 48), half, LABELS),
           'labelled': ((128, 64), labelled, ('MENU', 'VIEW'))}
 
+# GitHub #18: the outlined glyphs of the 3D prompts (the camp talk prompt): one colour per cell, an
+# opaque rim around a see-through body, as in the game's atlas. Lighter than FACE_COLOURS, as the
+# game's own glyphs are.
+GLYPH_COLOURS = {'A': (128, 224, 96), 'B': (255, 104, 96), 'X': (96, 156, 255), 'Y': (255, 212, 72)}
+GLYPH_BODY_ALPHA = 76  # the game's glyphs: 255 on the rim, 76 inside
+GLYPH_RIM = 1.5        # rim width in pixels
+
+
+def glyph_shape(mask, label):
+    """The glyph's shape at SS times its 64x64 cell."""
+    draw = ImageDraw.Draw(mask)
+    if label in GLYPH_COLOURS:  # a ring with the letter in it, like the game's circle
+        draw.ellipse(box(3, 3, 61, 61), outline=255, width=7 * SS)
+        draw.text((32 * SS, 32.5 * SS), label, font=font(30), fill=255, anchor='mm',
+                  stroke_width=2 * SS, stroke_fill=255)
+    else:  # white letters, like the game's L1 / R2
+        size = 33 if len(label) <= 2 else 17
+        draw.text((32 * SS, 32 * SS), label, font=font(size), fill=255, anchor='mm',
+                  stroke_width=SS, stroke_fill=255)
+
+
+def glyph(image, label):
+    mask = Image.new('L', image.size)
+    glyph_shape(mask, label)
+    rim = round(GLYPH_RIM * SS)
+    body = mask.filter(ImageFilter.MinFilter(2 * rim + 1))
+    alpha = ImageChops.add(ImageChops.subtract(mask, body),
+                           body.point(lambda v: v * GLYPH_BODY_ALPHA // 255))
+    colour = GLYPH_COLOURS.get(label, (255, 255, 255))
+    image.paste(Image.new('RGBA', image.size, colour + (255,)), (0, 0))
+    image.putalpha(alpha)
+
+
+def bc3_blocks(image):
+    """BC3 (DXT5) blocks of an RGBA image whose sides are multiples of 4: the runtime replaces a
+    texture only with one of its own format. Endpoints are each block's extremes; enough for
+    one colour per cell and smooth alpha."""
+    width, height = image.size
+    pixels = image.load()
+    out = bytearray()
+    for by in range(0, height, 4):
+        for bx in range(0, width, 4):
+            block = [pixels[bx + x, by + y] for y in range(4) for x in range(4)]
+            out += bc3_alpha([p[3] for p in block]) + bc3_colour([p[:3] for p in block])
+    return bytes(out)
+
+
+def bc3_alpha(values):
+    a0, a1 = max(values), min(values)
+    if a0 == a1:
+        return bytes((a0, a1)) + bytes(6)
+    palette = [a0, a1] + [((7 - i) * a0 + i * a1) // 7 for i in range(1, 7)]
+    bits = 0
+    for i, v in enumerate(values):
+        index = min(range(8), key=lambda k: abs(palette[k] - v))
+        bits |= index << (3 * i)
+    return bytes((a0, a1)) + bits.to_bytes(6, 'little')
+
+
+def rgb565(c):
+    return (round(c[0] * 31 / 255) << 11) | (round(c[1] * 63 / 255) << 5) | round(c[2] * 31 / 255)
+
+
+def unpack565(v):
+    return ((v >> 11) * 255 // 31, ((v >> 5) & 63) * 255 // 63, (v & 31) * 255 // 31)
+
+
+def bc3_colour(colours):
+    lo = tuple(min(c[i] for c in colours) for i in range(3))
+    hi = tuple(max(c[i] for c in colours) for i in range(3))
+    c0, c1 = rgb565(hi), rgb565(lo)
+    if c0 == c1:
+        return c0.to_bytes(2, 'little') * 2 + bytes(4)
+    if c0 < c1:
+        c0, c1 = c1, c0
+    e0, e1 = unpack565(c0), unpack565(c1)
+    palette = [e0, e1] + [tuple((2 * a + b) // 3 for a, b in zip(e0, e1)),
+                          tuple((a + 2 * b) // 3 for a, b in zip(e0, e1))]
+    bits = 0
+    for i, c in enumerate(colours):
+        index = min(range(4), key=lambda k: sum((palette[k][j] - c[j]) ** 2 for j in range(3)))
+        bits |= index << (2 * i)
+    return c0.to_bytes(2, 'little') + c1.to_bytes(2, 'little') + bits.to_bytes(4, 'little')
+
 
 def render(size, draw, label):
     image = Image.new('RGBA', (size[0] * SS, size[1] * SS), (0, 0, 0, 0))
@@ -157,6 +242,15 @@ def main():
             image = render(size, draw, label)
             (ICON_DIR / f'{kind}_{label}.dds').write_bytes(dds_bytes(*image.size, image.tobytes()))
             images.append(image)
+    for label in LABELS:
+        image = render((GLYPH_CELL, GLYPH_CELL), glyph, label)
+        # One colour in every pixel, transparent ones too (the resize darkened those): clean BC3.
+        alpha = image.getchannel('A')
+        image = Image.new('RGBA', image.size, GLYPH_COLOURS.get(label, (255, 255, 255)) + (255,))
+        image.putalpha(alpha)
+        (ICON_DIR / f'glyph_{label}.dds').write_bytes(
+            dds_bytes(*image.size, bc3_blocks(image), DXGI_BC3))
+        images.append(image)
     if args.preview:
         columns = 12
         sheet = Image.new('RGBA', (columns * 136, ((len(images) + columns - 1) // columns) * 72),

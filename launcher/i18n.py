@@ -246,6 +246,11 @@ EN = {
     'Xbox 习惯（A 确认 / B 返回）': 'Xbox style (A confirm / B back)',
     'PS4 港版原样（B=○ 确认 / A=✕ 返回）': 'As on the Asian PS4 (B=○ confirm / A=✕ back)',
     '震动强度': 'Vibration',
+    '手柄喇叭': 'Controller speaker',
+    '把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，数值是音量；0 = 留在电脑音箱里。蓝牙连接的手柄不支持。':
+        "Plays the game's controller-speaker sounds (voices, weapon hits) on a PS4 / PS5 controller "
+        "connected by USB; the value is the volume, 0 keeps them on the PC's speakers. Not over Bluetooth.",
+    '关（在电脑上播放）': "Off (on the PC's speakers)",
     '鼠标': 'Mouse',
     '把鼠标锁在游戏窗口内': 'Keep the mouse inside the game window',
     '摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。':

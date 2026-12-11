@@ -368,6 +368,10 @@ ScreenshotRequests ConsumeScreenshotRequests() {
 }
 } // namespace VideoCore
 
+extern "C" int sanctuarygpu_pad_speaker_percent(void) {
+    return SanctuarySettings::Get().pad_speaker.load(std::memory_order_relaxed);
+}
+
 extern "C" int sanctuarygpu_vibration_percent(void) {
     return SanctuarySettings::Get().vibration.load(std::memory_order_relaxed);
 }
