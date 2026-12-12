@@ -387,12 +387,15 @@ void ImageTab() {
             using namespace SanctuarySettings;
             static const char* const model_labels[] = {
                 "Default (NVIDIA's choice per mode)", "K (transformer, sharpest)",
-                "J (like K, less ghosting)", "M (transformer, for Performance)",
-                "L (transformer, for Ultra performance)"};
+                "J (like K, less ghosting)", "M (for Performance, heavy on the GPU)",
+                "L (for Ultra performance, heavy on the GPU)"};
             static_assert(std::size(model_labels) == DlssPresetCount);
             ChoiceRow("DLSS model", s.dlss_preset, model_labels, DlssPresets, DlssPresetCount,
                       "Which DLSS model draws the picture. Default: NVIDIA picks per mode (K for "
-                      "native and Quality, M for Performance, L for Ultra performance).");
+                      "native and Quality, M for Performance, L for Ultra performance). M and L look "
+                      "better but cost about 5 ms more per frame than K at 2560x1440 (RTX 3060 "
+                      "Laptop): on mid-range and laptop GPUs Performance can end up slower than "
+                      "Quality. Choose K there.");
         }
         ImGui::BeginDisabled(fsr3 && !dw8);
         CheckRow("FXAA", s.fxaa,

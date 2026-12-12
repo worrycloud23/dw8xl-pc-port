@@ -110,6 +110,9 @@ inline Size OutputFrame(Size guest, Size output) {
 struct Geometry {
     Size guest = Canvas;
     Size raster = Canvas;
+    /// The half-size targets' proxy size when it is not half the raster (0x0): the post chain
+    /// at large outputs follows the scene's resolution instead (SceneTargets::SetSize).
+    Size half{0, 0};
 
     /// Guest-size targets are drawn into proxies of the raster size.
     bool Redirected() const {
@@ -127,21 +130,36 @@ struct Geometry {
     }
     /// The proxy size of a target of this divisor (at least 1) and mip level.
     Size Proxy(uint32_t divisor, uint32_t level = 0) const {
-        divisor = std::max(1u, divisor);
-        return {std::max(1u, raster.width / divisor >> level),
-                std::max(1u, raster.height / divisor >> level)};
+        const Size base = Base(divisor);
+        return {std::max(1u, base.width >> level), std::max(1u, base.height >> level)};
+    }
+    /// The raster a target of this divisor stands in for, at the guest frame's size.
+    Size Full(uint32_t divisor = 1) const {
+        if (divisor == 2 && half.width) return {half.width * 2, half.height * 2};
+        return raster;
     }
     /// Raster pixels per guest pixel: the viewports and scissors of redirected draws.
-    std::array<float, 2> Scale() const {
-        return {float(raster.width) / float(guest.width),
-                float(raster.height) / float(guest.height)};
+    std::array<float, 2> Scale(uint32_t divisor = 1) const {
+        const Size full = Full(divisor);
+        return {float(full.width) / float(guest.width), float(full.height) / float(guest.height)};
     }
     /// The size pushed to the shaders of redirected draws (PushData::scene_size): FragCoord in
-    /// proxy pixels times canvas / pushed is in guest pixels. The same for half-size targets.
-    Size Pushed() const {
-        return {raster.width * Canvas.width / guest.width,
-                raster.height * Canvas.height / guest.height};
+    /// proxy pixels times canvas / pushed is in guest pixels. Half-size targets: the full size
+    /// they stand for.
+    Size Pushed(uint32_t divisor = 1) const {
+        const Size full = Full(divisor);
+        return {full.width * Canvas.width / guest.width,
+                full.height * Canvas.height / guest.height};
     }
+
+private:
+    Size Base(uint32_t divisor) const {
+        if (divisor == 2 && half.width) return half;
+        divisor = std::max(1u, divisor);
+        return {std::max(1u, raster.width / divisor), std::max(1u, raster.height / divisor)};
+    }
+
+public:
     /// Smaller than the guest frame on both axes: DW8XL's post chain starts with a draw into
     /// such a target (the scene, transparents included, is complete).
     bool BelowGuest(Size target) const {

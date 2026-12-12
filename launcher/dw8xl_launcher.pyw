@@ -92,8 +92,8 @@ PRESETS = [('0', tr('原生（只抗锯齿）')), ('5', tr('超级质量（77%�
            ('2', tr('平衡（59%）')), ('3', tr('性能（50%）')), ('4', tr('超高性能（33%）'))]
 # dw8xl.ini dlss_preset: the DLSS model (SanctuarySettings::DlssPresets); the in-game menu changes it live.
 DLSS_MODELS = [('default', tr('默认（按超分档位自动选）')), ('K', tr('K（Transformer，最清晰）')),
-               ('J', tr('J（与 K 相近，拖影略少）')), ('M', tr('M（适合「性能」档）')),
-               ('L', tr('L（适合「超高性能」档）'))]
+               ('J', tr('J（与 K 相近，拖影略少）')), ('M', tr('M（适合「性能」档，很吃显卡）')),
+               ('L', tr('L（适合「超高性能」档，很吃显卡）'))]
 MIRRORS = [('', tr('官方源')), ('tuna', tr('清华 TUNA 镜像')), ('ustc', tr('中科大 USTC 镜像'))]   # scripts/toolchain.py
 DISPLAY_MODES = [('windowed', tr('窗口')), ('borderless', tr('无边框全屏')), ('fullscreen', tr('独占全屏'))]
 ANISOTROPY = ['0', '2', '4', '8', '16']
@@ -643,12 +643,14 @@ class Launcher(tk.Tk):
         self.tip(fxaa, tr('配合 FSR 3 / DLSS 可再平滑光效边缘，略微变软。'))
         self.row(page, 5, tr('抗锯齿'), aa)
         dlss = ttk.Frame(page)
-        model = ttk.Combobox(dlss, textvariable=self.v['dlss_preset'], state='readonly', width=26,
+        model = ttk.Combobox(dlss, textvariable=self.v['dlss_preset'], state='readonly', width=32,
                              values=[n for _, n in DLSS_MODELS])
         model.pack(side='left')
         self.dlss_model_boxes.append(model)
         self.tip(model, tr('DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
-                           '性能用 M，超高性能用 L）。游戏里也能改。'))
+                           '性能用 M，超高性能用 L）。M 和 L 画质更好，但很吃显卡：2K 下比 K 每帧多约 5 ms'
+                           '（RTX 3060 笔记本），中端显卡和笔记本选「性能」档时反而可能比「质量」档更慢，'
+                           '这时建议手动选 K。游戏里也能改。'))
         ttk.Label(dlss, textvariable=self.v['dlss_short'], foreground='#666').pack(side='left', padx=8)
         self.row(page, 6, tr('DLSS 模型'), dlss)
         sharpen = ttk.Frame(page)
@@ -781,11 +783,13 @@ class Launcher(tk.Tk):
         choice = ttk.Frame(dlss)
         choice.grid(row=2, column=0, columnspan=2, sticky='w')
         ttk.Label(choice, text=tr('DLSS 模型')).pack(side='left', padx=(0, 8))
-        model = ttk.Combobox(choice, textvariable=self.v['dlss_preset'], state='readonly', width=26,
+        model = ttk.Combobox(choice, textvariable=self.v['dlss_preset'], state='readonly', width=32,
                              values=[n for _, n in DLSS_MODELS])
         model.pack(side='left')
         self.tip(model, tr('DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
-                           '性能用 M，超高性能用 L）。游戏里也能改。'))
+                           '性能用 M，超高性能用 L）。M 和 L 画质更好，但很吃显卡：2K 下比 K 每帧多约 5 ms'
+                           '（RTX 3060 笔记本），中端显卡和笔记本选「性能」档时反而可能比「质量」档更慢，'
+                           '这时建议手动选 K。游戏里也能改。'))
         self.dlss_model_boxes.append(model)
         explain = ttk.Label(dlss, foreground='#666', justify='left', wraplength=600, text=tr(
             'NVIDIA 的许可不允许下载包附带 DLSS，所以要在你的电脑上安装：「下载并安装 DLSS」从 NVIDIA 的 GitHub '

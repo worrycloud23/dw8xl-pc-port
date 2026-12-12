@@ -51,6 +51,8 @@ public:
     bool EligibleScene(const VideoCore::Image&) const;
     /// The proxy size of an eligible image: the raster size divided like the guest size.
     SceneResolution::Size ProxySize(const VideoCore::Image&, u32 level = 0) const;
+    /// 1 for a guest-size image, 2 for a half-size one, else 0 (in the current stage).
+    u32 Divisor(const VideoCore::Image&) const;
     struct Target {
         vk::Image image;
         vk::ImageView view;
@@ -59,8 +61,9 @@ public:
         vk::Extent2D extent{}; ///< of the proxy
     };
     /// `feedback`: the draw also samples this proxy (FeedbackProxy): keep the feedback layout.
+    /// `fill` false: the pass clears all of it (no copy of the newest content first).
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
-                      bool contents_may_change = true, bool feedback = false);
+                      bool contents_may_change = true, bool feedback = false, bool fill = true);
     /// The proxy of a color target the draw also samples (a feedback loop, e.g. distortion
     /// effects), in the layout for both uses; nullopt when the native image is current.
     /// Always records a barrier: earlier draws' writes become visible to this draw's reads.
@@ -76,7 +79,15 @@ public:
     /// The post stage's proxy of a guest-size image for a compute write (the upscaler's result
     /// into the scene color), current and in the general layout; the scene stage's proxy is out
     /// of date after it.
-    Target PostWrite(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
+    /// `fill` false: the caller writes all of it (no copy of the scene stage's content first).
+    Target PostWrite(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool fill = true);
+    /// The upscaler's scene color (SceneColorKeepsProxy).
+    void SetSceneColor(VideoCore::ImageId id) { scene_color = id; }
+    /// A guest copy of a depth target into a 32-bit float color image of the same size (DW8XL:
+    /// the scene depth into its linear-depth target, a compute copy) done between this stage's
+    /// proxies, the depth not resolved to the guest size first. False (nothing done) when the
+    /// depth's proxy does not hold its newest content or the color image cannot be proxied.
+    bool CopyDepthToColor(VideoCore::ImageId depth, VideoCore::ImageId color);
     /// The proxy holding the newest content of a display buffer, when it is larger than the
     /// guest image (the presenter shows it instead), else nullopt.
     std::optional<Target> DisplayProxy(const VideoCore::Image& image,
@@ -107,6 +118,7 @@ public:
     }
     void ResolveAll();
     bool debug = false; ///< SANCTUARY_SCENE_DEBUG frame: print resolves and fills
+    VideoCore::ImageId scene_color{};
 private:
     struct Entry {
         VideoCore::ImageId source{};
@@ -133,7 +145,8 @@ private:
     void SetStage(bool post);
     /// The proxy of the current stage (`stage` given: of that stage), filled when not current.
     Entry& Get(VideoCore::ImageId, u32 level = 0);
-    Entry& GetAt(VideoCore::ImageId, u32 level, u32 stage);
+    /// `fill` false: the caller overwrites all of it (no copy from the newest content).
+    Entry& GetAt(VideoCore::ImageId, u32 level, u32 stage, bool fill = true);
     /// The same level's proxy of the other stage, or null.
     Entry* Sibling(const Entry&);
     /// Makes `e` current: from the other stage's proxy when that one holds the newest content,
@@ -177,5 +190,9 @@ private:
     vk::UniqueDescriptorSetLayout resample_set_layout;
     vk::UniquePipelineLayout resample_layout;
     std::vector<std::pair<std::pair<vk::Format, bool>, vk::UniquePipeline>> resample_pipelines;
+    /// depth_copy.comp for CopyDepthToColor (made on first use).
+    vk::UniqueDescriptorSetLayout depth_copy_set_layout;
+    vk::UniquePipelineLayout depth_copy_layout;
+    vk::UniquePipeline depth_copy_pipeline;
 };
 } // namespace Vulkan

@@ -383,6 +383,7 @@ private:
     vk::UniqueDescriptorSetLayout reactive_msaa_desc_layout;
     vk::UniquePipelineLayout reactive_msaa_pipeline_layout;
     vk::UniquePipeline reactive_msaa_pipeline; ///< Diablo III (reactive_msaa.comp)
+    vk::UniqueSampler merge_sampler; ///< linear, the merge's scene_low
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;

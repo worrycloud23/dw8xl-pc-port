@@ -459,12 +459,16 @@ EN = {
     '默认（按超分档位自动选）': 'Default (by upscaling mode)',
     'K（Transformer，最清晰）': 'K (transformer, sharpest)',
     'J（与 K 相近，拖影略少）': 'J (like K, a little less ghosting)',
-    'M（适合「性能」档）': 'M (for Performance)',
-    'L（适合「超高性能」档）': 'L (for Ultra performance)',
+    'M（适合「性能」档，很吃显卡）': 'M (for Performance, heavy on the GPU)',
+    'L（适合「超高性能」档，很吃显卡）': 'L (for Ultra performance, heavy on the GPU)',
     'DLSS 用哪个模型画画面。默认：NVIDIA 按超分档位自动选（原生、超级质量、质量、平衡用 K，'
-    '性能用 M，超高性能用 L）。游戏里也能改。':
+    '性能用 M，超高性能用 L）。M 和 L 画质更好，但很吃显卡：2K 下比 K 每帧多约 5 ms'
+    '（RTX 3060 笔记本），中端显卡和笔记本选「性能」档时反而可能比「质量」档更慢，'
+    '这时建议手动选 K。游戏里也能改。':
         'Which DLSS model draws the picture. Default: NVIDIA picks by the upscaling mode (K for native, '
-        'Ultra quality, Quality and Balanced, M for Performance, L for Ultra performance). Also in the game menu.',
+        'Ultra quality, Quality and Balanced, M for Performance, L for Ultra performance). M and L look better '
+        'but cost much more GPU time: about 5 ms more per frame than K at 2560x1440 (RTX 3060 Laptop), so on '
+        'mid-range and laptop GPUs Performance can end up slower than Quality; choose K there. Also in the game menu.',
     'DLSS（NVIDIA RTX 显卡）': 'DLSS (NVIDIA RTX graphics cards)',
     '下载并安装 DLSS': 'Download and install DLSS',
     '删除 DLSS 编译工具（释放约 1.7 GB）': 'Delete the DLSS build tools (frees about 1.7 GB)',

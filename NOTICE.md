@@ -61,8 +61,10 @@ here with the date of the change. Later changes are recorded in the git history 
 - `scripts/game_profiles.py`: keyboard defaults of the official PC release (`DW8XL_KEYS`).
 - `launcher/button_icons/xbox/`: several Xbox button icons, the left stick prompts and the controller
   picture (`pad_picture.dds`) were contributed by dnfwan12 (GitHub #18): the button icons are an
-  AI-assisted redraw of a Steam community PC icon mod based on Xelu's "Free Keyboard and
-  Controllers Prompts Pack" (OpenGameArt, CC0); the controller picture was AI-generated. The rest
+  AI-assisted redraw of a Steam community PC icon mod
+  (https://steamcommunity.com/sharedfiles/filedetails/?id=3324691800) based on Xelu's "Free
+  Keyboard and Controllers Prompts Pack" (OpenGameArt, CC0); the controller picture was
+  AI-generated. The rest
   are drawn by `tools/make_button_icons.py`.
 - `launcher/dw8xl_launcher.pyw`: PKG unpacking, key and controller remapping, runtime build with
   a portable MSYS2 (`scripts/toolchain.py`, `scripts/runtime_install.py`), performance and

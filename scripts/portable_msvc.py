@@ -141,8 +141,10 @@ def install(root, log=print):
                 fetch(cab_payload['url'], downloads / cab, cab_payload.get('sha256'), log=log)
     sdk_root = root / 'sdk'
     for msi in msis:
-        # Administrative install: extracts the files only, nothing is registered.
-        subprocess.run(['msiexec.exe', '/a', str(msi), '/quiet', '/qn', f'TARGETDIR={sdk_root}'], check=True,
+        # Administrative install: extracts the files only, nothing is registered. One command
+        # line string: from a list, Python quotes the whole "TARGETDIR=<path with spaces>" and
+        # msiexec rejects it (error 1639, GitHub #30); it wants TARGETDIR="<path>".
+        subprocess.run(f'msiexec.exe /a "{msi}" /quiet /qn TARGETDIR="{sdk_root}"', check=True,
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     msvc_root = next((root / 'VC' / 'Tools' / 'MSVC').iterdir())

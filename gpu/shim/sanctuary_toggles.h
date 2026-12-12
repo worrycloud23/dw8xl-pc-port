@@ -68,6 +68,16 @@ enum : std::uint64_t {
     // On by default (bit set: off): history of a thin feature this jitter phase missed is kept
     // when nothing moves. Static-camera flicker of railings/window bars p99.9 -45% (2026-10-03).
     TaaKeepNearerHistory = 1ull << 55,
+    /// A guest compute copy of the proxied scene depth into an eligible color image (DW8XL's
+    /// linear depth) copies between the proxies, instead of resolving the depth to the guest
+    /// size and copying there (SceneTargets::CopyDepthToColor).
+    SceneDepthCopyProxy = 1ull << 56,
+    /// The upscaler's merge reads the game's alpha from the scene stage's proxy of the scene
+    /// color (sampled), instead of first copying that proxy up into the post stage's.
+    MergeAlphaFromScene = 1ull << 31,
+    /// The scene color's scene-stage proxy starts the frame with its own content of the last
+    /// frame (the frame overdraws it), instead of a copy of the post stage's down to it.
+    SceneColorKeepsProxy = 1ull << 63,
     SceneMipBias = 1ull << 57, ///< negative LOD bias of G-buffer samplers at reduced scene sizes
     /// A texture/storage request for the top rows of a cached image (same address and layout)
     /// uses that image, instead of creating and uploading a new one (texture_cache.cpp).

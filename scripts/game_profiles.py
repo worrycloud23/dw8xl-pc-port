@@ -76,6 +76,10 @@ PROFILES = {
                           'SANCTUARY_STALE_READBACK': '1',
                           'SANCTUARY_DISABLED_OPTIMIZATIONS': str(4096 | 8192),
                           'SANCTUARY_VSYNC': '0',
+                          # GitHub #29: a GPU write-tracking fault in a leaf function (0xdc9de0,
+                          # index buffer fill at the Ambition base) zeroed its red zone although
+                          # the start-up probe found it safe on that PC. Always protect (~2 s).
+                          'SANCTUARY_RED_ZONE': '1',
                           # Fire event (Changshan): the CPU refills ~40 particle buffers a frame that a
                           # compute shader wrote; one wide download per frame instead of a GPU wait each.
                           'SANCTUARY_FAULT_DOWNLOAD_KB': '32768',

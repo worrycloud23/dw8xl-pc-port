@@ -691,6 +691,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             color.info.size.width == depth.info.size.width &&
             color.info.size.height == depth.info.size.height) {
             upscaler->OnSceneColor(cb_descs[0].first);
+            scene_targets->SetSceneColor(cb_descs[0].first);
             // Blended geometry without depth writes (not full-screen passes): transparents and
             // effects start. Blended layers writing depth (decals, wet/blood ground) are
             // surfaces and stay in the history.
@@ -3192,6 +3193,14 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
                     (unsigned long long)dst_image.info.guest_address, int(dst_image.scene_proxy),
                     int(scene_targets->Eligible(dst_image)));
     }
+    // sanctuary: DW8XL copies its scene depth into a linear-depth target this way: between the
+    // proxies when the depth is drawn at another size (no resolve to the guest size first).
+    if (scene_targets->CopyDepthToColor(desc0.is_written ? image1_id : image0_id,
+                                        desc0.is_written ? image0_id : image1_id)) {
+        dst_image.flags |= VideoCore::ImageFlagBits::GpuModified;
+        dst_image.flags &= ~VideoCore::ImageFlagBits::Dirty;
+        return true;
+    }
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }
@@ -4169,9 +4178,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     : u32(std::bit_width(key.mrt_mask));
     // All attachments of a reduced pass share one proxy size (scene or half resolution).
     std::optional<SceneResolution::Size> pass_size;
+    u32 pass_divisor = 1; // half-size passes: the post chain's targets can have their own scale
     const auto same_size = [&](const VideoCore::Image& image, u32 level) {
         const auto proxy = scene_targets->ProxySize(image, level);
-        if (!pass_size) pass_size = proxy;
+        if (!pass_size) {
+            pass_size = proxy;
+            pass_divisor = std::max(1u, scene_targets->Divisor(image));
+        }
         return *pass_size == proxy;
     };
     // SceneFeedbackProxy: bound only through its proxy (BindTextures), the target stays reduced.
@@ -4191,8 +4204,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 image.binding.needs_rebind || desc.view_info.range.base.layer ||
                 !same_size(image, desc.view_info.range.base.level)) reduced = false;
             if (debug_pass) {
-                why += fmt::format(" [{} {}x{} eligible {} bound {} proxy-only {} rebind {} level {} layer {}]",
-                                   vk::to_string(image.info.pixel_format), image.info.size.width,
+                why += fmt::format(" [{} {:#x} {}x{} eligible {} bound {} proxy-only {} rebind {} level {} layer {}]",
+                                   vk::to_string(image.info.pixel_format), image.info.guest_address,
+                                   image.info.size.width,
                                    image.info.size.height, scene_targets->Eligible(image),
                                    u32(image.binding.is_bound), u32(proxy_feedback_only(image)),
                                    u32(image.binding.needs_rebind),
@@ -4214,7 +4228,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Geometry().Pushed()) : 0;
+    push_data.scene_size =
+        reduced ? SceneResolution::Pack(scene_targets->Geometry().Pushed(pass_divisor)) : 0;
     SlowLaps::Lap("scene check");
     if (SanctuaryStats::enabled) {
         SanctuaryStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
@@ -4366,11 +4381,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         // DW8XL starts its frame natively with a pass that clears the scene depth and stencil:
         // the proxy's newest depth (last frame's) was resolved first for nothing.
         const auto& range = desc.view_info.range;
-        if (!reduced && image.scene_proxy && is_depth_clear &&
+        const bool full_clear =
+            image.scene_proxy && is_depth_clear &&
             (is_stencil_clear || !regs.depth_buffer.StencilValid()) &&
             state.width >= image.info.size.width && state.height >= image.info.size.height &&
             image.info.resources.levels == 1 && image.info.resources.layers == 1 &&
-            range.base.level == 0 && range.base.layer == 0) {
+            range.base.level == 0 && range.base.layer == 0;
+        if (!reduced && full_clear) {
             scene_targets->Discard(image);
         }
         if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
@@ -4403,7 +4420,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info, contents_may_change);
+            // The scene's first G-buffer pass clears depth and stencil: no fill from native.
+            const auto target = scene_targets->Attachment(image_id, desc.view_info,
+                                                          contents_may_change, false, !full_clear);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
             SlowLaps::Lap("depth scene proxy", image.info.guest_address);
@@ -4485,12 +4504,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     SlowLaps::Lap("redirect check");
 
     if (reduced) {
-        // Half-resolution passes keep the scene's factor (proxy / guest = raster / guest).
+        // Half-size passes: the scale of the full size they stand for (Geometry::Full).
         const auto& geometry = scene_targets->Geometry();
         const auto proxy = pass_size.value_or(geometry.raster);
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = geometry.Scale();
+        target_scale = geometry.Scale(pass_divisor);
     }
     if (census_on) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};

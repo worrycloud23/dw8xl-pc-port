@@ -17,9 +17,12 @@ layout(binding = 1, rgba16f) uniform image2D scene;
 layout(binding = 2, r8) uniform readonly image2D reactive;
 layout(binding = 3) uniform texture2D motion;  // render size, pixels
 layout(binding = 4) uniform texture2D objects; // render size, b = object vector written
+// Bit 9 of mode: the game's scene color at the render size (the scene stage's proxy) for its
+// alpha and the fallback color, `scene` being the post stage's proxy not filled from it.
+layout(binding = 5) uniform sampler2D scene_low;
 
 layout(push_constant) uniform Params {
-    uint mode; // bits 0-7: debug view; bit 8: undo upscale_tonemap.comp
+    uint mode; // bits 0-7: debug view; bit 8: undo upscale_tonemap.comp; bit 9: scene_low
 };
 
 // NaN or infinite on the bits (max() and isnan() on NaN differ between drivers).
@@ -33,7 +36,9 @@ void main() {
     if (any(greaterThanEqual(pixel, imageSize(scene)))) {
         return;
     }
-    const vec4 original = imageLoad(scene, pixel);
+    const vec4 original = (mode & 0x200u) != 0u
+        ? textureLod(scene_low, (vec2(pixel) + 0.5) / vec2(imageSize(scene)), 0.0)
+        : imageLoad(scene, pixel);
     vec3 color = imageLoad(upscaled, pixel).rgb;
     // Both images are still in the same color space here. A fallback sample
     // needs the same inverse tonemap as a valid sample before the game's post.

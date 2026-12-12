@@ -901,7 +901,7 @@ void TemporalUpscaler::RunDisplayUpscale(VideoCore::ImageId frame) {
                                                 .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo motion_info{.imageView = *motion_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 5> writes = {{
+        const std::array<vk::WriteDescriptorSet, 6> writes = {{
             {.dstBinding = 0, .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out_info},
             {.dstBinding = 1, .descriptorCount = 1,
@@ -912,6 +912,10 @@ void TemporalUpscaler::RunDisplayUpscale(VideoCore::ImageId frame) {
              .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &motion_info},
             {.dstBinding = 4, .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &motion_info},
+            // Unused (mode bit 9 clear): any sampled image.
+            {.dstBinding = 5, .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .pImageInfo = &motion_info},
         }};
         const u32 mode = 0;
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *merge_rgb10a2_pipeline);
@@ -1289,14 +1293,23 @@ void TemporalUpscaler::CreatePipelines() {
         return pipeline;
     };
     {
-        // Merge: three storage images, then the motion and object motion images (debug).
-        std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
+        // Merge: three storage images, then the motion and object motion images (debug), then
+        // the render-size scene color (linear sampler).
+        merge_sampler = Check(device.createSamplerUnique({
+            .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge}));
+        std::array<vk::DescriptorSetLayoutBinding, 6> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
                            .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
-                                                   : vk::DescriptorType::eSampledImage,
+                                             : i < 5 ? vk::DescriptorType::eSampledImage
+                                                     : vk::DescriptorType::eCombinedImageSampler,
                            .descriptorCount = 1,
-                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+                           .stageFlags = vk::ShaderStageFlagBits::eCompute,
+                           .pImmutableSamplers = i == 5 ? &*merge_sampler : nullptr};
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -2075,11 +2088,17 @@ void TemporalUpscaler::Run() {
         // The merge's scene image: the post stage's proxy, filled from the scene stage's (the
         // alpha the post chain reads), or the guest image.
         vk::ImageView merge_view = color_view;
+        // The scene stage's proxy, sampled by the merge for the game's alpha instead of being
+        // copied up into the post stage's proxy first (toggle MergeAlphaFromScene).
+        std::optional<SceneTargets::Target> scene_low;
         if (post_proxy) {
             VideoCore::ImageViewInfo ci;
             ci.format = color.info.pixel_format;
+            if (!SanctuaryToggle::Disabled(SanctuaryToggle::MergeAlphaFromScene)) {
+                scene_low = scene_targets.SampleProxy(color, ci);
+            }
             ci.is_storage = true;
-            merge_view = scene_targets.PostWrite(scene_color, ci).view;
+            merge_view = scene_targets.PostWrite(scene_color, ci, !scene_low).view;
         } else {
             runtime.Transit(&color, vk::ImageLayout::eGeneral,
                             vk::PipelineStageFlagBits2::eComputeShader,
@@ -2126,7 +2145,10 @@ void TemporalUpscaler::Run() {
         const vk::DescriptorImageInfo objects_info{
             .imageView = objects ? objects : *motion_view,
             .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 5> writes = {{
+        const vk::DescriptorImageInfo low_info{
+            .imageView = scene_low ? scene_low->view : *motion_view,
+            .imageLayout = scene_low ? scene_low->layout : vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 6> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageImage,
@@ -2147,6 +2169,10 @@ void TemporalUpscaler::Run() {
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &objects_info},
+            {.dstBinding = 5,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .pImageInfo = &low_info},
         }};
         // Debug (menu or toggle 1 << 28): the reactive mask in red over a darkened frame;
         // or the motion vectors (menu).
@@ -2156,7 +2182,7 @@ void TemporalUpscaler::Run() {
                               ? 1u
                           : debug_view == SanctuarySettings::DebugMotion ? 2u
                                                                   : 0u) |
-                         (tonemapped ? 0x100u : 0u);
+                         (tonemapped ? 0x100u : 0u) | (scene_low ? 0x200u : 0u);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
                             ten_bit ? *merge_rgb10a2_pipeline : *merge_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
