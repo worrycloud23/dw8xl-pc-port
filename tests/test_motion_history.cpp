@@ -125,5 +125,21 @@ int main() {
         assert(placed.Prepare(draw, a1).load == a0.store);
         assert(!placed.Prepare(draw, far).load); // nothing near: camera motion
     }
-    std::puts("Motion history: PASS (ranges, restart, offsets, matching, capacity, gating, index cache, jitter, placed)");
+    {
+        // GitHub #25: copies at one place (only rotated) cannot be told apart: no history.
+        const Draw piece{.shader = 1, .geometry = 2, .indices = 3, .topology = 4,
+                         .index_count = 5, .instances = 1, .vertices = {100, 8}};
+        History placed(64);
+        placed.NextFrame();
+        const float same[3] = {0, 0, 0}, other[3] = {300, 0, 0};
+        placed.Prepare(piece, same);
+        placed.Prepare(piece, same);
+        const auto o0 = placed.Prepare(piece, other);
+        placed.NextFrame();
+        assert(!placed.Prepare(piece, same).load);
+        assert(!placed.Prepare(piece, same).load);
+        assert(placed.Prepare(piece, other).load == o0.store);
+        assert(placed.stats.ties == 2);
+    }
+    std::puts("Motion history: PASS (ranges, restart, offsets, matching, capacity, gating, index cache, jitter, placed, shared place)");
 }

@@ -235,6 +235,7 @@ public:
     };
     struct Stats {
         uint64_t draws{}, stored{}, loaded{}, unmatched{}, exhausted{}, invalid{}, still{};
+        uint64_t ties{}; ///< placed draws whose nearest previous one was not unique
     } stats;
 
     // A small skeleton (weapon, prop; most are static world pieces) only needs history
@@ -340,14 +341,27 @@ private:
         Allocation result{0, 0, draw.vertices.count, draw.instances,
                           draw.vertices.first, draw.first_instance};
         if (const auto it = placed_previous.find(draw); it != placed_previous.end()) {
+            // GitHub #25: copies of one mesh at the same place (scenery pieces sharing a
+            // translation, only rotated) cannot be told apart: all of them took the first one's
+            // positions, and their wrong vectors drew a ghost plane with a bright edge under
+            // DLSS. They keep no history (camera motion, right for static scenery).
+            constexpr float Tie = 1e-4f;
             float best = MaxMove * MaxMove;
+            bool tie = false;
             for (const auto& c : it->second) {
                 const float dx = c.x - p[0], dy = c.y - p[1], dz = c.z - p[2];
                 const float d = dx * dx + dy * dy + dz * dz;
                 if (d < best) {
+                    tie = result.load && best - d <= Tie;
                     best = d;
                     result.load = c.store;
+                } else if (result.load && d <= best + Tie) {
+                    tie = true;
                 }
+            }
+            if (tie) {
+                result.load = 0;
+                ++stats.ties;
             }
         }
         stats.loaded += result.load ? 1 : 0;

@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import runpy
+import shutil
 import subprocess
 import sys
 import threading
@@ -324,6 +325,27 @@ def game_command():
 
 def open_path(path):
     os.startfile(path) if os.name == 'nt' else subprocess.Popen(['xdg-open', str(path)])
+
+
+CRASH_LOGS = DATA / 'crash-logs'
+CRASH_LOGS_KEPT = 10
+
+
+def keep_crash_log():
+    """A copy of run.log after the game ended with an error (GitHub #29: the next start overwrote
+    the log of the crash before it was sent). The newest CRASH_LOGS_KEPT are kept. None if there
+    is no log or it cannot be copied."""
+    if not LOG.is_file():
+        return None
+    try:
+        CRASH_LOGS.mkdir(parents=True, exist_ok=True)
+        target = CRASH_LOGS / time.strftime('run-%Y%m%d-%H%M%S.log')
+        shutil.copyfile(LOG, target)
+        for old in sorted(CRASH_LOGS.glob('run-*.log'))[:-CRASH_LOGS_KEPT]:
+            old.unlink()
+        return target
+    except OSError:
+        return None
 
 
 def symbol_font(root):
@@ -1322,12 +1344,13 @@ class Launcher(tk.Tk):
         self.deiconify()
         self.play_button.config(state='normal')
         if code:
-            self.show_exit_error(code)
+            self.show_exit_error(code, keep_crash_log())
 
-    def show_exit_error(self, code):
+    def show_exit_error(self, code, saved=None):
         """The reason in plain words, what to try and the log lines it is based on
-        (exit_diagnosis.py), instead of a bare exit code."""
-        result = exit_diagnosis.diagnose(code, exit_diagnosis.read_tail(LOG))
+        (exit_diagnosis.py), instead of a bare exit code. `saved`: the copy of this run's log."""
+        log = saved or LOG
+        result = exit_diagnosis.diagnose(code, exit_diagnosis.read_tail(log))
         window = tk.Toplevel(self)
         window.title(f"{TITLE} - {tr('游戏异常退出')}")
         window.transient(self)
@@ -1356,6 +1379,9 @@ class Launcher(tk.Tk):
             lines.insert('1.0', '\n'.join(result.evidence))
             lines.config(state='disabled')
             lines.pack(fill='x')
+        if saved:
+            ttk.Label(frame, text=tr('这次的日志已另存为：{path}').format(path=saved), foreground='#666',
+                      wraplength=560, justify='left').pack(anchor='w', pady=(8, 0))
         buttons = ttk.Frame(frame)
         buttons.pack(anchor='e', pady=(12, 0))
 
@@ -1363,7 +1389,10 @@ class Launcher(tk.Tk):
             window.clipboard_clear()
             window.clipboard_append(result.text())
             copy_button.config(text=tr('已复制'))
-        ttk.Button(buttons, text=tr('打开日志'), command=self.open_log).pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text=tr('打开日志'),
+                   command=lambda: open_path(log) if log.is_file() else self.open_log()).pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text=tr('打开日志所在文件夹'),
+                   command=lambda: open_path(log.parent)).pack(side='left', padx=(0, 6))
         copy_button = ttk.Button(buttons, text=tr('复制错误信息'), command=copy)
         copy_button.pack(side='left', padx=(0, 6))
         ttk.Button(buttons, text=tr('关闭'), command=window.destroy).pack(side='left')

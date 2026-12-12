@@ -5,8 +5,9 @@ The runtime replaces a game texture with <folder>/<hash>_*.dds when the XXH3-64 
 for it is <hash> (gpu/.../texture_replace.h, folders in SANCTUARY_TEXTURE_PACKS). The hashes below
 are the HK release's (CUSA00159) icons, found with SANCTUARY_DUMP_TEXTURES=1. Each one shows the
 Xbox button that now presses its PlayStation button (SANCTUARY_PAD_MAP, the launcher's 手柄 page),
-built from the pieces tools/make_button_icons.py draws. Pure Python: run.py calls build() at
-every start.
+built from the pieces tools/make_button_icons.py draws (several, and the controller picture, drawn by
+dnfwan12, GitHub #18). The RGBA8 pieces hold red and blue swapped, as the game's icons do. Pure
+Python: run.py calls build() at every start.
 """
 import struct
 from pathlib import Path
@@ -20,7 +21,8 @@ DEFAULT_MAP = {'cross': 'a', 'circle': 'b', 'square': 'x', 'triangle': 'y', 'l1'
                'r1': 'rightshoulder', 'l3': 'leftstick', 'r3': 'rightstick', 'options': 'start',
                'touchpad_right': 'back'}
 # Not remapped: the triggers and the stick itself.
-FIXED = {'l2': 'LT', 'r2': 'RT', 'right_stick': 'RS'}
+FIXED = {'l2': 'LT', 'r2': 'RT', 'right_stick': 'RS',
+         'left_stick_ud': 'LS_UP', 'left_stick_lr': 'LS_LR'}
 
 # game texture -> (piece, width, height, PS4 buttons shown)
 GAME_ICONS = {
@@ -37,6 +39,13 @@ GAME_ICONS = {
     'e2d662d5eaf39c74': ('pair', 128, 64, ('l2', 'r2')),
     'c164163ec0a81254': ('labelled', 128, 64, ('options',)),
     '6308c1ff2d97a354': ('labelled', 128, 64, ('touchpad_right',)),  # "PAD BUTTON"
+    # The left stick prompts of the controller settings and button guide pages (up/down, left/right).
+    '516eca981763d794': ('icon', 64, 64, ('left_stick_ud',)),
+    'becf623a5148d8d2': ('icon', 64, 64, ('left_stick_lr',)),
+}
+# Whole pictures, the same for every button map: the controller on the button guide page.
+GAME_PICTURES = {
+    '10bc89d3176c4e42': ('pad_picture', 1024, 512),
 }
 # GitHub #18: the outlined BC3 glyph atlas (256x128, 64x64 cells) of the camp talk prompt above an
 # officer and of other 3D prompts: its cells, left to right and top to bottom.
@@ -114,6 +123,11 @@ def build(out_dir, pad_map=''):
             continue
         (out_dir / f'{hash_}_{width}x{height}_RGBA8.dds').write_bytes(dds_bytes(width, height, rgba))
         count += 1
+    for hash_, (name, width, height) in GAME_PICTURES.items():
+        path = ICON_DIR / f'{name}.dds'
+        if path.is_file() and path.stat().st_size == HEADER + width * height * 4:
+            (out_dir / f'{hash_}_{width}x{height}_RGBA8.dds').write_bytes(path.read_bytes())
+            count += 1
     for hash_, buttons in GLYPH_ATLASES.items():
         atlas = glyph_atlas(buttons, mapping)
         if atlas is not None:

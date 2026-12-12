@@ -100,14 +100,16 @@ void ObjectMotion::OnFrameStart() {
         const auto& s = history.stats;
         std::printf("Object motion: %llu draws, %llu stored, %llu with history, %llu unmatched, "
                     "%llu capacity skips, %llu invalid, %llu still (600 frames); last frame %u/%u vertices; "
-                    "index ranges %llu reused, %llu scanned (%llu found changed), %zu cached\n",
+                    "index ranges %llu reused, %llu scanned (%llu found changed), %zu cached; "
+                    "%llu at a shared place\n",
                     (unsigned long long)s.draws, (unsigned long long)s.stored,
                     (unsigned long long)s.loaded, (unsigned long long)s.unmatched,
                     (unsigned long long)s.exhausted, (unsigned long long)s.invalid,
                     (unsigned long long)s.still,
                     history.Used(), PositionsPerFrame, (unsigned long long)index_ranges.stats.hits,
                     (unsigned long long)index_ranges.stats.scans,
-                    (unsigned long long)index_ranges.stats.stale, index_ranges.Size());
+                    (unsigned long long)index_ranges.stats.stale, index_ranges.Size(),
+                    (unsigned long long)s.ties);
         index_ranges.stats = {};
         history.stats = {};
     }

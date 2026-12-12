@@ -21,7 +21,8 @@ TAIL_BYTES = 256 * 1024
 TAIL_LINES = 400
 
 # Advice shared by several rules.
-ISSUE = '仍然出现的话，到 GitHub 提 issue，附上 run.log（「打开日志」），并说明当时在做什么。'
+ISSUE = ('仍然出现的话，到 GitHub 提 issue：把 run.log 文件（「打开日志所在文件夹」）直接拖进评论框，'
+         '不用复制里面的文字，并说明当时在做什么。')
 DRIVER = '把显卡驱动更新到最新版（NVIDIA / AMD / Intel 官网下载）。'
 GAME_FILES = '确认游戏文件完整（CUSA00159 本体；叠加了更新补丁的话，补丁也要完整），必要时重新导出一次。'
 
@@ -117,6 +118,20 @@ RULES = [
     (r'STOP: guest (raised debug exception|stack protector)|STOP: guest C\+\+ exception', set(),
      '游戏自身报错停止。常见原因是游戏文件不完整或版本不对。',
      [GAME_FILES, ISSUE]),
+    # GitHub #28: ReShade's Vulkan layer crashed in the NVIDIA driver. Programs that inject into
+    # every game show in the crash's call stack.
+    (r'^\s+(u\d+|#\d+) (ReShade(64)?|RTSSHooks(64)?|GameOverlayRenderer(64)?|DiscordHook(64)?|'
+     r'overlay64|nvspcap64|OWClient|graphics-hook\S*)\.dll\+', set(),
+     '崩溃发生在注入到游戏里的第三方程序中（ReShade、小飞机 RivaTuner、Steam / Discord 叠加层、录屏软件等），'
+     '日志的调用栈里有它的文件名。',
+     ['关掉这个程序，或在它的设置里把 DW8XL 排除；ReShade 请卸载，或取消它对所有 Vulkan 程序的全局安装。',
+      DRIVER, ISSUE]),
+    # GitHub #29: the game's own code read memory that is not there.
+    (r'^Fault: .* at guest offset', set(),
+     '游戏自身的代码崩溃了（读写了无效的内存）。多半是运行时的某个功能和游戏配合得不对，需要我们修。',
+     ['重新启动游戏再试一次；如果总在同一个地方崩，记下当时在做什么。',
+      '这次的日志已另存一份（见下方），之后再启动游戏也不会被覆盖。',
+      ISSUE]),
     (r'^Fault: ', {3},
      '运行时崩溃了（程序内部错误）。',
      ['重新启动游戏再试一次。', ISSUE]),

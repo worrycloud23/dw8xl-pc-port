@@ -556,12 +556,15 @@ bool Instance::CreateDevice() {
     // swapchain already presents on, so queue 1 also supports present and images need no queue
     // family ownership transfer. While RivaTuner Statistics Server runs, presents stay on the
     // graphics queue: its on-screen display showed on only some frames presented on queue 1.
+    // With ReShade's Vulkan layer loaded too: it crashed in the driver on the first present to
+    // queue 1 (GitHub #28).
     // SANCTUARY_SHARED_PRESENT_QUEUE=1 / =0 forces one queue / the separate queue (A/B).
     const char* shared_present_env = std::getenv("SANCTUARY_SHARED_PRESENT_QUEUE");
     const bool shared_present_forced = shared_present_env && *shared_present_env;
     const bool rtss = !shared_present_forced && SanctuaryHost::RtssRunning();
+    const bool reshade = !shared_present_forced && SanctuaryHost::ReshadeLoaded();
     const bool shared_present_queue =
-        shared_present_forced ? shared_present_env[0] == '1' : rtss;
+        shared_present_forced ? shared_present_env[0] == '1' : rtss || reshade;
     constexpr u32 present_queue_index = 1;
     const bool separate_present_queue =
         !shared_present_queue &&
@@ -874,6 +877,7 @@ bool Instance::CreateDevice() {
         std::printf("GPU: presents on the graphics queue (family %u): %s\n", queue_family_index,
                     !shared_present_queue ? "the family has a single queue"
                     : rtss ? "RivaTuner Statistics Server is running (its overlay)"
+                    : reshade ? "ReShade is loaded (its Vulkan layer)"
                            : "SANCTUARY_SHARED_PRESENT_QUEUE=1");
     }
 

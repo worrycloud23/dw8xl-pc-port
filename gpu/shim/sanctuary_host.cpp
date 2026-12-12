@@ -15,4 +15,11 @@ bool RtssRunning() {
 #endif
     return false;
 }
+bool ReshadeLoaded() {
+#ifdef _WIN32
+    return GetModuleHandleW(L"ReShade64.dll") != nullptr || GetModuleHandleW(L"ReShade.dll") != nullptr;
+#else
+    return false;
+#endif
+}
 } // namespace SanctuaryHost

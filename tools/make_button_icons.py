@@ -139,6 +139,11 @@ def lone(image, label):
 PIECES = {'icon': ((64, 64), lone, LABELS),
           'half': ((60, 48), half, LABELS),
           'labelled': ((128, 64), labelled, ('MENU', 'VIEW'))}
+# Pieces drawn by dnfwan12 (GitHub #18) and kept as they are: not written here. Also theirs:
+# icon_LS_UP / icon_LS_LR (the left stick prompts) and pad_picture.dds (the controller on the
+# button guide page).
+CONTRIBUTED = {f'icon_{label}' for label in ('A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'RS')} | \
+              {f'half_{label}' for label in ('LB', 'RB', 'LT', 'RT')} | {'labelled_MENU', 'labelled_VIEW'}
 
 # GitHub #18: the outlined glyphs of the 3D prompts (the camp talk prompt): one colour per cell, an
 # opaque rim around a see-through body, as in the game's atlas. Lighter than FACE_COLOURS, as the
@@ -240,8 +245,14 @@ def main():
     for kind, (size, draw, labels) in PIECES.items():
         for label in labels:
             image = render(size, draw, label)
-            (ICON_DIR / f'{kind}_{label}.dds').write_bytes(dds_bytes(*image.size, image.tobytes()))
             images.append(image)
+            if f'{kind}_{label}' in CONTRIBUTED:
+                continue
+            # The game's RGBA8 icons hold red and blue swapped (its sampler swaps them back):
+            # the pieces are stored the same way (GitHub #18). BC3 glyphs are not swapped.
+            r, g, b, a = image.split()
+            stored = Image.merge('RGBA', (b, g, r, a))
+            (ICON_DIR / f'{kind}_{label}.dds').write_bytes(dds_bytes(*image.size, stored.tobytes()))
     for label in LABELS:
         image = render((GLYPH_CELL, GLYPH_CELL), glyph, label)
         # One colour in every pixel, transparent ones too (the resize darkened those): clean BC3.

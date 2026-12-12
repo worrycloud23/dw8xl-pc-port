@@ -359,8 +359,24 @@ EN = {
     '复制错误信息': 'Copy details',
     '已复制': 'Copied',
     '关闭': 'Close',
-    '仍然出现的话，到 GitHub 提 issue，附上 run.log（「打开日志」），并说明当时在做什么。':
-        'If it happens again, open an issue on GitHub with run.log attached ("Open log") and say what you were doing.',
+    '仍然出现的话，到 GitHub 提 issue：把 run.log 文件（「打开日志所在文件夹」）直接拖进评论框，不用复制里面的文字，并说明当时在做什么。':
+        'If it happens again, open an issue on GitHub: drag the run.log file ("Open log folder") into the comment box '
+        'instead of copying its text, and say what you were doing.',
+    '打开日志所在文件夹': 'Open log folder',
+    '这次的日志已另存为：{path}': "This run's log was also saved as: {path}",
+    '崩溃发生在注入到游戏里的第三方程序中（ReShade、小飞机 RivaTuner、Steam / Discord 叠加层、录屏软件等），日志的调用栈里有它的文件名。':
+        'The crash happened inside another program injected into the game (ReShade, RivaTuner, the Steam / '
+        'Discord overlay, a screen recorder, ...); its file name is in the call stack of the log.',
+    '关掉这个程序，或在它的设置里把 DW8XL 排除；ReShade 请卸载，或取消它对所有 Vulkan 程序的全局安装。':
+        "Close that program or exclude DW8XL in its settings; uninstall ReShade, or undo its global install for "
+        "all Vulkan programs.",
+    '游戏自身的代码崩溃了（读写了无效的内存）。多半是运行时的某个功能和游戏配合得不对，需要我们修。':
+        "The game's own code crashed (it used invalid memory). Most likely something in the runtime does not "
+        "match what the game expects, which we need to fix.",
+    '重新启动游戏再试一次；如果总在同一个地方崩，记下当时在做什么。':
+        'Start the game again; if it always crashes at the same point, note what you were doing.',
+    '这次的日志已另存一份（见下方），之后再启动游戏也不会被覆盖。':
+        "This run's log was saved separately (see below), so starting the game again does not overwrite it.",
     '把显卡驱动更新到最新版（NVIDIA / AMD / Intel 官网下载）。':
         'Update the graphics driver to the latest version (from the NVIDIA / AMD / Intel website).',
     '确认游戏文件完整（CUSA00159 本体；叠加了更新补丁的话，补丁也要完整），必要时重新导出一次。':
