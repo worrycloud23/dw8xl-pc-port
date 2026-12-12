@@ -931,6 +931,7 @@ static const RuntimeExport exports[]={
     {"scePadSetMotionSensorState",pad_ok_handle_flag},
 };
 uintptr_t runtime_pad_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+size_t runtime_pad_reads(void) { return *(volatile size_t *)&reads; }
 void runtime_pad_report(void) { printf("Runtime: pad reads=%zu, gamepad=%s\n",reads,gamepad ? SDL_GetGamepadName(gamepad) : "none"); }
 
 /* probe --gamepad: runs before any game state exists, so it uses its own SDL gamepad and leaves

@@ -101,6 +101,7 @@ uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);
+size_t runtime_pad_reads(void); /* pad reads so far (hang watch) */
 extern volatile int runtime_pad_opened; /* the game read the pad 30 times: it got past its start (start watch) */
 /* probe --gamepad: prints one "Gamepad:" line for the first pad found (returns 1) or none (0). */
 int runtime_pad_describe(void);
