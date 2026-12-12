@@ -131,8 +131,8 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         const auto inst = decoder.decodeInstruction(code_slice);
         data.size += inst.length;
 
-        if (inst.opcode == Opcode::S_SETPC_B64) {
-            break;
+        if (inst.opcode == Opcode::S_SETPC_B64 || inst.opcode == Opcode::S_ENDPGM) {
+            break; // s_endpgm: no fetch shader code there (see decodeInstruction)
         }
 
         if (inst.inst_class == InstClass::ScalarMemRd) {

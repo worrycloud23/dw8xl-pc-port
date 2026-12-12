@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include "common/assert.h"
 #include "core/libraries/kernel/process.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -112,7 +113,20 @@ GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
     const uint32_t token = code.at(0);
 
     InstEncoding encoding = GetInstructionEncoding(token);
-    ASSERT_MSG(encoding != InstEncoding::ILLEGAL, "illegal encoding: {:#x}", token);
+    if (encoding == InstEncoding::ILLEGAL) [[unlikely]] {
+        // sanctuary (GitHub #32): a shader or fetch shader read while its memory held no code
+        // (0xffffffff) ended the game mid-battle. The word stands for s_endpgm instead: that
+        // draw renders nothing (or without vertex inputs) and the game goes on.
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_ERROR(Render_Recompiler, "illegal shader instruction {:#x} at {}: treated as s_endpgm",
+                      token, fmt::ptr(code.position()));
+        }
+        static constexpr u32 EndProgram = 0xBF810000u; // s_endpgm
+        GcnCodeSlice substitute(&EndProgram, &EndProgram + 1);
+        code.readu32();
+        return decodeInstruction(substitute);
+    }
     uint32_t encodingLen = getEncodingLength(encoding);
 
     // Clear the instruction
