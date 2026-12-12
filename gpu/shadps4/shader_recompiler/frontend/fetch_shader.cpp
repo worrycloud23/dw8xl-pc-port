@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include "sanctuary_toggles.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 
@@ -117,6 +120,7 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     }
 
     FetchShaderData data{};
+    const u32 illegal_before = IllegalInstructionCount();
     GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
     GcnDecodeContext decoder;
 
@@ -173,6 +177,32 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         }
     }
 
+    // sanctuary (GitHub #32): the game builds fetch shaders in its own memory pools and may
+    // rewrite one while draws that use it are still queued here. A parse that read words that are
+    // no instruction gets the last good parse of that address (the same inputs, so the draw still
+    // has its vertices); with none it goes on without vertex inputs and is not cached.
+    static std::mutex last_good_mutex;
+    static std::unordered_map<const u32*, FetchShaderData> last_good;
+    if (IllegalInstructionCount() != illegal_before) {
+        std::scoped_lock lock{last_good_mutex};
+        if (const auto it = last_good.find(code); it != last_good.end()) {
+            IllegalInstructionCount() = illegal_before;
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Recompiler, "fetch shader at {} held no code: last good one used",
+                            fmt::ptr(code));
+            }
+            return it->second;
+        }
+        return data;
+    }
+    {
+        std::scoped_lock lock{last_good_mutex};
+        if (last_good.size() >= 8192) {
+            last_good.clear();
+        }
+        last_good[code] = data;
+    }
     if (cache.size() >= 4096) {
         cache.clear();
     }

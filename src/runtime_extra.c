@@ -40,7 +40,15 @@
 #define EF_WAIT_OR 0x02
 #define EF_CLEAR_ALL 0x10
 #define EF_CLEAR_PAT 0x20
+/* A blocked waiter, queued in arrival order. sceKernelSetEventFlag releases the waiters whose
+ * condition the new bits meet right then, in queue order, each clearing as its mode says (the
+ * PS4 contract, as in uITRON set_flg). A waiter that only re-checked the bits after waking could
+ * miss a set that another thread clears again before it runs: the KTSL2 sound streams set one bit
+ * of a shared flag and clear another a few instructions later (eboot 1.04 0xc79c7d / 0xc79cee),
+ * and a missed wake there hangs the game with picture and sound stopped (#32). */
+typedef struct EfNode { uint64_t bits, result; uint32_t mode; int released; struct EfNode *next; } EfNode;
 typedef struct EventFlag {
+    EfNode *queue;
     uint32_t magic, attr;
     uint64_t bits;
     unsigned waiters;
@@ -77,12 +85,22 @@ static ABI int32_t ef_delete(EventFlag *handle) {
     /* Freed lazily: a waiter may still hold the lock; the leak is bounded by deletions. */
     return 0;
 }
+static int ef_match(EventFlag *f, uint64_t bits, uint32_t mode);
+static void ef_consume(EventFlag *f, uint64_t bits, uint32_t mode, uint64_t *result);
 static ABI int32_t ef_set(EventFlag *handle, uint64_t bits) {
     EventFlag *f=flag(handle);
     if (!f) return ERR(E_SRCH);
     pthread_mutex_lock(&f->lock);
     f->bits|=bits;
-    pthread_cond_broadcast(&f->cond);
+    int released=0;
+    for (EfNode **link=&f->queue; *link;) {
+        EfNode *n=*link;
+        if (ef_match(f,n->bits,n->mode)) {
+            ef_consume(f,n->bits,n->mode,&n->result);
+            n->released=1; *link=n->next; released=1;
+        } else link=&n->next;
+    }
+    if (released) pthread_cond_broadcast(&f->cond);
     pthread_mutex_unlock(&f->lock);
     return 0;
 }
@@ -106,13 +124,22 @@ static int ef_valid_mode(uint32_t mode) {
     uint32_t wait=mode & 3, clear=mode & 0x30;
     return (wait==EF_WAIT_AND || wait==EF_WAIT_OR) && clear!=0x30 && !(mode & ~0x33u);
 }
+/* A wait the game makes that the PS4 refuses (bad mode, or a second waiter on a single-waiter flag)
+ * comes back at once; a game that ignores the error and loops can then spin or stall. The first few
+ * go to the log, for hang reports. */
+static void ef_report(const EventFlag *f, const char *what, uint64_t bits, uint32_t mode) {
+    static volatile long reported;
+    if (__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<8)
+        fprintf(stderr,"Event flag '%s': %s (bits 0x%llx, mode 0x%x, attr 0x%x)\n",f->name,what,
+                (unsigned long long)bits,mode,f->attr);
+}
 static ABI int32_t ef_poll(EventFlag *handle, uint64_t bits, uint32_t mode, uint64_t *result) {
     EventFlag *f=flag(handle);
     if (!f) return ERR(E_SRCH);
-    if (!bits || !ef_valid_mode(mode)) return ERR(E_INVAL);
+    if (!bits || !ef_valid_mode(mode)) { ef_report(f,"poll refused (EINVAL)",bits,mode); return ERR(E_INVAL); }
     pthread_mutex_lock(&f->lock);
     int32_t r=0;
-    if (!(f->attr & EF_ATTR_MULTI) && f->waiters) r=ERR(1); /* EPERM: single-waiter flag in use */
+    if (!(f->attr & EF_ATTR_MULTI) && f->waiters) { r=ERR(1); ef_report(f,"poll on a waited single-waiter flag (EPERM)",bits,mode); }
     else if (ef_match(f,bits,mode)) ef_consume(f,bits,mode,result);
     else { if (result) *result=f->bits; r=ERR(E_BUSY); }
     pthread_mutex_unlock(&f->lock);
@@ -177,9 +204,13 @@ void runtime_eventflag_dump(FILE *out) {
 static ABI int32_t ef_wait(EventFlag *handle, uint64_t bits, uint32_t mode, uint64_t *result, uint32_t *timeout_us) {
     EventFlag *f=flag(handle);
     if (!f) return ERR(E_SRCH);
-    if (!bits || !ef_valid_mode(mode)) return ERR(E_INVAL);
+    if (!bits || !ef_valid_mode(mode)) { ef_report(f,"wait refused (EINVAL)",bits,mode); return ERR(E_INVAL); }
     pthread_mutex_lock(&f->lock);
-    if (!(f->attr & EF_ATTR_MULTI) && f->waiters) { pthread_mutex_unlock(&f->lock); return ERR(1); }
+    if (!(f->attr & EF_ATTR_MULTI) && f->waiters) {
+        pthread_mutex_unlock(&f->lock);
+        ef_report(f,"second waiter on a single-waiter flag (EPERM)",bits,mode);
+        return ERR(1);
+    }
     struct timespec deadline;
     if (timeout_us) {
         clock_gettime(CLOCK_REALTIME,&deadline);
@@ -188,19 +219,30 @@ static ABI int32_t ef_wait(EventFlag *handle, uint64_t bits, uint32_t mode, uint
     }
     uint64_t generation=f->generation;
     int32_t r=0;
+    if (ef_match(f,bits,mode)) {
+        ef_consume(f,bits,mode,result);
+        pthread_mutex_unlock(&f->lock);
+        return 0;
+    }
     ++f->waiters;
-    EfWaiter *registered=ef_match(f,bits,mode) ? NULL : ef_waiter_add(f,bits,mode,timeout_us);
-    while (!ef_match(f,bits,mode)) {
+    EfWaiter *registered=ef_waiter_add(f,bits,mode,timeout_us);
+    EfNode node={.bits=bits,.mode=mode}, **tail=&f->queue;
+    while (*tail) tail=&(*tail)->next;
+    *tail=&node;
+    while (!node.released) {
         if (f->generation!=generation) { r=f->deleted ? ERR(E_SRCH) : ERR(E_CANCELED); break; }
         if (timeout_us) {
-            if (pthread_cond_timedwait(&f->cond,&f->lock,&deadline)==ETIMEDOUT && !ef_match(f,bits,mode)) {
+            if (pthread_cond_timedwait(&f->cond,&f->lock,&deadline)==ETIMEDOUT && !node.released) {
                 r=ERR(E_TIMEDOUT); *timeout_us=0; break;
             }
         } else pthread_cond_wait(&f->cond,&f->lock);
     }
+    if (!node.released)
+        for (EfNode **link=&f->queue; *link; link=&(*link)->next)
+            if (*link==&node) { *link=node.next; break; }
     --f->waiters;
     ef_waiter_remove(registered);
-    if (!r) ef_consume(f,bits,mode,result);
+    if (!r) { if (result) *result=node.result; }
     else if (result) *result=f->bits;
     pthread_mutex_unlock(&f->lock);
     return r;

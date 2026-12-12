@@ -109,6 +109,11 @@ bool IsVop3BEncoding(Opcode opcode) {
            opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32;
 }
 
+u32& IllegalInstructionCount() {
+    thread_local u32 count = 0;
+    return count;
+}
+
 GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
     const uint32_t token = code.at(0);
 
@@ -122,6 +127,7 @@ GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
             LOG_ERROR(Render_Recompiler, "illegal shader instruction {:#x} at {}: treated as s_endpgm",
                       token, fmt::ptr(code.position()));
         }
+        ++IllegalInstructionCount();
         static constexpr u32 EndProgram = 0xBF810000u; // s_endpgm
         GcnCodeSlice substitute(&EndProgram, &EndProgram + 1);
         code.readu32();
