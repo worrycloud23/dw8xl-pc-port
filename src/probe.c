@@ -552,6 +552,46 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
     for (int i=0;i<16;++i) { if (to_context) *g[i]=regs->gpr[i]; else regs->gpr[i]=*g[i]; }
     if (to_context) c->EFlags=(DWORD)regs->rflags; else regs->rflags=c->EFlags;
 }
+/* DW8XL 1.04 (#33, Lu Bu stages): the officer effect update 0x5b7f40 (worker thread) looks up its
+ * officer's army in the 200-entry officer table at base+0xa5f20 without checking the officer
+ * number. An effect still running for "no officer" (200, the number free slots get) reads past the
+ * end of the table, where the next object's constructor wrote -1s (docs/RE/10-issue33-army.md); the
+ * army -1 then indexes the army table at -1 * 0x290, in unmapped memory. Each of the three lookups
+ * only chooses between the two army colours of an effect (0x40 when the value is 0), and the effect
+ * manager looks officers up by number, so the value reads as 0 and the game goes on. Matched on the
+ * instruction bytes. */
+static int guest_bad_index_read(CONTEXT *c) {
+    static const unsigned char imul[7]={0x48,0x69,0xc9,0x90,0x02,0x00,0x00};      /* imul $0x290,%rcx,%rcx */
+    static const unsigned char load[7]={0x8b,0x84,0x08,0xa4,0x00,0x00,0x00};      /* mov 0xa4(%rax,%rcx),%eax */
+    static const unsigned char test[8]={0x83,0xbc,0x08,0xa4,0x00,0x00,0x00,0x00}; /* cmpl $0,0xa4(%rax,%rcx) */
+    static volatile LONG reported;
+    uintptr_t rip=(uintptr_t)c->Rip, offset=rip-(uintptr_t)image;
+    int is_load=offset==0x5b8d93, is_test=offset==0x5b8e39 || offset==0x5b8e88;
+    if (!image || !(is_load || is_test) || (c->Rcx>>32)==0 || memcmp((const void *)(rip-7),imul,7)) return 0;
+    if (is_load ? memcmp((const void *)rip,load,7) : memcmp((const void *)rip,test,8)) return 0;
+    if (InterlockedIncrement(&reported)<=3) {
+        /* For the cause: the officer (unit number at rbp-0x188) and its record in the 200-entry
+         * officer table at base+0xa5f20 (+4 is the army, 0 or 1 in battle; 2 and +8=600 when free). */
+        unsigned unit=*(const unsigned *)(uintptr_t)(c->Rbp-0x188);
+        printf("Runtime: game read entry -1 of a table at guest offset 0x%" PRIxPTR ", read as 0 (#33); officer %u",offset,unit);
+        if (unit>=200) printf(" (past the end of the officer table)");
+        else {
+            const unsigned *e=(const unsigned *)(uintptr_t)(c->Rax+0xa5f20+(DWORD64)unit*0x30);
+            printf(", record");
+            for (int i=0;i<12;++i) printf(" %08x",e[i]);
+        }
+        printf("\n");
+        fflush(stdout);
+    }
+    if (is_load) {
+        c->Rax=0;
+        c->Rip+=7;
+    } else {
+        c->EFlags=(c->EFlags&~(DWORD)0x8d5)|0x44;  /* the result of comparing 0 with 0: ZF and PF */
+        c->Rip+=8;
+    }
+    return 1;
+}
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
@@ -586,6 +626,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             c->Rip=(DWORD64)(uintptr_t)sanctuary_longjmp;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        if (guest_bad_index_read(info->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
