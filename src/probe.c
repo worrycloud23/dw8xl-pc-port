@@ -235,6 +235,51 @@ static void dump_threads(void) {
     CloseHandle(snap);
     fflush(stderr);
 }
+/* After a hang report: where the threads that run game code are, 30 times over 3 s. A thread
+ * that stays in one small range of game code is looping (#32: a collision worker in 0xd7b4bc);
+ * one that moves around is working. */
+static void sample_guest_threads(void) {
+    enum { THREADS=512, SAMPLES=30 };
+    static struct { DWORD id; HANDLE thread; uint32_t rip[SAMPLES]; unsigned n; } t[THREADS];
+    unsigned count=0;
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    THREADENTRY32 entry={.dwSize=sizeof(entry)};
+    const DWORD pid=GetCurrentProcessId(), self=GetCurrentThreadId();
+    for (BOOL ok=Thread32First(snap,&entry); ok && count<THREADS; ok=Thread32Next(snap,&entry)) {
+        if (entry.th32OwnerProcessID!=pid || entry.th32ThreadID==self) continue;
+        HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ThreadID);
+        if (!thread) continue;
+        t[count].id=entry.th32ThreadID; t[count].thread=thread; t[count].n=0; ++count;
+    }
+    CloseHandle(snap);
+    for (unsigned sample=0; sample<SAMPLES; ++sample, Sleep(100))
+        for (unsigned i=0;i<count;++i) {
+            CONTEXT c={.ContextFlags=CONTEXT_CONTROL};
+            BOOL have=FALSE;
+            if (SuspendThread(t[i].thread)!=(DWORD)-1) { have=GetThreadContext(t[i].thread,&c); ResumeThread(t[i].thread); }
+            if (have && (uintptr_t)c.Rip-(uintptr_t)image<image_size) t[i].rip[t[i].n++]=(uint32_t)((uintptr_t)c.Rip-(uintptr_t)image);
+        }
+    fprintf(stderr,"Hang: threads in game code, %d samples over 3 s:\n",SAMPLES);
+    for (unsigned i=0;i<count;++i) {
+        if (t[i].n) {
+            uint32_t low=t[i].rip[0], high=low, most=low;
+            unsigned best=0;
+            for (unsigned a=0;a<t[i].n;++a) {
+                unsigned same=0;
+                for (unsigned b=0;b<t[i].n;++b) same+=t[i].rip[b]==t[i].rip[a];
+                if (same>best) { best=same; most=t[i].rip[a]; }
+                if (t[i].rip[a]<low) low=t[i].rip[a];
+                if (t[i].rip[a]>high) high=t[i].rip[a];
+            }
+            char name[64];
+            thread_name(t[i].thread,name,sizeof(name));
+            fprintf(stderr,"  thread %lu '%s': %u/%d in game code, 0x%x..0x%x, most at 0x%x (%u)\n",
+                    t[i].id,name,t[i].n,SAMPLES,low,high,most,best);
+        }
+        CloseHandle(t[i].thread);
+    }
+    fflush(stderr);
+}
 static DWORD WINAPI watchdog_thread(LPVOID unused) {
     (void)unused;
     Sleep(watchdog_seconds*1000u);
@@ -254,6 +299,7 @@ static DWORD WINAPI dump_request_thread(LPVOID path) {
         dump_sound_streams();
         runtime_ngs2_dump(stderr);
         runtime_report(); fflush(stdout);
+        sample_guest_threads();
         DeleteFileA((const char *)path);
     }
     return 0;
@@ -289,6 +335,7 @@ static DWORD WINAPI hang_watch_thread(LPVOID unused) {
         dump_threads();
         runtime_eventflag_dump(stderr);
         runtime_report(); fflush(stdout); fflush(stderr);
+        sample_guest_threads();
         ++reports;
     }
     return 0;

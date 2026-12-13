@@ -104,6 +104,17 @@ static ABI int32_t ef_set(EventFlag *handle, uint64_t bits) {
     pthread_mutex_unlock(&f->lock);
     return 0;
 }
+/* Sets bits only when a thread is queued on the flag and none of them is set: wakes a sleeping
+ * worker the game forgot to wake (runtime_thread.c, #34), never one that is busy. 1 if it did. */
+int runtime_eventflag_set_if_waited(void *handle, uint64_t bits) {
+    EventFlag *f=flag(handle);
+    if (!f) return 0;
+    pthread_mutex_lock(&f->lock);
+    int waited=f->queue && !(f->bits & bits);
+    pthread_mutex_unlock(&f->lock);
+    /* Only a set releases a queued waiter, so it is still queued here (or someone else set it). */
+    return waited && ef_set(f,bits)==0;
+}
 static ABI int32_t ef_clear(EventFlag *handle, uint64_t bits) {
     EventFlag *f=flag(handle);
     if (!f) return ERR(E_SRCH);

@@ -722,10 +722,14 @@ class Launcher(tk.Tk):
         ttk.Button(bar, text=tr('恢复官方 PC 版键位'), command=self.reset_keys).pack(side='left')
         self.capture_label = ttk.Label(bar, foreground='#b00')
         self.capture_label.pack(side='left', padx=10)
-        self.note(page, 2, tr('点击按钮后按下新按键即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
+        self.note(page, 2, tr('点击按钮后按下新按键（或鼠标键、滚轮）即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
                               '默认值参考 KOEI TECMO 官方 PC 版（DW8XL Complete Edition）说明书的键盘设置。'
                               'Insert、Alt、F11、F12 为保留键。'))
         self.bind_all('<KeyPress>', self.on_key, add='+')
+        # While a key is captured every click goes to the label (grab), so a mouse button or the
+        # wheel can be the new key too; the runtime reads these names (runtime_pad.c mouse_names).
+        self.capture_label.bind('<ButtonPress>', self.on_mouse)
+        self.capture_label.bind('<MouseWheel>', self.on_wheel)
 
     def page_pad(self, page):
         ttk.Label(page, text=tr('预设：')).grid(row=0, column=0, sticky='w')
@@ -937,6 +941,10 @@ class Launcher(tk.Tk):
         self.capture = (button, append)
         what = tr('追加的备用键') if append else tr('新按键')
         self.capture_label.config(text=tr('请按下「{key}」的{what}…').format(key=dict(KEY_ROWS)[button], what=what))
+        try:
+            self.capture_label.grab_set()
+        except tk.TclError:
+            pass                                # not viewable: keys still work
 
     def on_key(self, event):
         if not self.capture:
@@ -948,10 +956,28 @@ class Launcher(tk.Tk):
         if not name:
             self.capture_label.config(text=tr('{key} 是保留键，请换一个').format(key=event.keysym))
             return
+        return self.captured(name)
+
+    def captured(self, name):
+        button, append = self.capture
         current = [k for k in self.key_vars[button].get().split('|') if k]
         self.key_vars[button].set('|'.join(current + [name]) if append and name not in current else name)
         self.capture = None
+        self.capture_label.grab_release()
         self.capture_label.config(text='')
+        return 'break'
+
+    def on_mouse(self, event):
+        # Tk numbers the side buttons 4/5 on Windows (8/9 in Tk 9).
+        name = {1: 'Mouse Left', 2: 'Mouse Middle', 3: 'Mouse Right', 4: 'Mouse Back', 5: 'Mouse Forward',
+                8: 'Mouse Back', 9: 'Mouse Forward'}.get(event.num)
+        if self.capture and name:
+            return self.captured(name)
+        return 'break'
+
+    def on_wheel(self, event):
+        if self.capture and event.delta:
+            return self.captured('Wheel Up' if event.delta > 0 else 'Wheel Down')
         return 'break'
 
     def reset_keys(self):

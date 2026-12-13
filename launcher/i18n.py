@@ -233,10 +233,10 @@ EN = {
         'press on the controller opens the settings menu (with Quit game); Alt+F4 quits at once.',
     # ---- Keyboard page
     '恢复官方 PC 版键位': 'Restore official PC keys',
-    '点击按钮后按下新按键即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
+    '点击按钮后按下新按键（或鼠标键、滚轮）即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
     '默认值参考 KOEI TECMO 官方 PC 版（DW8XL Complete Edition）说明书的键盘设置。'
     'Insert、Alt、F11、F12 为保留键。':
-        'Click a button, then press the new key to replace it; Ctrl+click: add an alternative key '
+        'Click a button, then press the new key (or a mouse button, or turn the wheel) to replace it; Ctrl+click: add an alternative key '
         '(e.g. L|Return); right-click: clear. The defaults follow the keyboard settings in the manual of '
         'the official KOEI TECMO PC version (DW8XL Complete Edition). Insert, Alt, F11 and F12 are reserved.',
     '追加的备用键': 'alternative key',

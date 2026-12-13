@@ -477,7 +477,48 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
 }
-static ABI int32_t thread_yield(void) { sched_yield(); return 0; }
+/* DW8XL 1.04 (#34): the KTGLSysUsrTh job queues are double buffered (0xabd580). Each frame the
+ * main thread yields until the worker has emptied the current buffer, swaps buffers and wakes
+ * the worker only if the new one already holds jobs. A job added after that check sits in a
+ * buffer nobody woke the worker for, and the next frame the main thread yields forever while
+ * the worker sleeps (a freeze on loading screens). When the main thread has yielded there for a
+ * second on the same non-empty buffer and the worker sleeps on its flag, it is woken here, as
+ * the swap would have done. thread_yield_entry passes the queue (r14), the count it waits on
+ * (rbx) and the return address; the code is matched on its bytes. */
+int runtime_eventflag_set_if_waited(void *handle, uint64_t bits);
+ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret);
+ABI int32_t thread_yield_entry(void);
+__asm__(".text\n.globl thread_yield_entry\nthread_yield_entry:\n"
+        " mov %r14,%rdi\n mov %rbx,%rsi\n mov (%rsp),%rdx\n jmp thread_yield_spin\n");
+static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
+    static _Thread_local const uint32_t *spin_count;
+    static _Thread_local struct timespec spin_since;
+    static volatile long reported;
+    const unsigned char *buffers=*(const unsigned char *const *)(queue+0x18);
+    uint32_t index=*(const volatile uint32_t *)(buffers+4);
+    if (index>1 || count!=(const uint32_t *)(buffers+0x20+index*0x18) || !*(const volatile uint32_t *)count) {
+        spin_count=NULL;
+        return;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    if (spin_count!=count) { spin_count=count; spin_since=now; return; }
+    if ((now.tv_sec-spin_since.tv_sec)*1000+(now.tv_nsec-spin_since.tv_nsec)/1000000<1000) return;
+    spin_since=now;
+    const unsigned char *worker=*(const unsigned char *const *)(buffers+8);
+    int woke=runtime_eventflag_set_if_waited(*(void *const *)(worker+0x18),1);
+    if (__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<8)
+        printf("Runtime: job queue %p: the main thread waited 1 s for %u jobs (other buffer %u, busy %u); %s (#34)\n",
+               (const void *)queue,*count,*(const uint32_t *)(buffers+0x20+(index^1)*0x18),*(const uint32_t *)(queue+0x28),
+               woke ? "its worker was asleep, woke it" : "its worker is busy");
+}
+ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret) {
+    static const unsigned char wait_loop[5]={0x83,0x3b,0x00,0x75,0xf6};  /* cmpl $0,(%rbx); jne <yield> */
+    const unsigned char *image=runtime_image_base();
+    if (image && ret-(uintptr_t)image==0xabd5b5 && !memcmp((const void *)ret,wait_loop,5)) job_queue_spin(queue,count);
+    sched_yield();
+    return 0;
+}
 static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!find_thread(t)) return ERR(3);
     if (!prio) return ERR(22);
@@ -530,7 +571,7 @@ uintptr_t runtime_thread_resolve(const char *name) {
         {"FXPWHNk8Of0#libkernel",attr_get_param}, {"El+cQ20DynU#libkernel",attr_set_guard},
         {"6UgtwV+0zb4#libkernel",thread_create}, {"onNY9Byn-W8#libkernel",thread_join},
         {"4qGrR6eoP9Y#libkernel",thread_detach}, {"3kg7rT0NQIs#libkernel",thread_exit},
-        {"T72hz6ffq08#libkernel",thread_yield}, {"1tKyG7RlMJo#libkernel",thread_get_prio},
+        {"T72hz6ffq08#libkernel",thread_yield_entry}, {"1tKyG7RlMJo#libkernel",thread_get_prio},
         {"W0Hpm2X0uPE#libkernel",thread_set_prio}, {"bt3CTBKmGyI#libkernel",thread_set_affinity}, {"rcrVFJsQWRY#libkernel",thread_get_affinity},
         {"GBUY7ywdULE#libkernel",thread_rename}, {"3PtV6p3QNX4#libkernel",thread_equal},
         {"wtkt-teR1so#libkernel",posix_attr_init}, {"zHchY8ft5pk#libkernel",posix_attr_destroy},
