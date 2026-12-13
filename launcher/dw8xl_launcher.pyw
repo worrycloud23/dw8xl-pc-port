@@ -78,6 +78,7 @@ DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'use_update': F
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
                 'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'pad_speaker': '0', 'mouse_lock': '0',
+                'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
                 'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
@@ -99,7 +100,7 @@ DISPLAY_MODES = [('windowed', tr('窗口')), ('borderless', tr('无边框全屏'
 ANISOTROPY = ['0', '2', '4', '8', '16']
 # dw8xl.ini render_resolution: the wide sizes patches/DW8XL.xml supports (1080 lines; run.py).
 ASPECTS = [('native', tr('16:9（1920×1080）')), ('2560x1080', tr('21:9 超宽（2560×1080）')),
-           ('3840x1080', tr('32:9 超宽（3840×1080）'))]
+           ('3840x1080', tr('32:9 超宽（3840×1080）')), ('1920x1200', tr('16:10（1920×1200，测试中）'))]
 # dw8xl.ini output_res: the size the 3D scene and the HUD are drawn at and shown (the game itself keeps
 # its size; docs/RESOLUTION.md). Per aspect ratio (ASPECTS key), its native size first. Older launchers
 # stored 1920x1080 with the ultrawide sizes too: the runtime reads 1920x1080 as native for every aspect.
@@ -109,6 +110,7 @@ OUTPUT_RESOLUTIONS = {
     '2560x1080': [('2560x1080', tr('2560×1080（原生）')), ('3440x1440', tr('3440×1440（实验性）')),
                   ('5120x2160', tr('5120×2160（实验性）'))],
     '3840x1080': [('3840x1080', tr('3840×1080（原生）')), ('5120x1440', tr('5120×1440（实验性）'))],
+    '1920x1200': [('1920x1200', tr('1920×1200（原生）'))],
 }
 
 
@@ -443,6 +445,8 @@ class Launcher(tk.Tk):
             'vibration': tk.IntVar(value=int(ini['vibration'] or 100)),
             'pad_speaker': tk.IntVar(value=int(ini['pad_speaker'] or 0)),
             'mouse_lock': tk.BooleanVar(value=ini['mouse_lock'] == '1'),
+            'mouse_camera': tk.BooleanVar(value=ini['mouse_camera'] == '1'),
+            'mouse_aim_sensitivity': tk.IntVar(value=int(ini['mouse_aim_sensitivity'] or 100)),
             'glyph_style': tk.StringVar(value=dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1])),
             # A size the list has not got (set by hand) is shown as it is and kept.
             'aspect': tk.StringVar(value=dict(ASPECTS).get(ini['render_resolution'], ini['render_resolution'])),
@@ -750,7 +754,21 @@ class Launcher(tk.Tk):
         self.tip(speaker, tr('把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，'
                              '数值是音量；0 = 留在电脑音箱里。蓝牙连接的手柄不支持。'))
         self.row(page, 14, tr('鼠标'), ttk.Checkbutton(page, variable=self.v['mouse_lock'], text=tr('把鼠标锁在游戏窗口内')))
-        self.note(page, 15, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
+        camera = ttk.Checkbutton(page, variable=self.v['mouse_camera'], text=tr('移动鼠标转动视角'))
+        self.row(page, 15, '', camera)
+        self.tip(camera, tr('鼠标移动当作右摇杆（转动镜头），同时把鼠标锁在窗口内；暂停键或切到别的窗口会放开鼠标。'
+                            '游戏的镜头有最高转速，甩得太快会被限住。'))
+        speed = ttk.Frame(page)
+        ttk.Scale(speed, from_=10, to=200, variable=self.v['mouse_aim_sensitivity'], length=220).pack(side='left')
+        speed_text = ttk.Label(speed)
+        speed_text.pack(side='left', padx=6)
+
+        def show_speed(*_):
+            speed_text.configure(text=f"{int(self.v['mouse_aim_sensitivity'].get())}%")
+        self.v['mouse_aim_sensitivity'].trace_add('write', show_speed)
+        show_speed()
+        self.row(page, 16, tr('鼠标视角速度'), speed)
+        self.note(page, 17, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
 
     def page_build(self, page):
         ttk.Label(page, textvariable=self.v['status'], justify='left').grid(row=0, column=0, columnspan=3, sticky='w')
@@ -1263,6 +1281,8 @@ class Launcher(tk.Tk):
                    'show_fps': int(self.v['show_fps'].get()), 'vibration': int(self.v['vibration'].get()),
                    'pad_speaker': int(self.v['pad_speaker'].get()),
                    'mouse_lock': int(self.v['mouse_lock'].get()),
+                   'mouse_camera': int(self.v['mouse_camera'].get()),
+                   'mouse_aim_sensitivity': int(self.v['mouse_aim_sensitivity'].get()),
                    'glyph_style': {n: k for k, n in GLYPH_STYLES}.get(self.v['glyph_style'].get(), 'auto'),
                    'temporal_aa': temporal_aa,
                    'preset': {n: k for k, n in PRESETS}.get(self.v['preset'].get(), '0'),

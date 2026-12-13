@@ -330,6 +330,11 @@ void GameTab() {
                   "controller connected by USB. 0% keeps them on the PC's speakers.");
         CheckRow("Keep mouse in window", s.mouse_lock,
                  "While you play, the mouse stays in the game window; this menu and other windows get it back.");
+        CheckRow("Mouse turns the camera", s.mouse_camera,
+                 "Moving the mouse works the right stick (the camera). It keeps the mouse in the "
+                 "window; the pause key or another window lets it go.");
+        SliderRow("Mouse camera speed", s.mouse_aim_sensitivity, 10, 200, "%d%%",
+                  "How far the mouse moves for the same camera turn: higher turns faster.");
         ImGui::EndTable();
     }
 }

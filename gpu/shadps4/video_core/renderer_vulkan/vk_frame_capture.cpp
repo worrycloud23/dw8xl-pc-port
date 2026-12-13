@@ -440,3 +440,8 @@ void FrameCapture::Note(const char* text) {
 }
 
 } // namespace Vulkan
+
+// sanctuary: the game's flips so far, for the hang watch (src/probe.c).
+extern "C" unsigned long long sanctuarygpu_flips(void) {
+    return Vulkan::FrameCapture::Flips();
+}

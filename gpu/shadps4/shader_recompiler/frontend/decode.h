@@ -58,6 +58,11 @@ private:
     const u32* m_end{};
 };
 
+/// sanctuary (GitHub #32): words this thread decoded that were no instruction (guest memory that
+/// held no code then). Callers compare it before and after decoding to tell a parse that read
+/// such memory from a real one.
+u32& IllegalInstructionCount();
+
 class GcnDecodeContext {
 public:
     GcnInst decodeInstruction(GcnCodeSlice& code);
@@ -67,6 +72,7 @@ private:
     uint32_t getOpMapOffset(InstEncoding encoding);
     uint32_t mapEncodingOp(InstEncoding encoding, Opcode opcode);
     void updateInstructionMeta(InstEncoding encoding);
+    GcnInst substituteEndProgram(u32 token, const GcnCodeSlice& code);
     uint32_t getMimgModifier(Opcode opcode);
     void repairOperandType();
 

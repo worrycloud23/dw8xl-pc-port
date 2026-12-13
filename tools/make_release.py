@@ -94,6 +94,10 @@ def main():
     runtime.mkdir(parents=True)
     ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyw')
     shutil.copy2(ROOT / 'run.py', runtime / 'run.py')
+    # The release's version (its tag), the first line of every run.log (run.py).
+    version = subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=ROOT,
+                             capture_output=True, text=True).stdout.strip()
+    (runtime / 'VERSION').write_text((version or 'unknown') + '\n', encoding='utf-8')
     for folder in ('scripts', 'patches', 'launcher'):
         shutil.copytree(ROOT / folder, runtime / folder, ignore=ignore)
     if not args.no_runtime:

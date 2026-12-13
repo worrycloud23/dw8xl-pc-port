@@ -1,7 +1,7 @@
 # Frame sizes: guest, raster, output
 
-How the runtime decides what size each part of a frame is drawn at, for 16:9 and ultrawide
-(21:9, 32:9), at any output size. The arithmetic is in
+How the runtime decides what size each part of a frame is drawn at, for 16:9, ultrawide
+(21:9, 32:9) and 16:10 (beta), at any output size. The arithmetic is in
 `gpu/shadps4/video_core/renderer_vulkan/scene_resolution.h` (pure functions, tested by
 `tests/test_scene_geometry.cpp`); everything else reads its sizes from there instead of using
 1920 and 1080 itself.
@@ -11,7 +11,7 @@ How the runtime decides what size each part of a frame is drawn at, for 16:9 and
 | Size | What it is | Where it comes from |
 |---|---|---|
 | **Canvas** | The game's 2D coordinate space: viewports, HUD, menus. Always 1920x1080. | `SceneResolution::Canvas` |
-| **Guest frame** | The size the game allocates its scene targets at. 1920x1080, or W x 1080 with the ultrawide patch (2560 for 21:9, 3840 for 32:9). | `SANCTUARY_WIDE_VIEWPORT=1920:W` (run.py), `GuestFromEnvironment` |
+| **Guest frame** | The size the game allocates its scene targets at. 1920x1080, W x 1080 with the ultrawide patch (2560 for 21:9, 3840 for 32:9), or 1920x1200 with the 16:10 patch. | `SANCTUARY_WIDE_VIEWPORT=1920:W` / `SANCTUARY_TALL_VIEWPORT=1080:1200` (run.py), `GuestFromEnvironment` |
 | **Output** | The size the player chose (launcher / in-game menu, `output_res`). 1920x1080 means "native": the guest frame's own size. | `EffectiveOutput` |
 | **Raster** | The size the host actually draws the guest-size targets at (scene proxies). | `RasterSize(guest, output, preset)` |
 
@@ -99,10 +99,26 @@ the in-game change applies live). The launcher offers per aspect ratio:
 | 16:9 (`native`) | 1920x1080 (native), 2560x1440, 3840x2160 |
 | 21:9 (`2560x1080`) | 2560x1080 (native), 3440x1440, 5120x2160 |
 | 32:9 (`3840x1080`) | 3840x1080 (native), 5120x1440 |
+| 16:10 (`1920x1200`, beta) | 1920x1200 (native) |
 
 1920x1080 means native for every aspect ratio (older launchers stored it with the ultrawide
 sizes). A size of another aspect ratio works too: the raster keeps the guest's aspect ratio and
 the presenter adds bars.
+
+## 16:10 (beta)
+
+The resolution patch with `tall_height` also writes the 1080-line heights next to the widths:
+the scene targets are 1920x1200 and the cameras get the 16:10 aspect. The game keeps its 2D in
+the 1080 lines of the canvas but projects it with the patched 1200 (its HUD would hug the top),
+so the rasterizer (`TallViewport`, vk_rasterizer.cpp) places it:
+
+- Menus and other 2D: centered (60 lines above and below).
+- Battle HUD on the display (`Dw8SpriteSpan`: the vertical extent of each draw's vertices): a
+  draw entirely above the middle keeps to the top of the screen, one entirely below line 640
+  to the bottom, one between stays centered (an element is never split). Sprites projected from
+  the scene (health bars over officers) draw before the game clears depth for its HUD
+  (`DB_RENDER_CONTROL` 0) and stay where they are. `SANCTUARY_TALL_EDGES=0` centers the HUD too.
+- The loading panel (RGBA16F layers): the patched game lays it out in 1200 lines itself.
 
 ## Where the sizes are used
 

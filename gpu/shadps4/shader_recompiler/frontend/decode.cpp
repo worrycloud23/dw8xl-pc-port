@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include "common/assert.h"
 #include "core/libraries/kernel/process.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -108,11 +109,34 @@ bool IsVop3BEncoding(Opcode opcode) {
            opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32;
 }
 
+u32& IllegalInstructionCount() {
+    thread_local u32 count = 0;
+    return count;
+}
+
+GcnInst GcnDecodeContext::substituteEndProgram(u32 token, const GcnCodeSlice& code) {
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_ERROR(Render_Recompiler, "illegal shader instruction {:#x} before {}: treated as s_endpgm",
+                  token, fmt::ptr(code.position()));
+    }
+    ++IllegalInstructionCount();
+    static constexpr u32 EndProgram = 0xBF810000u; // s_endpgm
+    GcnCodeSlice substitute(&EndProgram, &EndProgram + 1);
+    return decodeInstruction(substitute);
+}
+
 GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
     const uint32_t token = code.at(0);
 
     InstEncoding encoding = GetInstructionEncoding(token);
-    ASSERT_MSG(encoding != InstEncoding::ILLEGAL, "illegal encoding: {:#x}", token);
+    if (encoding == InstEncoding::ILLEGAL) [[unlikely]] {
+        // sanctuary (GitHub #32): a shader or fetch shader read while its memory held no code
+        // (0xffffffff) ended the game mid-battle. The word stands for s_endpgm instead: that
+        // draw renders nothing (or without vertex inputs) and the game goes on.
+        code.readu32();
+        return substituteEndProgram(token, code);
+    }
     uint32_t encodingLen = getEncodingLength(encoding);
 
     // Clear the instruction
@@ -123,6 +147,15 @@ GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
         decodeInstruction32(encoding, code);
     } else {
         decodeInstruction64(encoding, code);
+    }
+
+    // sanctuary (GitHub #33): other words that hold no code decode to an opcode the format table
+    // does not have (SMRD opcode 1593 ended the game); they stand for s_endpgm as well.
+    if (const InstFormat format =
+            InstructionFormat(encoding, mapEncodingOp(encoding, m_instruction.opcode));
+        format.src_type == ScalarType::Undefined || format.dst_type == ScalarType::Undefined)
+        [[unlikely]] {
+        return substituteEndProgram(token, code);
     }
 
     // Update instruction meta info.

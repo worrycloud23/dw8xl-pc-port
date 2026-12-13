@@ -73,6 +73,8 @@ EN = {
     '3440×1440（实验性）': '3440×1440 (experimental)',
     '5120×2160（实验性）': '5120×2160 (experimental)',
     '3840×1080（原生）': '3840×1080 (native)',
+    '16:10（1920×1200，测试中）': '16:10 (1920×1200, beta)',
+    '1920×1200（原生）': '1920×1200 (native)',
     '5120×1440（实验性）': '5120×1440 (experimental)',
     '默认': 'Default',
     # ---- keyboard rows (PS4 button, action)
@@ -253,6 +255,13 @@ EN = {
     '关（在电脑上播放）': "Off (on the PC's speakers)",
     '鼠标': 'Mouse',
     '把鼠标锁在游戏窗口内': 'Keep the mouse inside the game window',
+    '移动鼠标转动视角': 'Mouse turns the camera',
+    '鼠标视角速度': 'Mouse camera speed',
+    '鼠标移动当作右摇杆（转动镜头），同时把鼠标锁在窗口内；暂停键或切到别的窗口会放开鼠标。'
+    '游戏的镜头有最高转速，甩得太快会被限住。':
+        'Moving the mouse works the right stick (the camera) and keeps the mouse in the window; the '
+        "pause key or another window lets it go. The game's camera has a top speed: a fast flick is "
+        'held to it.',
     '摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。':
         'The sticks, the D-pad and the analog triggers LT/RT (= L2 call horse / R2 map) stay as they are.',
     # ---- Build page

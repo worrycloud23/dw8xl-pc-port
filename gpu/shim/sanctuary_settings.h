@@ -122,6 +122,9 @@ struct Values {
     std::atomic<int> mouse_prompt_distance{48};
     /// Keep the mouse in the game window while the game has it (window.cpp). Live.
     std::atomic<bool> mouse_lock{false}; // DW8XL has no mouse input: leave the cursor free
+    /// Mouse movement turns the camera (the right stick, runtime_pad.c); locks the mouse like
+    /// mouse_lock. Sensitivity: mouse_aim_sensitivity. Live.
+    std::atomic<bool> mouse_camera{false};
     /// L2 aim with the mouse (runtime_pad.c): 0 relative (follows movement), 1 absolute. Live.
     std::atomic<int> mouse_aim_style{0};
     /// L2 aim sensitivity in percent, 10 to 200: lower needs more mouse for the same stick. Live.

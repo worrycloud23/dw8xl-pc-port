@@ -694,10 +694,46 @@ static void replay_sample(PadData *d) {
 enum { AIM_HOLD_US=40000, AIM_STEP_MIN_US=1000, AIM_STEP_MAX_US=50000, AIM_RADIUS_PX=200 };
 static const float AIM_FULL_PX_PER_MS=1.2f;
 static struct { uint64_t last, moved; int x, y; bool held; float offset_x, offset_y; } aim;
+/* The mouse camera (the menu's "Mouse turns the camera"), while the window has the mouse: the
+ * mouse's speed, smoothed over CAMERA_TAU_MS (mouse reports arrive in bursts with the window's
+ * event pumping, out of step with the game's pad reads), pushes the right stick: full tilt at
+ * AIM_FULL_PX_PER_MS times the sensitivity. Any movement starts past the game's dead zone
+ * (SANCTUARY_MOUSE_DEADZONE percent, default 18), so slow movements turn the camera slowly
+ * instead of not at all. Below a crawl the stick is left to the gamepad. */
+static const float CAMERA_TAU_MS=25.0f, CAMERA_STILL=0.01f;
+static struct { float vx, vy; } cam;
+static float camera_deadzone(void) {
+    static float zone=-1.0f;
+    if (zone<0) {
+        const char *value=getenv("SANCTUARY_MOUSE_DEADZONE");
+        const int percent=value && *value ? atoi(value) : 18;
+        zone=(percent<0 ? 0 : percent>60 ? 60 : percent)/100.0f;
+    }
+    return zone;
+}
+static void apply_mouse_camera(PadData *d, float dx, float dy, uint64_t step) {
+    step=step<AIM_STEP_MIN_US ? AIM_STEP_MIN_US : step>AIM_STEP_MAX_US ? AIM_STEP_MAX_US : step;
+    const float ms=(float)step/1000.0f;
+    const float k=1.0f-expf(-ms/CAMERA_TAU_MS);
+    cam.vx+=(dx/ms-cam.vx)*k; /* px per ms */
+    cam.vy+=(dy/ms-cam.vy)*k;
+    const float full=AIM_FULL_PX_PER_MS/(sanctuarygpu_mouse_aim_sensitivity()/100.0f);
+    float x=cam.vx/full, y=cam.vy/full;
+    const float length=sqrtf(x*x+y*y);
+    if (length<CAMERA_STILL) { cam.vx=cam.vy=0; return; }
+    const float zone=camera_deadzone();
+    const float tilt=length>1.0f ? 1.0f : zone+(1.0f-zone)*length;
+    x*=tilt/length; y*=tilt/length;
+    d->right_x=(uint8_t)(128+(int)lrintf(x>0 ? x*127 : x*128));
+    d->right_y=(uint8_t)(128+(int)lrintf(y>0 ? y*127 : y*128));
+}
 static void apply_mouse_aim(PadData *d) {
     const float dx=SDL_SetAtomicInt(&mouse_motion[0],0)/16.0f, dy=SDL_SetAtomicInt(&mouse_motion[1],0)/16.0f;
     uint64_t step=d->timestamp-aim.last;
     aim.last=d->timestamp;
+    const bool camera=sanctuarygpu_mouse_camera() && sanctuarygpu_mouse_held();
+    if (camera) { apply_mouse_camera(d,dx,dy,step); return; }
+    cam.vx=cam.vy=0;
     if (!(d->buttons & BTN_L2)) { aim.moved=0; aim.held=false; return; }
     if (!aim.held) { aim.held=true; aim.offset_x=aim.offset_y=0; }  /* a new press: the centre is here */
     const float sensitivity=sanctuarygpu_mouse_aim_sensitivity()/100.0f;
@@ -931,6 +967,7 @@ static const RuntimeExport exports[]={
     {"scePadSetMotionSensorState",pad_ok_handle_flag},
 };
 uintptr_t runtime_pad_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+size_t runtime_pad_reads(void) { return *(volatile size_t *)&reads; }
 void runtime_pad_report(void) { printf("Runtime: pad reads=%zu, gamepad=%s\n",reads,gamepad ? SDL_GetGamepadName(gamepad) : "none"); }
 
 /* probe --gamepad: runs before any game state exists, so it uses its own SDL gamepad and leaves

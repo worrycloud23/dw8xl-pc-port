@@ -224,7 +224,9 @@ def resolution_values(name):
     return {'render_width': str(width), 'render_height': str(height), 'render_aspect': repr(aspect),
             'camera_aspect': '0' if abs(width / height - 16 / 9) < 0.005 else '1',
             'small_fonts': '1' if height < 1080 else '0',
-            'big_heap': '1' if width * height > 1600 * 900 else '0'}
+            'big_heap': '1' if width * height > 1600 * 900 else '0',
+            # Taller than 16:9 (16:10, 4:3): the heights the widths-only patch left at 1080 as well.
+            'tall_height': '1' if width / height < 16 / 9 - 0.005 else '0'}
 
 
 def camera_distance(ini):

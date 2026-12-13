@@ -8,6 +8,9 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 typedef struct { int type; } GuestAttr;
 typedef struct {
     /* The game's own libc treats the handle as FreeBSD's struct pthread_mutex:
@@ -36,6 +39,23 @@ static int32_t orbis_error(int e) {
     default: fprintf(stderr, "STOP: unmapped host pthread error %d\n", e); exit(21);
     }
     return (int32_t)(UINT32_C(0x80020000) | code);
+}
+/* The game does not check what scePthreadMutexLock returns (KTGL's cloth queue goes straight on to
+ * its shared counters, eboot 1.04 0xabdfdd / 0xabe59d), so a lock that fails here leaves two threads
+ * in its critical section. The first failures go to the log with the guest caller, for bug reports. */
+static void mutex_report(const char *op, GuestMutex **mutex, int32_t e, void *caller) {
+    static volatile long reported;
+    if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) >= 16) return;
+    const int type = mutex && (uintptr_t)*mutex > 2 ? (int)((*mutex)->guest_flags & 0xff) : 0;
+    const uintptr_t at = (uintptr_t)caller, base = (uintptr_t)runtime_image_base();
+#ifdef _WIN32
+    const unsigned long thread = GetCurrentThreadId();
+#else
+    const unsigned long thread = (unsigned long)pthread_self();
+#endif
+    fprintf(stderr, "Mutex: %s failed with 0x%08x (type %d, thread %lu, handle %p) from %s0x%llx\n", op,
+            (unsigned)e, type, thread, mutex ? (void *)*mutex : NULL, at - base < 0x2000000u ? "guest " : "",
+            (unsigned long long)(at - base < 0x2000000u ? at - base : at));
 }
 static ABI int32_t attr_init(GuestAttr **out) {
     if (!out) return orbis_error(EINVAL);
@@ -91,27 +111,32 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
     pthread_mutex_unlock(&static_init);
     return e;
 }
-static ABI int32_t mutex_lock(GuestMutex **mutex) {
+static int32_t mutex_lock_at(GuestMutex **mutex, void *caller) {
     int32_t e = ensure_mutex(mutex);
-    if (e) return e;
-    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
+    if (!e) e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
     if (!e) ++locks;
+    else mutex_report("lock", mutex, e, caller);
     return e;
 }
-static ABI int32_t mutex_trylock(GuestMutex **mutex) {
+static ABI int32_t mutex_lock(GuestMutex **mutex) { return mutex_lock_at(mutex, __builtin_return_address(0)); }
+static int32_t mutex_trylock_at(GuestMutex **mutex, void *caller) {
     int32_t e = ensure_mutex(mutex);
-    if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+    if (!e) e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
     if (!e) ++locks;
+    else if (e != orbis_error(EBUSY)) mutex_report("trylock", mutex, e, caller);
     return e;
 }
-static ABI int32_t mutex_unlock(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
-    if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
-    int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
+static ABI int32_t mutex_trylock(GuestMutex **mutex) { return mutex_trylock_at(mutex, __builtin_return_address(0)); }
+static int32_t mutex_unlock_at(GuestMutex **mutex, void *caller) {
+    int32_t e;
+    if (!mutex || (uintptr_t)*mutex == 2) e = orbis_error(EINVAL);
+    else if ((uintptr_t)*mutex < 2) e = orbis_error(EPERM);
+    else e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (!e) ++unlocks;
+    else mutex_report("unlock", mutex, e, caller);
     return e;
 }
+static ABI int32_t mutex_unlock(GuestMutex **mutex) { return mutex_unlock_at(mutex, __builtin_return_address(0)); }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
@@ -212,9 +237,9 @@ static ABI int32_t posix_attr_type(GuestAttr **attr,int type) { return posix_res
 static ABI int32_t posix_attr_destroy(GuestAttr **attr) { return posix_result(attr_destroy(attr)); }
 static ABI int32_t posix_mutex_init(GuestMutex **out,GuestAttr **attr) { return posix_result(mutex_init(out,attr,NULL)); }
 static ABI int32_t posix_mutex_destroy(GuestMutex **m) { return posix_result(mutex_destroy(m)); }
-static ABI int32_t posix_mutex_lock(GuestMutex **m) { return posix_result(mutex_lock(m)); }
-static ABI int32_t posix_mutex_trylock(GuestMutex **m) { return posix_result(mutex_trylock(m)); }
-static ABI int32_t posix_mutex_unlock(GuestMutex **m) { return posix_result(mutex_unlock(m)); }
+static ABI int32_t posix_mutex_lock(GuestMutex **m) { return posix_result(mutex_lock_at(m, __builtin_return_address(0))); }
+static ABI int32_t posix_mutex_trylock(GuestMutex **m) { return posix_result(mutex_trylock_at(m, __builtin_return_address(0))); }
+static ABI int32_t posix_mutex_unlock(GuestMutex **m) { return posix_result(mutex_unlock_at(m, __builtin_return_address(0))); }
 static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
 static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
 static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix_result(cond_wait(c, m)); }

@@ -146,6 +146,40 @@ const WideViewportSizes& WideViewport() {
     return sizes;
 }
 
+/// The 16:10 patch's heights (run.py: SANCTUARY_TALL_VIEWPORT=1080:<height>): the game draws its
+/// scene into targets of the patched height but keeps its 2D (HUD, menus) in 1080 lines, which
+/// the rasterizer centers vertically like the ultrawide 2D. Both zero without the patch.
+const WideViewportSizes& TallViewport() {
+    static const WideViewportSizes sizes = [] {
+        const auto guest = SceneResolution::GuestFromEnvironment();
+        const auto canvas = SceneResolution::Canvas;
+        if (guest.height <= canvas.height) {
+            return WideViewportSizes{};
+        }
+        std::printf("Scene resolution: 2D centered in %u of %u lines\n", canvas.height,
+                    guest.height);
+        return WideViewportSizes{float(canvas.height), float(guest.height)};
+    }();
+    return sizes;
+}
+
+/// 16:10 battle HUD at the screen edges (SANCTUARY_TALL_EDGES=0: centered like the menus): each
+/// HUD draw entirely in the upper half of the 1080-line canvas keeps to the top of the screen,
+/// one entirely in the lower half to the bottom, one across the middle stays centered (as a
+/// whole: an element is never split).
+bool TallEdges() {
+    static const bool on = [] {
+        const char* value = std::getenv("SANCTUARY_TALL_EDGES");
+        const bool enabled = !(value && (value[0] == '0' || !std::strcmp(value, "off")));
+        if (TallViewport().from) {
+            std::printf("Scene resolution: battle HUD %s\n",
+                        enabled ? "at the top and bottom edges" : "centered");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
 /// magic_enum::enum_contains, from a table: it scans every enumerator (per texture per draw).
 bool IsKnownFormat(AmdGpu::DataFormat data_fmt, AmdGpu::NumberFormat num_fmt) {
     static const auto tables = [] {
@@ -1979,7 +2013,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // its buffer: nothing of it is drawn.
     stream_out_discard = xfb && !pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     CpuProfile::Mark(CpuProfile::Other);
+    tall_span_allowed = true;
     UpdateDynamicState(pipeline, is_indexed);
+    tall_span_allowed = false;
     CpuProfile::Mark(CpuProfile::DynamicState);
     stream_out_discard = false;
     SlowLaps::Start();
@@ -4749,9 +4785,59 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
+// sanctuary (DW8XL 16:10): the vertical extent of a HUD sprite draw (vertex shader
+// 0c2125dfca8dd184, positions in canvas pixels projected by a 2/width, -2/height constant):
+// the y of its position attribute (semantic 0, 32-bit floats) over the draw's vertices. Empty
+// when the layout differs or the memory cannot be read.
+std::optional<std::pair<float, float>> Rasterizer::Dw8SpriteSpan(
+    const GraphicsPipeline& pipeline, const Shader::Info& vs) const {
+    const auto& fetch = pipeline.GetFetchShader();
+    if (!fetch) return {};
+    const auto& regs = Regs();
+    const auto it = std::ranges::find_if(fetch->attributes,
+                                         [](const auto& a) { return a.semantic == 0; });
+    if (it == fetch->attributes.end() || it->num_elements < 2 ||
+        it->GetStepRate() != Shader::Gcn::VertexAttribute::InstanceIdType::None) {
+        return {};
+    }
+    const auto buffer = it->GetSharp(vs);
+    const auto dfmt = buffer.GetDataFmt();
+    if (!buffer.Valid() || buffer.GetNumberFmt() != AmdGpu::NumberFormat::Float ||
+        (dfmt != AmdGpu::DataFormat::Format32_32 && dfmt != AmdGpu::DataFormat::Format32_32_32 &&
+         dfmt != AmdGpu::DataFormat::Format32_32_32_32)) {
+        return {};
+    }
+    const u32 stride = buffer.GetStride();
+    const u32 count = regs.num_indices;
+    const u32 first = GetDrawOffsets(regs, vs, fetch).first;
+    if (stride < 8 || count == 0 || count > 4096 || u64(first) + count > buffer.num_records) {
+        return {};
+    }
+    const VAddr start = buffer.base_address + u64(first) * stride + it->inst_offset;
+    const u64 bytes = u64(count - 1) * stride + 8;
+    if (!memory->IsValidGpuMapping(start, 0) || memory->ClampRangeSize(start, bytes) != bytes) {
+        return {};
+    }
+    float low = std::numeric_limits<float>::max(), high = std::numeric_limits<float>::lowest();
+    for (u32 v = 0; v < count; ++v) {
+        float y;
+        std::memcpy(&y, reinterpret_cast<const u8*>(start + u64(v) * stride + 4), sizeof(y));
+        if (!std::isfinite(y)) return {};
+        low = std::min(low, y);
+        high = std::max(high, y);
+    }
+    return std::pair{low, high};
+}
+
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
     const auto* vs = pipeline ? pipeline->GetStages()[u32(Shader::SwStage::Vertex)] : nullptr;
     const auto* ps = pipeline ? pipeline->GetStages()[u32(Shader::SwStage::Fragment)] : nullptr;
+    tall_span.reset();
+    if (tall_span_allowed && vs &&
+        (vs->pgm_hash == 0x0c2125dfca8dd184ULL || vs->pgm_hash == 0x009c97dd15ecc4f3ULL) &&
+        !is_indexed && TallViewport().from && TallEdges()) {
+        tall_span = Dw8SpriteSpan(*pipeline, *vs);
+    }
     UpdateViewportScissorState(vs ? vs->pgm_hash : 0, ps ? ps->pgm_hash : 0);
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
@@ -4808,6 +4894,7 @@ constexpr float Dw8StageMapCenter = 0.4325f;
 
 void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
     const auto& regs = Regs();
+    bool tall_edge = false;
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
     };
@@ -4858,6 +4945,9 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
         s16 wide_shift = 0;
         float scissor_x_scale = 1.0f;
         const char* wide_case = "none"; // F11 capture note (ultrawide HUD placement)
+        s16 tall_shift = 0;
+        float scissor_y_scale = 1.0f;
+        const char* tall_case = "none"; // F11 capture note (16:10 HUD placement)
         const bool transformed_menu = vs_hash == Dw8MenuTransformVs;
         const bool ui_shader = vs_hash == Dw8SpriteVs || transformed_menu;
 
@@ -4895,6 +4985,14 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                 // In guest pixels; the window coordinates are already in target pixels
                 // (PushData xoffset/xscale times target_scale).
                 viewport.x = float(wide_shift) * target_scale[0];
+            }
+            // sanctuary (SANCTUARY_TALL_VIEWPORT): the same within the native height.
+            if (const auto& tall = TallViewport(); tall.from &&
+                (regs.screen_scissor.bottom_right_y <= s16(tall.from) || ui_shader) &&
+                regs.color_buffers[0].Height() >= u32(tall.to)) {
+                tall_shift = s16((tall.to - tall.from) / 2);
+                tall_case = "screen-centered";
+                viewport.y = float(tall_shift) * target_scale[1];
             }
             viewport.width = float(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB));
             viewport.height = float(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB));
@@ -4965,8 +5063,69 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                     wide_case = "world";
                 }
             }
-            const auto yoffset = vp_ctl.yoffset_enable ? vp.yoffset : 0.f;
-            const auto yscale = vp_ctl.yscale_enable ? vp.yscale : 1.f;
+            auto yoffset = vp_ctl.yoffset_enable ? vp.yoffset : 0.f;
+            auto yscale = vp_ctl.yscale_enable ? vp.yscale : 1.f;
+            // sanctuary (DW8XL 16:10, SANCTUARY_TALL_VIEWPORT=1080:<render height>): the vertical
+            // counterpart of the ultrawide placement above. Scene draws (screen scissor at the
+            // full height) are stretched to it; 2D draws keep their 1080 lines, centered (bars
+            // above and below, like the ultrawide pillarbox). The viewport's y scale may be
+            // negative (a flipped projection): compared by magnitude.
+            if (const auto& tall = TallViewport(); tall.from) {
+                const float height = std::abs(yscale) * 2.0f;
+                const bool native = std::abs(height - tall.from) < 0.5f;
+                const bool full = std::abs(height - tall.to) < 0.5f;
+                const bool depth_tested =
+                    regs.depth_buffer.DepthValid() && regs.depth_control.depth_enable &&
+                    regs.depth_control.depth_func == AmdGpu::CompareFunc::LessEqual;
+                const bool scene_frame = FrameCapture::Flips() - last_gbuffer_flip <= 3;
+                // At 16:10 the HUD shares the patched 1920x1200 viewport and projection with
+                // the sprites projected from the scene, and also tests depth: against a depth
+                // buffer the game clears for it, with depth compression off (DB_RENDER_CONTROL
+                // 0x60), while the scene's sprites draw before that clear (0x0).
+                const bool world = full && vs_hash == Dw8SpriteVs && depth_tested && scene_frame &&
+                                   !regs.depth_render_control.depth_compress_disable;
+                const bool sprite = ui_shader && !world;
+                const auto& target = regs.color_buffers[0];
+                const bool tall_target = target.Height() >= u32(tall.to);
+                const float k = tall.to / tall.from;
+                const bool fade = (native || full) && vs_hash == Dw8SpriteVs &&
+                                  ps_hash == 0x838da27fe94dd284ULL && regs.num_indices == 4 &&
+                                  regs.depth_control.depth_func == AmdGpu::CompareFunc::Always &&
+                                  regs.color_target_mask.GetMask(0) == 0xf &&
+                                  FrameCapture::IsDisplayBuffer(target.Address());
+                // The loading panel (RGBA16F layers the display pass copies over the whole
+                // screen): the patched game lays it out in the full height itself (its backdrop
+                // tiles cover lines 0..1280, the picture centered): drawn as it is. Stretched,
+                // its 256/512-line tiles showed seams; centered, it moved down twice.
+                const bool panel = (native || full) && sprite && tall_target &&
+                                   target.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
+                                   target.GetNumberFmt() == AmdGpu::NumberFormat::Float;
+                if (panel) {
+                    tall_case = "panel-native";
+                } else if (fade) {
+                    scissor_y_scale = k;
+                    tall_case = "fade-stretched";
+                    yscale *= k;
+                    yoffset *= k;
+                } else if (full && ((sprite && (transformed_menu || Dw8FitSprite(ps_hash))) ||
+                                    (!ui_shader && Dw8CenterCopy(vs_hash, ps_hash) &&
+                                     tall_target))) {
+                    yscale /= k;
+                    tall_case = "fit";
+                    if (transformed_menu || !ui_shader)
+                        tall_shift = s16((tall.to - tall.from) / 2);
+                } else if (native && !sprite && regs.screen_scissor.bottom_right_y >= tall.to) {
+                    yscale *= k;
+                    yoffset *= k;
+                    tall_case = "scene-stretched";
+                } else if ((native || (full && sprite)) && tall_target) {
+                    tall_shift = s16((tall.to - tall.from) / 2);
+                    yoffset += tall_shift;
+                    tall_case = "centered";
+                } else if (world) {
+                    tall_case = "world";
+                }
+            }
 
             // sanctuary: sub-pixel jitter of scene geometry for the temporal upscaler; the same
             // shift as jittering the projection.
@@ -4986,8 +5145,38 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
                                           viewport.x, viewport.width);
             FrameCapture::Note(line.c_str());
         }
+        if (FrameCapture::IsRecording() && TallViewport().from) {
+            // Which 16:10 placement each draw got.
+            const auto line = fmt::format("\n  vp{} vs {:016x} ps {:016x}: {} yscale {:.1f} yoffset "
+                                          "{:.1f} shift {} clip {} -> y {:.1f} h {:.1f}",
+                                          i, vs_hash, ps_hash, tall_case, vp.yscale, vp.yoffset,
+                                          tall_shift, regs.IsClipDisabled() ? "off" : "on",
+                                          viewport.y, viewport.height);
+            FrameCapture::Note(line.c_str());
+        }
 
+        // 16:10 edges: centered battle HUD on the display (the G-buffer drawn within the
+        // last flips: not menus over a paused battle, loading screens or the title), placed by
+        // the extent of its vertices (unknown: left centered).
+        if (tall_shift && i == 0 && tall_span && vs_hash == Dw8SpriteVs &&
+            FrameCapture::Flips() - last_gbuffer_flip <= 3 &&
+            FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+            tall_edge = true;
+        }
         auto vp_scsr = scsr;
+        // The scissor of canvas lines [from, to) moved down by `shift` (the 16:10 placement).
+        const auto tall_scissor = [&](int from, int to, int shift) {
+            auto band = vp_scsr;
+            const int top = std::clamp<int>(band.top_left_y, from, to);
+            const int bottom = std::clamp<int>(band.bottom_right_y, top, to);
+            band.top_left_y = s16(top + shift);
+            band.bottom_right_y = s16(bottom + shift);
+            return band;
+        };
+        if (tall_shift) {
+            // The same for the 16:10 placement, within the native height.
+            vp_scsr = tall_scissor(0, static_cast<int>(TallViewport().from), tall_shift);
+        }
         if (wide_shift) {
             // Centered menu and HUD draws may request a full-target scissor.
             // Intersect it with the native canvas before translating its edges.
@@ -4997,7 +5186,7 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
             vp_scsr.top_left_x = s16(left + wide_shift);
             vp_scsr.bottom_right_x = s16(right + wide_shift);
         }
-        if (regs.mode_control.vport_scissor_enable && !wide_shift) {
+        if (regs.mode_control.vport_scissor_enable && !wide_shift && !tall_shift) {
             vp_scsr.top_left_x =
                 std::max(vp_scsr.top_left_x, s16(regs.viewport_scissors[i].top_left_x));
             vp_scsr.top_left_y =
@@ -5007,23 +5196,40 @@ void Rasterizer::UpdateViewportScissorState(u64 vs_hash, u64 ps_hash) const {
             vp_scsr.bottom_right_y = std::min(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_y),
                                               regs.viewport_scissors[i].bottom_right_y);
         }
-        if (target_scale[0] != 1.0f || target_scale[1] != 1.0f || scissor_x_scale != 1.0f) {
-            const auto scale = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
-            const float sx = target_scale[0] * scissor_x_scale;
-            const s32 x0 = scale(vp_scsr.top_left_x, sx);
-            const s32 y0 = scale(vp_scsr.top_left_y, target_scale[1]);
-            const s32 x1 = scale(vp_scsr.top_left_x + s32(vp_scsr.GetWidth()), sx);
-            const s32 y1 = scale(vp_scsr.top_left_y + s32(vp_scsr.GetHeight()), target_scale[1]);
-            scissors.push_back({
-                .offset = {x0, y0},
-                .extent = {u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))},
-            });
-        } else {
-            scissors.push_back({
-                .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
-                .extent = {vp_scsr.GetWidth(), vp_scsr.GetHeight()},
-            });
+        const auto to_rect = [&](const AmdGpu::Scissor& s) -> vk::Rect2D {
+            if (target_scale[0] != 1.0f || target_scale[1] != 1.0f || scissor_x_scale != 1.0f ||
+                scissor_y_scale != 1.0f) {
+                const auto scale = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
+                const float sx = target_scale[0] * scissor_x_scale;
+                const float sy = target_scale[1] * scissor_y_scale;
+                const s32 x0 = scale(s.top_left_x, sx);
+                const s32 y0 = scale(s.top_left_y, sy);
+                const s32 x1 = scale(s.top_left_x + s32(s.GetWidth()), sx);
+                const s32 y1 = scale(s.top_left_y + s32(s.GetHeight()), sy);
+                return {.offset = {x0, y0},
+                        .extent = {u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))}};
+            }
+            return {.offset = {s.top_left_x, s.top_left_y},
+                    .extent = {s.GetWidth(), s.GetHeight()}};
+        };
+        if (tall_edge) {
+            // Top: entirely above the middle (the map reaches line 524). Bottom: entirely below
+            // line 640 (the portrait and gauges start near 716). Between, centered: the chain
+            // counter's number (lines 520..588) and its label (582..618) stay together.
+            const float middle = TallViewport().from / 2.0f;
+            const float bottom_from = middle + 100.0f;
+            const int shift = tall_span->second <= middle       ? 0
+                              : tall_span->first >= bottom_from ? tall_shift * 2
+                                                                : tall_shift;
+            viewports.back().y += float(shift - tall_shift) * target_scale[1];
+            vp_scsr = tall_scissor(0, static_cast<int>(TallViewport().from), shift);
+            if (FrameCapture::IsRecording()) {
+                FrameCapture::Note(fmt::format(" edge: lines {:.0f}..{:.0f} shift {}",
+                                               tall_span->first, tall_span->second, shift)
+                                       .c_str());
+            }
         }
+        scissors.push_back(to_rect(vp_scsr));
     }
 
     if (viewports.empty()) {

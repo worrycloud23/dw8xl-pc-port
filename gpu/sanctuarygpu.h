@@ -47,6 +47,8 @@ int sanctuarygpu_png_decode(const void *png, uint64_t size, void *out, uint64_t 
                        uint32_t *width, uint32_t *height);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int sanctuarygpu_overlay_captures_input(void);
+/* The game's flips (frames handed to VideoOut) so far: the hang watch in src/probe.c. */
+unsigned long long sanctuarygpu_flips(void);
 /* Controller vibration strength set in the menu, 0 (off) to 100 (the game's own). */
 int sanctuarygpu_vibration_percent(void);
 /* GitHub #26: controller speaker volume in percent; 0 keeps those sounds on the PC. */
@@ -64,8 +66,12 @@ int sanctuarygpu_mouse_prompt_distance(void);
 void sanctuarygpu_mouse_pause_key(void);
 /* L2 aim with the mouse, set in the menu: 0 relative (follows movement), 1 absolute. */
 int sanctuarygpu_mouse_aim_style(void);
-/* L2 aim sensitivity in percent (10 to 200), set in the menu. */
+/* L2 aim sensitivity in percent (10 to 200), set in the menu; also the mouse camera's. */
 int sanctuarygpu_mouse_aim_sensitivity(void);
+/* Mouse movement turns the camera (the right stick), set in the menu or the launcher. */
+int sanctuarygpu_mouse_camera(void);
+/* The game window has the mouse (locked, relative mode): gpu/shim/window.cpp. */
+int sanctuarygpu_mouse_held(void);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned sanctuarygpu_symbol_count(void);
 #ifdef __cplusplus

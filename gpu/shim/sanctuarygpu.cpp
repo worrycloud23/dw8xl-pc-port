@@ -396,6 +396,10 @@ extern "C" int sanctuarygpu_mouse_aim_style(void) {
     return SanctuarySettings::Get().mouse_aim_style.load(std::memory_order_relaxed);
 }
 
+extern "C" int sanctuarygpu_mouse_camera(void) {
+    return SanctuarySettings::Get().mouse_camera.load(std::memory_order_relaxed);
+}
+
 extern "C" int sanctuarygpu_mouse_aim_sensitivity(void) {
     return SanctuarySettings::Get().mouse_aim_sensitivity.load(std::memory_order_relaxed);
 }

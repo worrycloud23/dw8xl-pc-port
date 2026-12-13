@@ -268,6 +268,31 @@ static DWORD WINAPI start_watch_thread(LPVOID unused) {
     dump_threads();
     return 0;
 }
+/* A game that stops reading the pad or flipping frames for 10 s after its start (frozen picture
+ * and sound, #32; a loading screen that stops, #34, may go on reading the pad) puts the thread
+ * stacks in the log, for the bug report; the game goes on. The game reads the pad and flips every
+ * frame, menus and loading screens included. Again after both resume, at most 3 times. */
+static DWORD WINAPI hang_watch_thread(LPVOID unused) {
+    (void)unused;
+    while (!runtime_pad_opened) Sleep(1000);
+    size_t last=runtime_pad_reads();
+    unsigned long long last_flip=sanctuarygpu_flips();
+    for (unsigned still=0, reports=0; reports<3; Sleep(1000)) {
+        const size_t now=runtime_pad_reads();
+        const unsigned long long flip=sanctuarygpu_flips();
+        const int reading=now!=last, flipping=flip!=last_flip;
+        last=now; last_flip=flip;
+        if (reading && flipping) { still=0; continue; }
+        if (++still!=10) continue;
+        fprintf(stderr,"Hang: the game has not %s for 10 s (frozen?); thread stacks for the bug report:\n",
+                reading ? "shown a new frame" : flipping ? "read the pad" : "read the pad or shown a new frame");
+        dump_threads();
+        runtime_eventflag_dump(stderr);
+        runtime_report(); fflush(stdout); fflush(stderr);
+        ++reports;
+    }
+    return 0;
+}
 /* SANCTUARY_PROFILE=1: sample every thread's instruction pointer every 5 ms and print the hottest
  * addresses of each 5-second window (guest offsets, or host module+offset).
  * ponytail: suspends all threads per sample (slows the game a little); fine for finding hot loops. */
@@ -1174,6 +1199,7 @@ int main(int argc, char **argv) {
     watchdog_seconds = timeout_seconds;
     if (watchdog_seconds) CloseHandle(CreateThread(NULL,0,watchdog_thread,NULL,0,NULL));
     CloseHandle(CreateThread(NULL,0,start_watch_thread,NULL,0,NULL));
+    CloseHandle(CreateThread(NULL,0,hang_watch_thread,NULL,0,NULL));
     { const char *dump_file=getenv("SANCTUARY_DUMP_FILE");
       /* Default: <data dir>/user/dump.request, so F10 (sanctuary_overlay.cpp) works from any launcher. */
       static char default_dump[MAX_PATH+64];

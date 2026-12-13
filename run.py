@@ -117,6 +117,22 @@ def find_executable(name):
     return None
 
 
+def port_version():
+    """The release's tag (Runtime/VERSION, written by tools/make_release.py); from git in a
+    source checkout."""
+    try:
+        return (PORT / 'VERSION').read_text(encoding='utf-8').strip() or 'unknown'
+    except OSError:
+        pass
+    try:
+        described = subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=PORT,
+                                   capture_output=True, text=True, timeout=5,
+                                   creationflags=no_console()).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        described = ''
+    return f'{described} (source)' if described else 'unknown (source)'
+
+
 def main():
     args = sys.argv[1:]
     if len(args) >= 2 and args[0] == '--after':
@@ -124,6 +140,7 @@ def main():
         args = args[2:]
     # As run.sh: relative paths (SANCTUARY_GAME_DIR, SANCTUARY_DATA_DIR, fsr4_shaders/) are from the port.
     os.chdir(PORT)
+    print(f'DW8XL PC Port {port_version()}', flush=True)
     env = os.environ
     caller_env = set(os.environ)  # what the caller set, before dw8xl.ini and profiles add theirs
     data = Path(env.get('SANCTUARY_DATA_DIR', PORT))
@@ -384,7 +401,7 @@ def main():
             # DW8XL (patches/DW8XL.xml): wider sizes of 1080 lines only (21:9, 32:9). The GPU stretches
             # the game's 16:9 scene viewports to them and centers its 16:9 HUD and menus
             # (SANCTUARY_WIDE_VIEWPORT, below); other sizes are not supported.
-            dw8_wide = None
+            dw8_wide = dw8_tall = None
             dw8 = profile[3].startswith('Dynasty Warriors 8')
             if dw8:
                 # The in-game menu offers 2560x1080 (game_profiles) and 32:9 too.
@@ -394,6 +411,10 @@ def main():
                 size = graphics_options.resolution_size(graphics['render_resolution'])
                 if size and size[1] == 1080 and size[0] > 1920:
                     dw8_wide = size[0]
+                elif size == (1920, 1200):
+                    # 16:10 (beta): the patch also writes the heights (tall_height); the 2D stays
+                    # in 1080 lines, centered (SANCTUARY_TALL_VIEWPORT, below).
+                    dw8_tall = size[1]
                 else:
                     names = [n for n in names if not n.startswith(graphics_options.RESOLUTION_PREFIX)]
             # DW8XL: dw8xl.ini camera_distance (launcher Display page) pulls the battle camera back.
@@ -435,6 +456,8 @@ def main():
             applied = [chosen_as.get(n, n) for n in status.get('applied', [])]
             if dw8_wide and graphics_options.RESOLUTION_PATCH in status.get('applied', []):
                 env.setdefault('SANCTUARY_WIDE_VIEWPORT', f'1920:{dw8_wide}')
+            if dw8_tall and graphics_options.RESOLUTION_PATCH in status.get('applied', []):
+                env.setdefault('SANCTUARY_TALL_VIEWPORT', f'1080:{dw8_tall}')
             engine_fps = graphics_options.applied_engine_fps(applied)
             for key, value in (('SANCTUARY_DMEM_MB', dmem), ('SANCTUARY_VBLANK_HZ', vblank)):
                 if value and key not in env:

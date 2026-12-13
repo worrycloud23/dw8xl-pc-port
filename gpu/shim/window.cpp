@@ -15,6 +15,11 @@ namespace Frontend {
 
 // sanctuary: set by the pause key (any thread), cleared by it or a click in the window.
 static std::atomic<bool> mouse_paused{false};
+// sanctuary: the window has the mouse (relative mode), for the mouse camera (runtime_pad.c).
+static std::atomic<bool> mouse_held{false};
+extern "C" int sanctuarygpu_mouse_held(void) {
+    return mouse_held.load(std::memory_order_relaxed);
+}
 
 void ToggleMousePause() {
     mouse_paused.store(!mouse_paused.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -255,11 +260,14 @@ bool WindowSDL::PollEvents() {
     // another window or the game's pause menu (the pause key) get it back. Taken back, it starts
     // at the window's centre; let go by the pause key, the system cursor shows.
     const bool paused = mouse_paused.load(std::memory_order_relaxed);
-    const bool lock = SanctuarySettings::Get().mouse_lock.load(std::memory_order_relaxed) && !text_active && !paused &&
+    const auto& settings = SanctuarySettings::Get();
+    const bool lock = (settings.mouse_lock.load(std::memory_order_relaxed) ||
+                       settings.mouse_camera.load(std::memory_order_relaxed)) && !text_active && !paused &&
                       !SanctuaryOverlay::CapturesInput() && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
     if (lock != mouse_locked) {
         if (lock) SDL_WarpMouseInWindow(window, width / 2.0f, height / 2.0f);
         if (SDL_SetWindowRelativeMouseMode(window, lock)) mouse_locked = lock;
+        mouse_held.store(mouse_locked, std::memory_order_relaxed);
     }
     // Not locked: the system cursor shows over the window, and hides after 3 s without moving;
     // over the in-game menu / save list it always shows.

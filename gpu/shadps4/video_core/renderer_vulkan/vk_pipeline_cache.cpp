@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <unordered_map>
 #include <mutex>
 #include <ranges>
 #include <string>
@@ -19,6 +21,7 @@
 #include "common/path_util.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
@@ -605,6 +608,8 @@ struct CompileTimer {
 };
 } // namespace
 
+static constexpr const char* IllegalShaderCode = "shader memory held no code";
+
 bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage,
                                  const Shader::ShaderParams& params,
                                  Shader::RuntimeInfo runtime_info,
@@ -647,8 +652,13 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         // emulation adds an input): built from the changed one, no lookup ever matched it and
         // every draw compiled the shader again (unbounded permutations, memory and frame time).
         const Shader::RuntimeInfo key_runtime = build->runtime;
+        const u32 illegal_before = Shader::Gcn::IllegalInstructionCount();
         build->ir.emplace(Shader::TranslateProgram(build->code, *build->pools, build->info,
                                                    build->runtime, profile));
+        if (Shader::Gcn::IllegalInstructionCount() != illegal_before) {
+            Shader::Gcn::IllegalInstructionCount() = illegal_before;
+            throw std::runtime_error(IllegalShaderCode);
+        }
         build->spec = Shader::StageSpecialization(build->info, key_runtime, profile, binding);
         build->fetch.Capture(build->info);
         return true;
@@ -660,6 +670,22 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         capture_job.Wait();
     }
     if (!capture_job.Poll()) {
+        // sanctuary (GitHub #32): the shader's memory held no code when it was read (the game
+        // rewrites shaders in its pools). That draw is skipped and the shader read again on the
+        // next one, instead of caching a cut-off program for good; given up on after many tries.
+        if (capture_job.Error() == IllegalShaderCode) {
+            static std::mutex retries_mutex;
+            static std::unordered_map<u64, u32> retries;
+            static u32 reported = 0;
+            std::unique_lock retries_lock{retries_mutex};
+            if (++retries[params.hash] <= 600) {
+                if (reported++ < 8) {
+                    LOG_WARNING(Render_Vulkan, "sanctuary: shader {:#x} read while its memory held no "
+                                "code; draw skipped, read again next time", params.hash);
+                }
+                return false;
+            }
+        }
         if (initial) {
             program.compilation_failed = true;
         } else {

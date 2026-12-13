@@ -394,6 +394,12 @@ private:
     float Dw8DepthScale();
     float Dw8DepthOffset();
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
+    /// sanctuary (DW8XL 16:10 HUD at the edges, UpdateViewportScissorState): the canvas lines a
+    /// HUD sprite draw covers (Dw8SpriteSpan), read for direct draws (`tall_span_allowed`).
+    mutable bool tall_span_allowed = false;
+    mutable std::optional<std::pair<float, float>> tall_span;
+    std::optional<std::pair<float, float>> Dw8SpriteSpan(const GraphicsPipeline& pipeline,
+                                                         const Shader::Info& vs) const;
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     const bool host_markers_enabled;
     const bool guest_markers_enabled;

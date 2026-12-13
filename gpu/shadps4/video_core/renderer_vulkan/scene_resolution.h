@@ -38,7 +38,23 @@ inline Size ParseWide(const char* value, bool* rejected = nullptr) {
     return Canvas;
 }
 
-/// The guest frame size of this session (SANCTUARY_WIDE_VIEWPORT, read once).
+/// The DW8XL 16:10 patch (run.py: SANCTUARY_TALL_VIEWPORT=1080:<height>): scene targets
+/// 1920 x <height>, the 2D kept in 1080 lines (centered by the rasterizer). The canvas without it.
+inline Size ParseTall(const char* value, bool* rejected = nullptr) {
+    if (rejected) *rejected = false;
+    if (!value || !*value) return Canvas;
+    unsigned from = 0, to = 0;
+    char extra = 0;
+    if (std::sscanf(value, "%u:%u%c", &from, &to, &extra) == 2 && from == Canvas.height &&
+        to > from && to <= 8192) {
+        return {Canvas.width, to};
+    }
+    if (rejected) *rejected = true;
+    return Canvas;
+}
+
+/// The guest frame size of this session (SANCTUARY_WIDE_VIEWPORT or SANCTUARY_TALL_VIEWPORT,
+/// read once).
 inline Size GuestFromEnvironment() {
     static const Size guest = [] {
         const char* value = std::getenv("SANCTUARY_WIDE_VIEWPORT");
@@ -48,7 +64,16 @@ inline Size GuestFromEnvironment() {
             std::printf("Scene resolution: SANCTUARY_WIDE_VIEWPORT=%s ignored (expected "
                         "1920:<width> with a width of 1921..8192)\n", value);
         }
-        return size;
+        if (size != Canvas) {
+            return size;
+        }
+        const char* tall = std::getenv("SANCTUARY_TALL_VIEWPORT");
+        const Size tall_size = ParseTall(tall, &rejected);
+        if (rejected) {
+            std::printf("Scene resolution: SANCTUARY_TALL_VIEWPORT=%s ignored (expected "
+                        "1080:<height> with a height of 1081..8192)\n", tall);
+        }
+        return tall_size;
     }();
     return guest;
 }
