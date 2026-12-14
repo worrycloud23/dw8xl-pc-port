@@ -490,9 +490,11 @@ ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count,
 ABI int32_t thread_yield_entry(void);
 __asm__(".text\n.globl thread_yield_entry\nthread_yield_entry:\n"
         " mov %r14,%rdi\n mov %rbx,%rsi\n mov (%rsp),%rdx\n jmp thread_yield_spin\n");
+const char *runtime_eventflag_name(void *handle);
 static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
     static _Thread_local const uint32_t *spin_count;
     static _Thread_local struct timespec spin_since;
+    static _Thread_local unsigned spin_seconds;
     static volatile long reported;
     const unsigned char *buffers=*(const unsigned char *const *)(queue+0x18);
     uint32_t index=*(const volatile uint32_t *)(buffers+4);
@@ -502,15 +504,21 @@ static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
     }
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC,&now);
-    if (spin_count!=count) { spin_count=count; spin_since=now; return; }
+    if (spin_count!=count) { spin_count=count; spin_since=now; spin_seconds=0; return; }
     if ((now.tv_sec-spin_since.tv_sec)*1000+(now.tv_nsec-spin_since.tv_nsec)/1000000<1000) return;
     spin_since=now;
+    ++spin_seconds;
     const unsigned char *worker=*(const unsigned char *const *)(buffers+8);
-    int woke=runtime_eventflag_set_if_waited(*(void *const *)(worker+0x18),1);
-    if (__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<8)
-        printf("Runtime: job queue %p: the main thread waited 1 s for %u jobs (other buffer %u, busy %u); %s (#34)\n",
-               (const void *)queue,*count,*(const uint32_t *)(buffers+0x20+(index^1)*0x18),*(const uint32_t *)(queue+0x28),
-               woke ? "its worker was asleep, woke it" : "its worker is busy");
+    void *flag=*(void *const *)(worker+0x18);
+    const int state=runtime_eventflag_set_if_waited(flag,1);
+    /* The first second of every wait, then every 10 s of a long one (a freeze, #34). */
+    if ((spin_seconds==1 || spin_seconds%10==0) && __atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<60)
+        printf("Runtime: job queue %p: the main thread waited %u s for %u jobs (other buffer %u, busy %u); "
+               "worker %p flag %p '%s': %s (#34)\n",
+               (const void *)queue,spin_seconds,*count,*(const uint32_t *)(buffers+0x20+(index^1)*0x18),
+               *(const uint32_t *)(queue+0x28),(const void *)worker,flag,state<0 ? "?" : runtime_eventflag_name(flag),
+               state==1 ? "it was asleep, woke it" : state==2 ? "already set, the worker is running"
+               : state==0 ? "nobody waits on it, the worker is busy" : "not a live event flag");
 }
 ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret) {
     static const unsigned char wait_loop[5]={0x83,0x3b,0x00,0x75,0xf6};  /* cmpl $0,(%rbx); jne <yield> */

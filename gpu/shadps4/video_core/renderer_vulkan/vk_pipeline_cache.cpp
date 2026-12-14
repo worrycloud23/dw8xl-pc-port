@@ -538,7 +538,8 @@ void TraceSkippedGeometry(const AmdGpu::Regs& regs) {
     for (u32 i = 0; i < 3; ++i) {
         const auto* pgm = regs.ProgramForStage(stages[i]);
         if (pgm && pgm->Address<u32*>()) {
-            hashes[i] = AmdGpu::GetParams(*pgm).hash;
+            const auto found = AmdGpu::TryGetParams(*pgm);
+            hashes[i] = found ? found->hash : 0;
         }
     }
     const u64 key = hashes[0] ^ (hashes[1] * 31) ^ (hashes[2] * 1009) ^
@@ -609,6 +610,15 @@ struct CompileTimer {
 } // namespace
 
 static constexpr const char* IllegalShaderCode = "shader memory held no code";
+// sanctuary (GitHub #33): a program address whose memory holds no shader (TryGetParams); the
+// draw or dispatch is skipped. The first few go to the log.
+static void ReportMissingShader(const void* address) {
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_WARNING(Render_Vulkan, "sanctuary: no shader at {} (memory rewritten); draw skipped",
+                    address);
+    }
+}
 
 bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage,
                                  const Shader::ShaderParams& params,
@@ -899,7 +909,11 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         if (!pgm || !pgm->Address<u32*>()) {
             return nullptr;
         }
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto found = AmdGpu::TryGetParams(*pgm);
+        if (!found) {
+            return nullptr; // the regular path skips the draw and reports it
+        }
+        const auto& params = *found;
         if (params.hash != stage.hash) {
             ++g_prep_stage;
             return nullptr;
@@ -1304,7 +1318,14 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto found = AmdGpu::TryGetParams(*pgm);
+        if (!found) {
+            ReportMissingShader(pgm->Address<const void*>());
+            key.stage_hashes[stage_out_idx] = 0;
+            sel.infos[stage_out_idx] = nullptr;
+            return false;
+        }
+        const auto& params = *found;
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) = [&] {
@@ -1428,7 +1449,12 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    const auto cs_found = AmdGpu::TryGetParams(cs_pgm);
+    if (!cs_found) {
+        ReportMissingShader(cs_pgm.Address<const void*>());
+        return false;
+    }
+    const auto& cs_params = *cs_found;
     // sanctuary: a compute shader of hundreds of KB (DW8XL's Shu stages dispatch one of 732 KB,
     // with long jumps across it) becomes ~10 MB of SPIR-V; the driver then compiles it for many
     // minutes while using over 13 GB, and the game looks hung. Such dispatches are skipped.

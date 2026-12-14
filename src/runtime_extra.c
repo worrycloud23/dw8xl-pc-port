@@ -105,15 +105,22 @@ static ABI int32_t ef_set(EventFlag *handle, uint64_t bits) {
     return 0;
 }
 /* Sets bits only when a thread is queued on the flag and none of them is set: wakes a sleeping
- * worker the game forgot to wake (runtime_thread.c, #34), never one that is busy. 1 if it did. */
+ * worker the game forgot to wake (runtime_thread.c, #34), never one that is busy. Returns 1 when
+ * it woke one; 0 nobody waits; 2 the bits are already set; -1 not a live flag (deleted). */
 int runtime_eventflag_set_if_waited(void *handle, uint64_t bits) {
-    EventFlag *f=flag(handle);
-    if (!f) return 0;
+    EventFlag *f=handle;
+    if (!f || f->magic!=EF_MAGIC) return -1;
+    if (f->deleted) return -1;
     pthread_mutex_lock(&f->lock);
-    int waited=f->queue && !(f->bits & bits);
+    const int state=!f->queue ? 0 : (f->bits & bits) ? 2 : 1;
     pthread_mutex_unlock(&f->lock);
     /* Only a set releases a queued waiter, so it is still queued here (or someone else set it). */
-    return waited && ef_set(f,bits)==0;
+    return state==1 ? (ef_set(f,bits)==0) : state;
+}
+/* The flag's name, for the log. */
+const char *runtime_eventflag_name(void *handle) {
+    EventFlag *f=handle;
+    return f && f->magic==EF_MAGIC ? f->name : "?";
 }
 static ABI int32_t ef_clear(EventFlag *handle, uint64_t bits) {
     EventFlag *f=flag(handle);
