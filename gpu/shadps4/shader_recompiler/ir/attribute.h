@@ -95,6 +95,9 @@ enum class Attribute : u64 {
     BaseVertex = 98,
     BaseInstance = 99,
     IsHelperInvocation = 100,
+    // sanctuary (GitHub #19): unscaled raster pixel coordinate of FragCoord (x/y), used for
+    // per-pixel dither/parity maths that must not follow the guest-coordinate scaling.
+    FragCoordRaw = 101,
     Max,
 };
 
