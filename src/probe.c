@@ -235,6 +235,51 @@ static void dump_threads(void) {
     CloseHandle(snap);
     fflush(stderr);
 }
+/* After a hang report: where the threads that run game code are, 30 times over 3 s. A thread
+ * that stays in one small range of game code is looping (#32: a collision worker in 0xd7b4bc);
+ * one that moves around is working. */
+static void sample_guest_threads(void) {
+    enum { THREADS=512, SAMPLES=30 };
+    static struct { DWORD id; HANDLE thread; uint32_t rip[SAMPLES]; unsigned n; } t[THREADS];
+    unsigned count=0;
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    THREADENTRY32 entry={.dwSize=sizeof(entry)};
+    const DWORD pid=GetCurrentProcessId(), self=GetCurrentThreadId();
+    for (BOOL ok=Thread32First(snap,&entry); ok && count<THREADS; ok=Thread32Next(snap,&entry)) {
+        if (entry.th32OwnerProcessID!=pid || entry.th32ThreadID==self) continue;
+        HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ThreadID);
+        if (!thread) continue;
+        t[count].id=entry.th32ThreadID; t[count].thread=thread; t[count].n=0; ++count;
+    }
+    CloseHandle(snap);
+    for (unsigned sample=0; sample<SAMPLES; ++sample, Sleep(100))
+        for (unsigned i=0;i<count;++i) {
+            CONTEXT c={.ContextFlags=CONTEXT_CONTROL};
+            BOOL have=FALSE;
+            if (SuspendThread(t[i].thread)!=(DWORD)-1) { have=GetThreadContext(t[i].thread,&c); ResumeThread(t[i].thread); }
+            if (have && (uintptr_t)c.Rip-(uintptr_t)image<image_size) t[i].rip[t[i].n++]=(uint32_t)((uintptr_t)c.Rip-(uintptr_t)image);
+        }
+    fprintf(stderr,"Hang: threads in game code, %d samples over 3 s:\n",SAMPLES);
+    for (unsigned i=0;i<count;++i) {
+        if (t[i].n) {
+            uint32_t low=t[i].rip[0], high=low, most=low;
+            unsigned best=0;
+            for (unsigned a=0;a<t[i].n;++a) {
+                unsigned same=0;
+                for (unsigned b=0;b<t[i].n;++b) same+=t[i].rip[b]==t[i].rip[a];
+                if (same>best) { best=same; most=t[i].rip[a]; }
+                if (t[i].rip[a]<low) low=t[i].rip[a];
+                if (t[i].rip[a]>high) high=t[i].rip[a];
+            }
+            char name[64];
+            thread_name(t[i].thread,name,sizeof(name));
+            fprintf(stderr,"  thread %lu '%s': %u/%d in game code, 0x%x..0x%x, most at 0x%x (%u)\n",
+                    t[i].id,name,t[i].n,SAMPLES,low,high,most,best);
+        }
+        CloseHandle(t[i].thread);
+    }
+    fflush(stderr);
+}
 static DWORD WINAPI watchdog_thread(LPVOID unused) {
     (void)unused;
     Sleep(watchdog_seconds*1000u);
@@ -254,6 +299,7 @@ static DWORD WINAPI dump_request_thread(LPVOID path) {
         dump_sound_streams();
         runtime_ngs2_dump(stderr);
         runtime_report(); fflush(stdout);
+        sample_guest_threads();
         DeleteFileA((const char *)path);
     }
     return 0;
@@ -289,6 +335,7 @@ static DWORD WINAPI hang_watch_thread(LPVOID unused) {
         dump_threads();
         runtime_eventflag_dump(stderr);
         runtime_report(); fflush(stdout); fflush(stderr);
+        sample_guest_threads();
         ++reports;
     }
     return 0;
@@ -514,6 +561,28 @@ static void win_trace_install(void) {
     }
     printf("Call trace: %u functions\n",win_trace_count);
 }
+/* SANCTUARY_SKIP_CALLS=0x61af00,... (development): guest functions that start with push %rbp
+ * return 0 at once (xor %eax,%eax; ret over their first 3 bytes), to see what they change. */
+static void win_skip_install(void) {
+    const char *list=getenv("SANCTUARY_SKIP_CALLS");
+    while (list && *list) {
+        char *end;
+        uint64_t offset=strtoull(list,&end,16);
+        if (end==list) break;
+        if (offset+3<=image_size && image[offset]==0x55) {
+            static const unsigned char ret0[3]={0x31,0xc0,0xc3};
+            DWORD old;
+            VirtualProtect(image+offset,3,PAGE_EXECUTE_READWRITE,&old);
+            memcpy(image+offset,ret0,3);
+            VirtualProtect(image+offset,3,old,&old);
+            FlushInstructionCache(GetCurrentProcess(),image+offset,3);
+            printf("Skipped calls: 0x%" PRIx64 " returns 0 at once\n",offset);
+        } else {
+            printf("Skipped calls: 0x%" PRIx64 " does not start with push %%rbp, left alone\n",offset);
+        }
+        list=*end ? end+1 : end;
+    }
+}
 static uint64_t win_trace_guest(uint64_t address) {
     return address-(uintptr_t)image<image_size ? address-(uintptr_t)image : address;
 }
@@ -552,6 +621,46 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
     for (int i=0;i<16;++i) { if (to_context) *g[i]=regs->gpr[i]; else regs->gpr[i]=*g[i]; }
     if (to_context) c->EFlags=(DWORD)regs->rflags; else regs->rflags=c->EFlags;
 }
+/* DW8XL 1.04 (#33, Lu Bu stages): the officer effect update 0x5b7f40 (worker thread) looks up its
+ * officer's army in the 200-entry officer table at base+0xa5f20 without checking the officer
+ * number. An effect still running for "no officer" (200, the number free slots get) reads past the
+ * end of the table, where the next object's constructor wrote -1s (docs/RE/10-issue33-army.md); the
+ * army -1 then indexes the army table at -1 * 0x290, in unmapped memory. Each of the three lookups
+ * only chooses between the two army colours of an effect (0x40 when the value is 0), and the effect
+ * manager looks officers up by number, so the value reads as 0 and the game goes on. Matched on the
+ * instruction bytes. */
+static int guest_bad_index_read(CONTEXT *c) {
+    static const unsigned char imul[7]={0x48,0x69,0xc9,0x90,0x02,0x00,0x00};      /* imul $0x290,%rcx,%rcx */
+    static const unsigned char load[7]={0x8b,0x84,0x08,0xa4,0x00,0x00,0x00};      /* mov 0xa4(%rax,%rcx),%eax */
+    static const unsigned char test[8]={0x83,0xbc,0x08,0xa4,0x00,0x00,0x00,0x00}; /* cmpl $0,0xa4(%rax,%rcx) */
+    static volatile LONG reported;
+    uintptr_t rip=(uintptr_t)c->Rip, offset=rip-(uintptr_t)image;
+    int is_load=offset==0x5b8d93, is_test=offset==0x5b8e39 || offset==0x5b8e88;
+    if (!image || !(is_load || is_test) || (c->Rcx>>32)==0 || memcmp((const void *)(rip-7),imul,7)) return 0;
+    if (is_load ? memcmp((const void *)rip,load,7) : memcmp((const void *)rip,test,8)) return 0;
+    if (InterlockedIncrement(&reported)<=3) {
+        /* For the cause: the officer (unit number at rbp-0x188) and its record in the 200-entry
+         * officer table at base+0xa5f20 (+4 is the army, 0 or 1 in battle; 2 and +8=600 when free). */
+        unsigned unit=*(const unsigned *)(uintptr_t)(c->Rbp-0x188);
+        printf("Runtime: game read entry -1 of a table at guest offset 0x%" PRIxPTR ", read as 0 (#33); officer %u",offset,unit);
+        if (unit>=200) printf(" (past the end of the officer table)");
+        else {
+            const unsigned *e=(const unsigned *)(uintptr_t)(c->Rax+0xa5f20+(DWORD64)unit*0x30);
+            printf(", record");
+            for (int i=0;i<12;++i) printf(" %08x",e[i]);
+        }
+        printf("\n");
+        fflush(stdout);
+    }
+    if (is_load) {
+        c->Rax=0;
+        c->Rip+=7;
+    } else {
+        c->EFlags=(c->EFlags&~(DWORD)0x8d5)|0x44;  /* the result of comparing 0 with 0: ZF and PF */
+        c->Rip+=8;
+    }
+    return 1;
+}
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
@@ -586,6 +695,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             c->Rip=(DWORD64)(uintptr_t)sanctuary_longjmp;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        if (guest_bad_index_read(info->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
@@ -929,6 +1039,9 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
 /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
  * applied at start). Descriptors are closed first so the old GPU device and its memory are
  * released before the new process opens its own. */
+#ifdef _WIN32
+static HANDLE log_restart_output(void);
+#endif
 void runtime_restart(void) {
     fflush(NULL);
 #ifdef _WIN32
@@ -938,9 +1051,12 @@ void runtime_restart(void) {
     if (!command || !*command) { fputs("runtime_restart: SANCTUARY_RESTART_COMMAND is not set\n",stderr); _exit(1); }
     char *line=_strdup(command);
     /* Same output handles: a launcher reading the game's log keeps reading the new launch. */
+    /* Not the log pipe (log_start_writer): it breaks when this process ends, and the new run.py
+     * then fails on its first print. */
+    HANDLE output=log_restart_output();
     STARTUPINFOA startup={.cb=sizeof(startup),.dwFlags=STARTF_USESTDHANDLES,
-                          .hStdInput=GetStdHandle(STD_INPUT_HANDLE),.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE),
-                          .hStdError=GetStdHandle(STD_ERROR_HANDLE)};
+                          .hStdInput=GetStdHandle(STD_INPUT_HANDLE),.hStdOutput=output,
+                          .hStdError=output};
     PROCESS_INFORMATION process;
     if (!line || !CreateProcessA(NULL,line,NULL,NULL,TRUE,0,NULL,NULL,&startup,&process)) {
         fprintf(stderr,"runtime_restart: CreateProcess failed (%lu)\n",GetLastError()); _exit(1);
@@ -1031,6 +1147,17 @@ static void log_wait_written(int ms) {
     (void)ms;
 #endif
 }
+#ifdef _WIN32
+/* The output a restarted launch inherits: the log file itself when the writer thread owns stdout,
+ * else stdout as it is. */
+static HANDLE log_restart_output(void) {
+    HANDLE inherited=NULL;
+    if (log_pipe_write && log_file &&
+        DuplicateHandle(GetCurrentProcess(), log_file, GetCurrentProcess(), &inherited, 0, TRUE, DUPLICATE_SAME_ACCESS))
+        return inherited;
+    return GetStdHandle(STD_OUTPUT_HANDLE);
+}
+#endif
 void runtime_log_drain(void) {
     fflush(NULL);
     log_wait_written(2000);
@@ -1454,6 +1581,7 @@ int main(int argc, char **argv) {
     point_install();
 #else
     win_trace_install();
+    win_skip_install();
 #endif
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
 #ifdef _WIN32

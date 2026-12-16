@@ -26,3 +26,7 @@ Backported 2026-12-06 (audit of b4e7ae7..41aa1529):
   Then c4952908 NaN handling (#5257, GitHub #15): NMin/NMax for MIN3/MAX3/MED3 instead of
   AMD trinary min/max, unordered V_CMP_N*, DX10_CLAMP-aware saturate (NClamp; OpNClamp added to
   sirit), without the cache version bump; our V_MAC/V_MAD_LEGACY already used the legacy multiply.
+Audited 2026-12-15 (41aa1529..04d96a95): only 9c7b73828 (#5820, GC download race) touches the GPU
+  code, and it is not needed here: our GC writes an image back synchronously while its pages are
+  still protected, then frees it (DownloadImageMemory has no deferred caller), so no late
+  write-back can land over the guest's newer data. The rest is CPU side (linker, kernel, IME, NGS2).

@@ -339,6 +339,9 @@ private:
     /// (vertex_binds, index_bind) and recording the binds.
     void ResolveVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
     void EmitVertexBuffers();
+    void CaptureRaw(const std::string& what, VAddr address, u64 size);
+    u32 capture_raw_draw = 0;
+    bool capture_raw_indices = false;
     void ResolveIndexBuffer(u32 index_offset);
     void EmitIndexBuffer();
 

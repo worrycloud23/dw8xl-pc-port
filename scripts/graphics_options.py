@@ -189,13 +189,20 @@ def prepare(config, state_path, extra=()):
     options = startup_options(ini, extra)
     reverted = False
     if ini.get('restart_unconfirmed') == '1':
-        if state.get('attempt') and state.get('last_good'):
+        # The attempt is the options a restart tried. The same ones again: that launch never
+        # confirmed them. Others: it did (they were changed in game afterwards) and the game is
+        # restarting a second time in one session, so they become the last good ones.
+        tried = state.get('attempt')
+        if isinstance(tried, dict) and tried != options:
+            state['last_good'] = tried
+            tried = None
+        if tried and state.get('last_good'):
             options = startup_options(state['last_good'], extra)
             write_keys(config, {**options, 'restart_unconfirmed': '0'})
             state['attempt'] = False
             reverted = True
         else:
-            state['attempt'] = True
+            state['attempt'] = options
     else:
         state = {'last_good': options, 'attempt': False}
     Path(state_path).write_text(json.dumps(state, indent=2), encoding='utf-8')

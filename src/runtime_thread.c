@@ -477,7 +477,103 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
 }
-static ABI int32_t thread_yield(void) { sched_yield(); return 0; }
+/* DW8XL 1.04 (#34): the KTGLSysUsrTh job queues are double buffered (0xabd580). Each frame the
+ * main thread yields until the worker has emptied the current buffer, swaps buffers and wakes
+ * the worker only if the new one already holds jobs. A job added after that check sits in a
+ * buffer nobody woke the worker for, and the next frame the main thread yields forever while
+ * the worker sleeps (a freeze on loading screens). When the main thread has yielded there for a
+ * second on the same non-empty buffer and the worker sleeps on its flag, it is woken here, as
+ * the swap would have done. thread_yield_entry passes the queue (r14), the count it waits on
+ * (rbx) and the return address; the code is matched on its bytes. */
+int runtime_eventflag_set_if_waited(void *handle, uint64_t bits);
+ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret);
+ABI int32_t thread_yield_entry(void);
+__asm__(".text\n.globl thread_yield_entry\nthread_yield_entry:\n"
+        " mov %r14,%rdi\n mov %rbx,%rsi\n mov (%rsp),%rdx\n jmp thread_yield_spin\n");
+const char *runtime_eventflag_name(void *handle);
+/* The worker object (0xc45bf0): vtable 0x119a9e0, references, thread, event flag, loop, queue. */
+typedef struct { uint64_t vtable; int32_t references, pad; void *thread, *flag; uint64_t loop; const unsigned char *queue; } JobWorker;
+typedef ABI const void *(*JobRun)(const unsigned char *queue, const void *job);
+/* Whether the worker thread has ended (its loop returned: woken with nothing to do). */
+static int job_worker_ended(const JobWorker *worker) {
+    int ended=1;
+    pthread_mutex_lock(&lock);
+    for (GuestThread *t=threads;t;t=t->next) if (t==worker->thread) { ended=t->finished; break; }
+    pthread_mutex_unlock(&lock);
+    return ended;
+}
+/* Queues whose worker was seen ended: later waits on them check it at once, not after a second. */
+static const unsigned char *orphan_queues[32];
+static int job_queue_orphaned(const unsigned char *queue) {
+    for (size_t i=0;i<sizeof(orphan_queues)/sizeof(*orphan_queues);++i) if (orphan_queues[i]==queue) return 1;
+    return 0;
+}
+/* Runs a queue's pending jobs on this thread as the worker loop 0xabc8c0 would, then clears it. */
+static void job_queue_run(const unsigned char *queue, const unsigned char *buffers, uint32_t index) {
+    static volatile long rescued;
+    const unsigned char *image=runtime_image_base();
+    uint32_t *count=(uint32_t *)(buffers+0x20+index*0x18);
+    const uint32_t jobs=*count;
+    const void *job=*(const void *const *)(buffers+0x10+index*0x18);
+    const JobRun run=(JobRun)(uintptr_t)(image+0xabcaa0);
+    for (uint32_t i=0;i<jobs;++i) job=run(queue,job);
+    *(volatile uint32_t *)(buffers+0x1c+index*0x18)=0;
+    *(volatile uint32_t *)count=0;
+    if (!job_queue_orphaned(queue))
+        for (size_t i=0;i<sizeof(orphan_queues)/sizeof(*orphan_queues);++i)
+            if (!orphan_queues[i]) { orphan_queues[i]=queue; break; }
+    if (__atomic_fetch_add(&rescued,1,__ATOMIC_RELAXED)<8)
+        printf("Runtime: job queue %p: its worker thread had ended; %u jobs run on the main thread (#34)\n",
+               (const void *)queue,jobs);
+}
+static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
+    static _Thread_local const uint32_t *spin_count;
+    static _Thread_local struct timespec spin_since;
+    static _Thread_local unsigned spin_seconds;
+    static volatile long reported;
+    const unsigned char *image=runtime_image_base();
+    const unsigned char *buffers=*(const unsigned char *const *)(queue+0x18);
+    uint32_t index=*(const volatile uint32_t *)(buffers+4);
+    if (index>1 || count!=(const uint32_t *)(buffers+0x20+index*0x18) || !*(const volatile uint32_t *)count) {
+        spin_count=NULL;
+        return;
+    }
+    const JobWorker *worker=*(const JobWorker *const *)(buffers+8);
+    const int ours=worker->vtable==(uint64_t)(uintptr_t)(image+0x119a9e0) && worker->queue==queue;
+    /* The worker's loop returns when it is woken with nothing to do, and its thread ends; the
+     * queue then waits forever (#34, a freeze when a mode loads). Its jobs are run here as the
+     * loop 0xabc8c0 runs them (0xabcaa0 per job), and the count cleared as it clears it. Once a
+     * queue's worker is seen ended (after a second's wait), later waits on it check at once. */
+    const int runnable=ours && worker->loop==(uint64_t)(uintptr_t)(image+0xabc8c0);
+    if (runnable && job_queue_orphaned(queue) && job_worker_ended(worker)) { job_queue_run(queue,buffers,index); spin_count=NULL; return; }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    if (spin_count!=count) { spin_count=count; spin_since=now; spin_seconds=0; return; }
+    if ((now.tv_sec-spin_since.tv_sec)*1000+(now.tv_nsec-spin_since.tv_nsec)/1000000<1000) return;
+    spin_since=now;
+    ++spin_seconds;
+    if (runnable && job_worker_ended(worker)) { job_queue_run(queue,buffers,index); spin_count=NULL; return; }
+    /* Only this queue's own worker is woken: a stale pointer could name another queue's, which
+     * woken with nothing to do would end. */
+    const int state=ours ? runtime_eventflag_set_if_waited(worker->flag,1) : -2;
+    /* The first second of every wait, then every 10 s of a long one (a freeze, #34). */
+    if ((spin_seconds==1 || spin_seconds%10==0) && __atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<60)
+        printf("Runtime: job queue %p: the main thread waited %u s for %u jobs (other buffer %u, busy %u); "
+               "worker %p flag %p '%s': %s (#34)\n",
+               (const void *)queue,spin_seconds,*count,*(const uint32_t *)(buffers+0x20+(index^1)*0x18),
+               *(const uint32_t *)(queue+0x28),(const void *)worker,ours ? worker->flag : NULL,
+               state>=0 ? runtime_eventflag_name(worker->flag) : "?",
+               state==1 ? "it was asleep, woke it" : state==2 ? "already set, the worker is running"
+               : state==0 ? "nobody waits on it, the worker is running a job"
+               : state==-1 ? "not a live event flag" : "the worker object is not this queue's");
+}
+ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret) {
+    static const unsigned char wait_loop[5]={0x83,0x3b,0x00,0x75,0xf6};  /* cmpl $0,(%rbx); jne <yield> */
+    const unsigned char *image=runtime_image_base();
+    if (image && ret-(uintptr_t)image==0xabd5b5 && !memcmp((const void *)ret,wait_loop,5)) job_queue_spin(queue,count);
+    sched_yield();
+    return 0;
+}
 static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!find_thread(t)) return ERR(3);
     if (!prio) return ERR(22);
@@ -530,7 +626,7 @@ uintptr_t runtime_thread_resolve(const char *name) {
         {"FXPWHNk8Of0#libkernel",attr_get_param}, {"El+cQ20DynU#libkernel",attr_set_guard},
         {"6UgtwV+0zb4#libkernel",thread_create}, {"onNY9Byn-W8#libkernel",thread_join},
         {"4qGrR6eoP9Y#libkernel",thread_detach}, {"3kg7rT0NQIs#libkernel",thread_exit},
-        {"T72hz6ffq08#libkernel",thread_yield}, {"1tKyG7RlMJo#libkernel",thread_get_prio},
+        {"T72hz6ffq08#libkernel",thread_yield_entry}, {"1tKyG7RlMJo#libkernel",thread_get_prio},
         {"W0Hpm2X0uPE#libkernel",thread_set_prio}, {"bt3CTBKmGyI#libkernel",thread_set_affinity}, {"rcrVFJsQWRY#libkernel",thread_get_affinity},
         {"GBUY7ywdULE#libkernel",thread_rename}, {"3PtV6p3QNX4#libkernel",thread_equal},
         {"wtkt-teR1so#libkernel",posix_attr_init}, {"zHchY8ft5pk#libkernel",posix_attr_destroy},

@@ -691,12 +691,15 @@ void TextureCache::DiagPrintStats(const Image& image, const char* tag, const u8*
 }
 
 bool TextureCache::DiagCountBad(ImageId image_id, std::array<u64, 5>& counts, float* max_rgb,
-                                float* max_alpha) {
+                                float* max_alpha, std::vector<u16>* texels) {
     Image& image = slot_images[image_id];
-    if (image.info.pixel_format != vk::Format::eR16G16B16A16Sfloat) {
+    // GitHub #32: other 4-byte colour formats only for the copy (no counts).
+    const bool half4 = image.info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
+    if (!half4 && (!texels || image.info.props.is_block || image.info.props.is_depth ||
+                   image.info.num_bits != 32)) {
         return false;
     }
-    const u32 size = image.info.pitch * image.info.size.height * 8;
+    const u32 size = image.info.pitch * image.info.size.height * (half4 ? 8 : 4);
     const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16);
     const vk::BufferImageCopy copy = {
         .bufferOffset = download.offset,
@@ -710,6 +713,13 @@ bool TextureCache::DiagCountBad(ImageId image_id, std::array<u64, 5>& counts, fl
     scheduler.Finish();
     download.Invalidate();
     counts = {};
+    if (texels) {
+        texels->resize(size / 2);
+        std::memcpy(texels->data(), download.mapped, size);
+    }
+    if (!half4) {
+        return true;
+    }
     // Largest finite magnitudes as half bits (finite halves order like their magnitudes).
     u16 top_rgb = 0, top_alpha = 0;
     const auto* data = static_cast<const u8*>(download.mapped);

@@ -143,6 +143,15 @@ EN = {
     '浏览…': 'Browse…',
     '更新补丁目录（可选）': 'Update folder (optional)',
     'DLC 文件夹（可选）': 'DLC folder (optional)',
+    '语音数据（可选）': 'Voice data (optional)',
+    '另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN。游戏会改用其中的语音，你自己的游戏文件不会被改动。':
+        'The game folder of another release (e.g. the Asian or Japanese one) with LINKDATA.IDX and '
+        'LINKDATA.BIN. The game uses its voices; your own game files are not changed.',
+    '未设置：使用游戏自带的语音。': 'Not set: the game\'s own voices.',
+    '这个文件夹里没有 LINKDATA.IDX 和 LINKDATA.BIN。': 'This folder has no LINKDATA.IDX and LINKDATA.BIN.',
+    '启动时比较两份索引，只换语音；结果写在 run.log 的「Voice:」一行。':
+        'At start the two indexes are compared and only the voices are swapped; run.log tells the '
+        'result on its "Voice:" line.',
     'DLC 必须是已经解包的文件夹（加密的 PKG 不能直接用）。':
         'DLC must be unpacked folders (an encrypted PKG cannot be used directly).',
     '未设置：按游戏目录旁的 addcont 自动查找。有 DLC 时，点「浏览…」选择 addcont 文件夹，'
@@ -233,10 +242,10 @@ EN = {
         'press on the controller opens the settings menu (with Quit game); Alt+F4 quits at once.',
     # ---- Keyboard page
     '恢复官方 PC 版键位': 'Restore official PC keys',
-    '点击按钮后按下新按键即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
+    '点击按钮后按下新按键（或鼠标键、滚轮）即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
     '默认值参考 KOEI TECMO 官方 PC 版（DW8XL Complete Edition）说明书的键盘设置。'
     'Insert、Alt、F11、F12 为保留键。':
-        'Click a button, then press the new key to replace it; Ctrl+click: add an alternative key '
+        'Click a button, then press the new key (or a mouse button, or turn the wheel) to replace it; Ctrl+click: add an alternative key '
         '(e.g. L|Return); right-click: clear. The defaults follow the keyboard settings in the manual of '
         'the official KOEI TECMO PC version (DW8XL Complete Edition). Insert, Alt, F11 and F12 are reserved.',
     '追加的备用键': 'alternative key',

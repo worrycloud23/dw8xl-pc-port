@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <unordered_map>
 #include <xxhash.h>
@@ -1616,6 +1617,12 @@ void Rasterizer::DiagDrawCheck(const GraphicsPipeline* pipeline) {
     static Pending pending;
     static std::array<u64, 5> last{};
     static u32 draws = 0, printed = 0, checked = 0, detailed = 0;
+    static const bool changes = [] {
+        const char* v = std::getenv("SANCTUARY_DIAG_CHANGES");
+        return v && *v == '1';
+    }();
+    static std::array<std::vector<u16>, 2> texels;
+    static u32 change_lines = 0;
     const bool recording = FrameCapture::IsRecording();
     if (recording != was_recording) {
         if (was_recording) {
@@ -1627,6 +1634,8 @@ void Rasterizer::DiagDrawCheck(const GraphicsPipeline* pipeline) {
         was_recording = recording;
         has_pending = false;
         last = {};
+        texels = {};
+        change_lines = 0;
         draws = 0;
         printed = 0;
         detailed = 0;
@@ -1638,10 +1647,43 @@ void Rasterizer::DiagDrawCheck(const GraphicsPipeline* pipeline) {
         has_pending = false;
         std::array<u64, 5> counts{};
         float max_rgb = 0.0f, max_alpha = 0.0f;
-        if (!texture_cache.DiagCountBad(pending.target, counts, &max_rgb, &max_alpha)) {
+        std::vector<u16>* copy = changes ? &texels[1] : nullptr;
+        if (!texture_cache.DiagCountBad(pending.target, counts, &max_rgb, &max_alpha, copy)) {
             return;
         }
         ++checked;
+        // SANCTUARY_DIAG_CHANGES=1 (GitHub #32): where each draw changed the target (how many
+        // pixels, their bounding box), to find a draw by where it lands in the captured frame.
+        if (changes) {
+            const auto& image = texture_cache.GetImage(pending.target);
+            const u32 pitch = image.info.pitch, width = image.info.size.width;
+            const u32 height = image.info.size.height;
+            if (texels[0].size() == texels[1].size() && change_lines < 2000) {
+                u32 changed = 0, x0 = width, y0 = height, x1 = 0, y1 = 0;
+                for (u32 y = 0; y < height; ++y) {
+                    // 8 or 4 bytes a texel (RGBA16F or a 32-bit format).
+                    const u64 bytes = texels[1].size() * 2 / (u64(pitch) * height);
+                    const u8* before = reinterpret_cast<const u8*>(texels[0].data()) + u64(y) * pitch * bytes;
+                    const u8* after = reinterpret_cast<const u8*>(texels[1].data()) + u64(y) * pitch * bytes;
+                    for (u32 x = 0; x < width; ++x) {
+                        if (std::memcmp(before + x * bytes, after + x * bytes, bytes) != 0) {
+                            ++changed;
+                            x0 = std::min(x0, x), x1 = std::max(x1, x);
+                            y0 = std::min(y0, y), y1 = std::max(y1, y);
+                        }
+                    }
+                }
+                ++change_lines;
+                std::printf("Diag changes: #%u [p%03u] vs %016llx ps %016llx indices %u: %u pixels",
+                            pending.draw, pending.pass, static_cast<unsigned long long>(pending.vs),
+                            static_cast<unsigned long long>(pending.ps), pending.indices, changed);
+                if (changed) {
+                    std::printf(" in %u,%u-%u,%u", x0, y0, x1, y1);
+                }
+                std::printf("\n");
+            }
+            std::swap(texels[0], texels[1]);
+        }
         const bool grew = counts[0] > last[0] || counts[1] > last[1] || counts[2] > last[2] ||
                           counts[3] > last[3] || counts[4] > last[4];
         if (grew && printed < 300) {
@@ -2994,6 +3036,40 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                 formats += fmt::format(" b{}:stride{}", b.binding, b.stride);
             }
             FrameCapture::Text("  vertex inputs" + formats);
+            // GitHub #32: the streams whole and exact, and (in ResolveIndexBuffer) the indices.
+            // SANCTUARY_CAPTURE_RAW_INDICES=<n>[,<n>...]: only draws of those index counts. Each
+            // stream once (the attributes of an interleaved buffer share it at small offsets).
+            static const std::vector<u32> raw_counts = [] {
+                std::vector<u32> counts;
+                if (const char* v = std::getenv("SANCTUARY_CAPTURE_RAW_INDICES")) {
+                    for (const char* p = v; *p;) {
+                        char* end;
+                        counts.push_back(u32(std::strtoul(p, &end, 10)));
+                        p = *end ? end + 1 : end;
+                    }
+                }
+                return counts;
+            }();
+            const bool raw = raw_counts.empty() ||
+                             std::ranges::find(raw_counts, Regs().num_indices) != raw_counts.end();
+            if (raw) {
+                ++capture_raw_draw;
+            }
+            std::vector<VAddr> dumped;
+            for (u32 i = 0; raw && i < guest_buffers.size(); ++i) {
+                const auto& vb = guest_buffers[i];
+                const bool seen = std::ranges::any_of(dumped, [&](VAddr base) {
+                    return vb.base_address >= base && vb.base_address < base + vb.GetStride();
+                });
+                if (!seen && vb.base_address && memory->IsValidGpuMapping(vb.base_address, 0)) {
+                    dumped.push_back(vb.base_address);
+                    CaptureRaw(fmt::format("vb{}_at{:x}_stride{}", i, vb.base_address,
+                                           u32(vb.GetStride())),
+                               vb.base_address,
+                               memory->ClampRangeSize(vb.base_address, vb.GetSize()));
+                }
+            }
+            capture_raw_indices = raw;
         }
     }
     // Object motion research: vertex streams of G-buffer draws.
@@ -3086,6 +3162,21 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     v.num_buffers = static_cast<u32>(guest_buffers.size());
 }
 
+// GitHub #32 (SANCTUARY_CAPTURE_PS): guest memory written as is next to the capture text, as
+// draw<N>_<what>.bin.
+void Rasterizer::CaptureRaw(const std::string& what, VAddr address, u64 size) {
+    const char* user = std::getenv("SANCTUARY_GPU_USER_DIR");
+    const char* dir = std::getenv("SANCTUARY_CAPTURE_DIR");
+    const std::filesystem::path path =
+        (dir && dir[0] ? std::filesystem::path(dir)
+                       : std::filesystem::path(user && user[0] ? user : "user") / "captures") /
+        fmt::format("draw{}_{}.bin", capture_raw_draw, what);
+    if (std::FILE* file = std::fopen(path.string().c_str(), "wb")) {
+        std::fwrite(reinterpret_cast<const void*>(address), 1, std::min<u64>(size, 64_MB), file);
+        std::fclose(file);
+    }
+}
+
 void Rasterizer::BindIndexBuffer(u32 index_offset) {
     ResolveIndexBuffer(index_offset);
     EmitIndexBuffer();
@@ -3110,6 +3201,10 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
 
     // Bind index buffer.
     const u32 index_buffer_size = regs.num_indices * index_size;
+    if (capture_raw_indices) {
+        capture_raw_indices = false;
+        CaptureRaw(fmt::format("ib{}", index_size * 8), index_address, index_buffer_size);
+    }
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);

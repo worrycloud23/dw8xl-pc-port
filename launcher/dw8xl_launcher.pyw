@@ -73,7 +73,7 @@ BUILD_DIR = DATA / 'build' / 'source'
 SOURCE_ZIP = APP / 'Source' / 'dw8xl-source.zip'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
+DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'voice_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
             'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'shared_memory': True,
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
@@ -425,6 +425,7 @@ class Launcher(tk.Tk):
             'game_dir': tk.StringVar(value=self.cfg['game_dir']),
             'update_dir': tk.StringVar(value=self.cfg['update_dir']),
             'addcont_dir': tk.StringVar(value=self.cfg['addcont_dir']),
+            'voice_dir': tk.StringVar(value=self.cfg.get('voice_dir', '')), 'voice_status': tk.StringVar(),
             'use_update': tk.BooleanVar(value=bool(self.cfg['use_update'])),
             'display': tk.StringVar(value=dict(DISPLAY_MODES).get(ini['display_mode'], tr('窗口'))),
             'vsync': tk.BooleanVar(value=bool(self.cfg['vsync'])),
@@ -490,13 +491,20 @@ class Launcher(tk.Tk):
         self.wrap_labels = []                # notes whose wraplength follows the window width
         root = ttk.Frame(self, padding=8)
         root.grid(sticky='nsew')
-        # Language: top right, above the tabs (the choice applies after a restart).
+        # Start and save on top, the language at the right (the choice applies after a restart):
+        # at a large display scale (300%) the window is taller than the screen and a button row
+        # under the tabs was off it (GitHub #37).
         top = ttk.Frame(root)
-        top.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 4))
+        top.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 6))
         self.language_box = ttk.Combobox(top, textvariable=self.v['language'], state='readonly', width=14,
                                          values=[n for _, n in LANGUAGES])
         self.language_box.pack(side='right')
         ttk.Label(top, text='语言 / Language', foreground='#555').pack(side='right', padx=(0, 6))
+        # Packed after the language: a long task line is cut, not the language box.
+        self.play_button = ttk.Button(top, text=tr('▶ 开始游戏'), command=self.play)
+        self.play_button.pack(side='left')
+        ttk.Button(top, text=tr('保存设置'), command=self.save).pack(side='left', padx=6)
+        ttk.Label(top, textvariable=self.v['task'], foreground='#555').pack(side='left', padx=(6, 0))
         self.language_box.bind('<<ComboboxSelected>>',
                                lambda _e: messagebox.showinfo(TITLE, tr('语言更改将在重新启动启动器后生效。')))
         self.tabs = ttk.Notebook(root)
@@ -508,10 +516,6 @@ class Launcher(tk.Tk):
         self.build_tab = self.add_tab(tr('编译运行时'))
         self.page_build(self.build_tab)
         self.page_advanced(self.add_tab(tr('高级')))
-        ttk.Label(root, textvariable=self.v['task'], foreground='#555').grid(row=2, column=0, sticky='w', pady=(6, 0))
-        ttk.Button(root, text=tr('保存设置'), command=self.save).grid(row=2, column=1, sticky='e', pady=(6, 0), padx=6)
-        self.play_button = ttk.Button(root, text=tr('▶ 开始游戏'), command=self.play)
-        self.play_button.grid(row=2, column=2, sticky='e', pady=(6, 0))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
         # The height follows the content and the user; a width floor keeps every page readable.
@@ -593,12 +597,28 @@ class Launcher(tk.Tk):
                                    justify='left', wraplength=600)
         self.dlc_label.grid(row=1, column=0, columnspan=2, sticky='w')
         self.wrap_labels.append(self.dlc_label)
+        # Voices from another release (GitHub #36): its LINKDATA, read in place of the game's voices.
+        voice = ttk.LabelFrame(page, text=tr('语音数据（可选）'), padding=6)
+        voice.grid(row=3, column=0, sticky='ew', pady=(6, 0))
+        voice_entry = ttk.Entry(voice, textvariable=self.v['voice_dir'], width=62)
+        voice_entry.grid(row=0, column=0)
+        voice_browse = ttk.Button(voice, text=tr('浏览…'), command=lambda: self.pick_dir('voice_dir', self.check_voice))
+        voice_browse.grid(row=0, column=1, padx=4)
+        for widget in (voice_entry, voice_browse):
+            self.tip(widget, tr('另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN。'
+                                '游戏会改用其中的语音，你自己的游戏文件不会被改动。'))
+        self.voice_label = ttk.Label(voice, textvariable=self.v['voice_status'], foreground='#555',
+                                     justify='left', wraplength=600)
+        self.voice_label.grid(row=1, column=0, columnspan=2, sticky='w')
+        self.wrap_labels.append(self.voice_label)
+        self.v['voice_dir'].trace_add('write', lambda *_: self.check_voice())
+        self.check_voice()
         # The PKG unpacking is a first-time step: collapsed to one line unless it is needed.
         self.pkg_open = not self.v['game_dir'].get().strip()
         self.pkg_toggle = ttk.Button(page, command=self.toggle_pkg)
-        self.pkg_toggle.grid(row=3, column=0, sticky='w', pady=(8, 3))
+        self.pkg_toggle.grid(row=4, column=0, sticky='w', pady=(8, 3))
         self.pkg_box = pkg = ttk.Frame(page)
-        pkg.grid(row=4, column=0, sticky='ew')
+        pkg.grid(row=5, column=0, sticky='ew')
         pkg_buttons = ttk.Frame(pkg)
         pkg_buttons.grid(row=0, column=0, sticky='w')
         ttk.Button(pkg_buttons, text=tr('解包本体 PKG…'), command=lambda: self.unpack_pkg('game_dir')).pack(side='left')
@@ -609,7 +629,7 @@ class Launcher(tk.Tk):
                              '本项目不提供任何游戏文件。解包可中断，再次运行会继续。'))
         self.show_pkg(self.pkg_open)
         buttons = ttk.Frame(page)
-        buttons.grid(row=5, column=0, sticky='w', pady=(8, 0))
+        buttons.grid(row=6, column=0, sticky='w', pady=(8, 0))
         ttk.Button(buttons, text=tr('打开存档文件夹'), command=self.open_saves).pack(side='left')
         ttk.Button(buttons, text=tr('查看日志'), command=self.open_log).pack(side='left', padx=6)
 
@@ -722,10 +742,14 @@ class Launcher(tk.Tk):
         ttk.Button(bar, text=tr('恢复官方 PC 版键位'), command=self.reset_keys).pack(side='left')
         self.capture_label = ttk.Label(bar, foreground='#b00')
         self.capture_label.pack(side='left', padx=10)
-        self.note(page, 2, tr('点击按钮后按下新按键即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
+        self.note(page, 2, tr('点击按钮后按下新按键（或鼠标键、滚轮）即替换；Ctrl+点击：追加一个备用键（如 L|Return）；右键：清空。'
                               '默认值参考 KOEI TECMO 官方 PC 版（DW8XL Complete Edition）说明书的键盘设置。'
                               'Insert、Alt、F11、F12 为保留键。'))
         self.bind_all('<KeyPress>', self.on_key, add='+')
+        # While a key is captured every click goes to the label (grab), so a mouse button or the
+        # wheel can be the new key too; the runtime reads these names (runtime_pad.c mouse_names).
+        self.capture_label.bind('<ButtonPress>', self.on_mouse)
+        self.capture_label.bind('<MouseWheel>', self.on_wheel)
 
     def page_pad(self, page):
         ttk.Label(page, text=tr('预设：')).grid(row=0, column=0, sticky='w')
@@ -898,6 +922,21 @@ class Launcher(tk.Tk):
             return text if folder else tr('勾选了「叠加更新补丁」，但还没有选择补丁目录。')
         return None
 
+    def check_voice(self):
+        """The voice box's status line: whether the folder holds the LINKDATA the runtime reads."""
+        folder = self.v['voice_dir'].get().strip()
+        if not folder:
+            self.v['voice_status'].set(tr('未设置：使用游戏自带的语音。'))
+            self.voice_label.config(foreground='#555')
+            return
+        where = Path(folder)
+        if not (where / 'LINKDATA.IDX').is_file() or not (where / 'LINKDATA.BIN').is_file():
+            self.v['voice_status'].set(tr('这个文件夹里没有 LINKDATA.IDX 和 LINKDATA.BIN。'))
+            self.voice_label.config(foreground='#b00000')
+            return
+        self.v['voice_status'].set(tr('启动时比较两份索引，只换语音；结果写在 run.log 的「Voice:」一行。'))
+        self.voice_label.config(foreground='#555')
+
     def check_addcont(self):
         """The DLC box's status line: the folder the runtime gets and how many add-ons it holds."""
         folder = self.v['addcont_dir'].get().strip()
@@ -937,6 +976,10 @@ class Launcher(tk.Tk):
         self.capture = (button, append)
         what = tr('追加的备用键') if append else tr('新按键')
         self.capture_label.config(text=tr('请按下「{key}」的{what}…').format(key=dict(KEY_ROWS)[button], what=what))
+        try:
+            self.capture_label.grab_set()
+        except tk.TclError:
+            pass                                # not viewable: keys still work
 
     def on_key(self, event):
         if not self.capture:
@@ -948,10 +991,28 @@ class Launcher(tk.Tk):
         if not name:
             self.capture_label.config(text=tr('{key} 是保留键，请换一个').format(key=event.keysym))
             return
+        return self.captured(name)
+
+    def captured(self, name):
+        button, append = self.capture
         current = [k for k in self.key_vars[button].get().split('|') if k]
         self.key_vars[button].set('|'.join(current + [name]) if append and name not in current else name)
         self.capture = None
+        self.capture_label.grab_release()
         self.capture_label.config(text='')
+        return 'break'
+
+    def on_mouse(self, event):
+        # Tk numbers the side buttons 4/5 on Windows (8/9 in Tk 9).
+        name = {1: 'Mouse Left', 2: 'Mouse Middle', 3: 'Mouse Right', 4: 'Mouse Back', 5: 'Mouse Forward',
+                8: 'Mouse Back', 9: 'Mouse Forward'}.get(event.num)
+        if self.capture and name:
+            return self.captured(name)
+        return 'break'
+
+    def on_wheel(self, event):
+        if self.capture and event.delta:
+            return self.captured('Wheel Up' if event.delta > 0 else 'Wheel Down')
         return 'break'
 
     def reset_keys(self):
@@ -1260,7 +1321,7 @@ class Launcher(tk.Tk):
         pad_codes = {n: c for c, n in PAD_BUTTONS}
         pad = {b: pad_codes[v.get()] for b, v in self.pad_vars.items() if pad_codes[v.get()] != PAD_SDL_DEFAULT[b]}
         self.cfg.update(game_dir=self.v['game_dir'].get().strip(), update_dir=self.v['update_dir'].get().strip(),
-                        addcont_dir=self.v['addcont_dir'].get().strip(),
+                        addcont_dir=self.v['addcont_dir'].get().strip(), voice_dir=self.v['voice_dir'].get().strip(),
                         use_update=self.v['use_update'].get(), gamma=round(self.v['gamma'].get(), 2),
                         vsync=self.v['vsync'].get(), keys={b: v.get() for b, v in self.key_vars.items()},
                         pad=pad, perf_stats=self.v['perf_stats'].get(), diagnostics=self.v['diagnostics'].get(),
@@ -1318,6 +1379,9 @@ class Launcher(tk.Tk):
             where = addcont_location(self.cfg['addcont_dir'], self.cfg['game_dir'])
             if where:
                 env['SANCTUARY_ADDCONT_DIR'] = str(where.resolve())
+        voice_dir = self.cfg.get('voice_dir', '')
+        if voice_dir and (Path(voice_dir) / 'LINKDATA.IDX').is_file():
+            env['SANCTUARY_VOICE_DIR'] = str(Path(voice_dir).resolve())
         # Particle buffers the CPU and GPU both write every frame (BufferCache shared regions).
         env['SANCTUARY_SHARED_BUFFERS'] = '1' if self.cfg.get('shared_memory', True) else '0'
         if self.cfg['perf_stats']:

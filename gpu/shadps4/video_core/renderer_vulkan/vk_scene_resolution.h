@@ -117,6 +117,9 @@ public:
         return !copying && tracked.contains(image_uid);
     }
     void ResolveAll();
+    /// Drops the proxies of guest images the texture cache deleted (destroyed once the GPU is
+    /// done with them). SetSize calls it each frame.
+    void ReleaseDeleted();
     bool debug = false; ///< SANCTUARY_SCENE_DEBUG frame: print resolves and fills
     VideoCore::ImageId scene_color{};
 private:

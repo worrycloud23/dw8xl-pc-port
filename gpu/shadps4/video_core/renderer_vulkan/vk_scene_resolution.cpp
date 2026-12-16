@@ -121,6 +121,7 @@ bool SceneTargets::SetSize(SceneResolution::Size scene, SceneResolution::Size po
         post_half = {0, 0};
     }
     if (scene == stages[0].raster && post == stages[1].raster && post_half == stages[1].half) {
+        ReleaseDeleted();
         return false;
     }
     ResolveAll();
@@ -145,6 +146,38 @@ bool SceneTargets::SetSize(SceneResolution::Size scene, SceneResolution::Size po
                     post_targets.width, post_targets.height);
     }
     return true;
+}
+void SceneTargets::ReleaseDeleted() {
+    // GitHub #34: proxies were only freed on a resolution change. Each stage load or mode
+    // switch the game re-creates render targets, the texture cache deletes the old images, and
+    // their proxies (tens of MB each at 1440p) stayed: after hours, out of video memory.
+    std::vector<std::unique_ptr<Entry>> dead;
+    u64 dead_bytes = 0;
+    for (auto it = entries.begin(); it != entries.end();) {
+        Entry& e = *it->second;
+        if (lookup(e.source, e.uid)) {
+            ++it;
+            continue;
+        }
+        dead_bytes += e.image.size_bytes;
+        tracked.erase(e.uid);
+        dead.push_back(std::move(it->second));
+        it = entries.erase(it);
+    }
+    if (dead.empty()) return;
+    ++generation; // views handed out before may be of the released proxies
+    recent = {};
+    static int reported;
+    if (reported < 30) {
+        ++reported;
+        u64 kept_bytes = 0;
+        for (const auto& [key, e] : entries) kept_bytes += e->image.size_bytes;
+        std::printf("Scene targets: %zu proxies of deleted guest images released (%.1f MB); "
+                    "%zu kept (%.1f MB) (#34)\n", dead.size(), double(dead_bytes) / (1 << 20),
+                    entries.size(), double(kept_bytes) / (1 << 20));
+    }
+    // Command buffers in flight may still use them.
+    scheduler.DeferOperation([dead = std::move(dead)]() mutable { dead.clear(); });
 }
 void SceneTargets::ResolveAll() {
     for (auto& [key, entry] : entries) {

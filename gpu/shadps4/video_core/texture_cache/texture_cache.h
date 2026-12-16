@@ -275,8 +275,9 @@ public:
     /// sanctuary (GitHub #15): SANCTUARY_DIAG_DRAWS: counts of an RGBA16F image (waits for the
     /// GPU): RGB NaN, RGB Inf, RGB negative, alpha NaN/Inf, alpha outside [0, 1]; then the largest
     /// finite RGB and alpha. False for other formats.
+    /// With `texels`, also a copy of the image (RGBA halves, `pitch` texels a row; GitHub #32).
     bool DiagCountBad(ImageId image_id, std::array<u64, 5>& counts, float* max_rgb = nullptr,
-                      float* max_alpha = nullptr);
+                      float* max_alpha = nullptr, std::vector<u16>* texels = nullptr);
     static void DiagStatsSummary();
 
     /// knack_pc: a copy of `target` to sample while it is a bound render target. On the PS4 the

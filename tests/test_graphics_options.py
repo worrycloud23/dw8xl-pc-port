@@ -117,6 +117,20 @@ class GraphicsOptionsTest(unittest.TestCase):
             '240',
         )
 
+    def test_second_restart_in_one_session_is_not_reverted(self):
+        self.ini.write_text('stale_readback=1\n', encoding='utf-8')
+        g.prepare(self.ini, self.state)
+        # First restart: tried, then the game confirms it (ini only).
+        g.write_keys(self.ini, {'engine_fps': '240', 'restart_unconfirmed': '1'})
+        g.prepare(self.ini, self.state)
+        g.write_keys(self.ini, {'restart_unconfirmed': '0'})
+        # In that session another change and restart.
+        g.write_keys(self.ini, {'stale_readback': '0', 'restart_unconfirmed': '1'})
+        options, reverted = g.prepare(self.ini, self.state)
+        self.assertFalse(reverted)
+        self.assertEqual((options['stale_readback'], options['engine_fps']), ('0', '240'))
+        self.assertEqual(json.loads(self.state.read_text())['last_good']['engine_fps'], '240')
+
     def test_patch_names(self):
         launcher = [
             'Bug Fix - Texture Corruption Fix',

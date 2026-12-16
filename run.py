@@ -140,7 +140,12 @@ def main():
         args = args[2:]
     # As run.sh: relative paths (SANCTUARY_GAME_DIR, SANCTUARY_DATA_DIR, fsr4_shaders/) are from the port.
     os.chdir(PORT)
-    print(f'DW8XL PC Port {port_version()}', flush=True)
+    try:
+        print(f'DW8XL PC Port {port_version()}', flush=True)
+    except OSError:
+        # The output we were given is gone (a restart from an older runtime handed on its log
+        # pipe): carry on without console output rather than stop.
+        sys.stdout = sys.stderr = open(os.devnull, 'w', encoding='utf-8')
     env = os.environ
     caller_env = set(os.environ)  # what the caller set, before dw8xl.ini and profiles add theirs
     data = Path(env.get('SANCTUARY_DATA_DIR', PORT))
@@ -217,7 +222,9 @@ def main():
     if reverted:
         print('Graphics: the last restart never reached the game; previous options restored', flush=True)
     for key, value in graphics_options.environment(graphics).items():  # the environment wins (A/B tests)
-        env.setdefault(key, value)
+        if key not in env:
+            env[key] = value
+            derived.append(key)  # else "Apply and restart" would keep the old value
     if not env.get('SANCTUARY_FSR411_DIR') and not (PORT / 'fsr4_411').is_dir() and (data / 'fsr4_411').is_dir():
         env['SANCTUARY_FSR411_DIR'] = str(data / 'fsr4_411')
 
@@ -454,10 +461,11 @@ def main():
             dmem, vblank = patch_requirements(patch_xml, status.get('applied', []), profile[2], patch_values)
             # By the choices' names ("Resolution Patch - 1440p"), as before the values were parameters.
             applied = [chosen_as.get(n, n) for n in status.get('applied', [])]
-            if dw8_wide and graphics_options.RESOLUTION_PATCH in status.get('applied', []):
-                env.setdefault('SANCTUARY_WIDE_VIEWPORT', f'1920:{dw8_wide}')
-            if dw8_tall and graphics_options.RESOLUTION_PATCH in status.get('applied', []):
-                env.setdefault('SANCTUARY_TALL_VIEWPORT', f'1080:{dw8_tall}')
+            for key, value in (('SANCTUARY_WIDE_VIEWPORT', dw8_wide and f'1920:{dw8_wide}'),
+                               ('SANCTUARY_TALL_VIEWPORT', dw8_tall and f'1080:{dw8_tall}')):
+                if value and graphics_options.RESOLUTION_PATCH in status.get('applied', []) and key not in env:
+                    env[key] = value
+                    derived.append(key)
             engine_fps = graphics_options.applied_engine_fps(applied)
             for key, value in (('SANCTUARY_DMEM_MB', dmem), ('SANCTUARY_VBLANK_HZ', vblank)):
                 if value and key not in env:

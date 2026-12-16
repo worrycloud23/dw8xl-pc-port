@@ -5,6 +5,7 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_voice.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,8 @@ typedef struct {
 _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
-typedef struct { int used, host; Listing *dir; size_t position; char path[512]; } File;
+/* voice: VOICE_NONE, or a file runtime_voice.c serves (read at `offset`, not the host file's). */
+typedef struct { int used, host, voice; Listing *dir; size_t position; int64_t offset; char path[512]; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -262,6 +264,19 @@ static int game_path(const char *p) {
     return (!strncmp(p,"/app0",5) && (!p[5] || p[5]=='/')) ||
            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
 }
+/* The host paths of the game's LINKDATA, for runtime_voice.c. */
+static void voice_paths(void) {
+    char index[1024], bin[1024];
+    if (!translate("/app0/LINKDATA.IDX",index,sizeof(index)) && !translate("/app0/LINKDATA.BIN",bin,sizeof(bin)))
+        runtime_voice_paths(index,bin);
+}
+/* What a game file is to runtime_voice.c (VOICE_NONE for most). */
+static int voice_kind(const char *guest) {
+    static pthread_once_t once=PTHREAD_ONCE_INIT;
+    if (!game_path(guest)) return VOICE_NONE;
+    pthread_once(&once,voice_paths);
+    return runtime_voice_kind(guest);
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
@@ -301,11 +316,12 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     Listing *dir=NULL;
     if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_guest_directory(guest,path);
 #endif
+    const int voice=host>=0 ? voice_kind(guest) : VOICE_NONE;
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
-    files[fd]=(File){.used=1,.host=host,.dir=dir};
+    files[fd]=(File){.used=1,.host=host,.voice=voice,.dir=dir};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -363,7 +379,15 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
-    ssize_t n=host_read(h,buffer,size);
+    File *f=get(fd);
+    ssize_t n;
+    if (f && f->voice) {
+        n=(ssize_t)runtime_voice_pread(f->voice,h,buffer,size,(uint64_t)f->offset);
+        if (n>0) f->offset+=n;
+        if (n<0) { errno=(int)-n; n=-1; }
+    } else {
+        n=host_read(h,buffer,size);
+    }
     if (file_trace()) printf("File trace: read(fd %d, %llu into %p) -> %lld\n",fd,(unsigned long long)size,buffer,(long long)n);
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -373,7 +397,15 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
-    ssize_t n=pread(h,buffer,size,offset);
+    File *f=get(fd);
+    ssize_t n;
+    if (f && f->voice) {
+        n=offset<0 ? -1 : (ssize_t)runtime_voice_pread(f->voice,h,buffer,size,(uint64_t)offset);
+        if (offset<0) errno=EINVAL;
+        else if (n<0) { errno=(int)-n; n=-1; }
+    } else {
+        n=pread(h,buffer,size,offset);
+    }
     if (file_trace()) printf("File trace: pread(fd %d, %llu @%lld into %p) -> %lld\n",fd,(unsigned long long)size,(long long)offset,buffer,(long long)n);
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -402,6 +434,11 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
         if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
         return -EINVAL;
     }
+    if (f->voice) {
+        int64_t base=whence==0 ? 0 : whence==1 ? f->offset : (int64_t)runtime_voice_size(f->voice);
+        if (base+offset<0) return -EINVAL;
+        return f->offset=base+offset;
+    }
     int64_t r=host_lseek(f->host,offset,whence);
     return r<0 ? -errno : r;
 }
@@ -421,7 +458,10 @@ static int64_t do_fstat(int fd,GuestStat *out) {
 #endif
     if (!out) return -EFAULT;
     if (host_fstat(h,&s)) return -errno;
-    convert_stat(&s,out); return 0;
+    convert_stat(&s,out);
+    File *f=get(fd);
+    if (f && f->voice) out->size=(int64_t)runtime_voice_size(f->voice);
+    return 0;
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
     char path[1024]; HostStat s;
@@ -430,7 +470,10 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
     if (!out) return -EFAULT;
     if (host_stat(path,&s)) { int err=errno; if (file_trace()) printf("File trace: stat(%s) -> errno %d\n",guest,err); return -err; }
     if (file_trace()) printf("File trace: stat(%s) -> %lld bytes\n",guest,(long long)s.st_size);
-    convert_stat(&s,out); return 0;
+    convert_stat(&s,out);
+    const int voice=voice_kind(guest);
+    if (voice) out->size=(int64_t)runtime_voice_size(voice);
+    return 0;
 }
 static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
     pthread_mutex_lock(&lock);
