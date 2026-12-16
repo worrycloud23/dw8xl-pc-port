@@ -67,8 +67,12 @@ public:
     /// The proxy of a color target the draw also samples (a feedback loop, e.g. distortion
     /// effects), in the layout for both uses; nullopt when the native image is current.
     /// Always records a barrier: earlier draws' writes become visible to this draw's reads.
+    /// `copy_epoch` (not ~0): the returned target is a per-entry copy of the proxy, taken once
+    /// per epoch, while the draw still renders into the proxy (BeginRenderingFull's feedback
+    /// proxy). AMD without the feedback loop layout cannot sample the proxy it draws (#37).
     std::optional<Target> FeedbackProxy(const VideoCore::Image& image,
-                                        const VideoCore::ImageViewInfo& info);
+                                        const VideoCore::ImageViewInfo& info,
+                                        u64 copy_epoch = ~u64(0));
     /// After FeedbackProxy, when the draw went native after all: the proxy (still holding the
     /// content before the draw) is put back in the layout its descriptor was written with.
     void KeepFeedback(const VideoCore::Image& image, u32 level);
@@ -132,6 +136,12 @@ private:
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         SceneResolution::Coherence state;
+        /// sanctuary (GitHub #37): proxy-sized copy sampled while the proxy is drawn, taken
+        /// once per FeedbackEpoch (AMD, no feedback loop layout); released with the entry.
+        VideoCore::UniqueImage copy;
+        std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> copy_views;
+        vk::ImageLayout copy_layout = vk::ImageLayout::eUndefined;
+        u64 copy_epoch = ~u64(0);
     };
     static constexpr u64 Key(u64 uid, u32 level, u32 stage) {
         return uid << 5 | level << 1 | stage;
@@ -173,6 +183,9 @@ private:
     void CreateResampleResources();
     void Transition(Entry&, vk::ImageAspectFlags, vk::ImageLayout,
                     vk::PipelineStageFlags2, vk::AccessFlags2);
+    void TransitionImage(vk::Image, vk::ImageLayout&, vk::ImageAspectFlags, vk::ImageLayout,
+                         vk::PipelineStageFlags2, vk::AccessFlags2);
+    vk::ImageView CopyView(Entry&, const VideoCore::ImageViewInfo&);
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;

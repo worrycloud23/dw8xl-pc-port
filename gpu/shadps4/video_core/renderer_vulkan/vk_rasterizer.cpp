@@ -3842,6 +3842,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             const auto redirected = [&] {
                 return upscaler->Enabled() && upscaler->RedirectsSampled(image_id);
             };
+            // knack_pc: a color target the draw also samples is read from a copy taken once per
+            // pass (TextureCache::FeedbackCopy); else the feedback loop layout. sanctuary
+            // (GitHub #15): on by default without the feedback loop layout
+            // (AmdPathsOff::FeedbackCopy).
+            static const bool feedback_copy =
+                AmdPathsOff::FeedbackCopy(instance.IsAttachmentFeedbackLoopLayoutSupported());
+            // sanctuary (GitHub #37): on AMD (feedback_copy) a SceneFeedbackProxy draw sampled
+            // the proxy in eGeneral while drawing it (coloured blocks at 2K/4K); it samples a
+            // copy of the proxy taken once per pass instead. SANCTUARY_PROXY_FEEDBACK_COPY=0
+            // restores the old behaviour.
+            static const bool proxy_copy = [] {
+                const char* v = std::getenv("SANCTUARY_PROXY_FEEDBACK_COPY");
+                return !v || *v != '0';
+            }();
             // SceneFeedbackProxy: a color target this draw also samples (DW8XL's distortion
             // effects) reads its proxy in the feedback layout, and BeginRenderingFull draws into
             // that proxy. Natively, each such draw cost a full-screen resolve of the proxy and,
@@ -3849,7 +3863,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (binding_proxy_ok[binding_index] && binding.is_target && image.scene_proxy &&
                 !is_storage && !binding.force_general && !image.info.props.is_depth &&
                 !SanctuaryToggle::Disabled(SanctuaryToggle::SceneFeedbackProxy) && !redirected()) {
-                if (const auto proxy = scene_targets->FeedbackProxy(image, desc.view_info)) {
+                const bool copy = feedback_copy && proxy_copy;
+                if (const auto proxy = scene_targets->FeedbackProxy(
+                        image, desc.view_info, copy ? FeedbackEpoch() : ~u64(0))) {
+                    if (copy) {
+                        static const bool logged = [] {
+                            std::printf("Scene feedback: proxy copy for sampled targets "
+                                        "(AMD, #37)\n");
+                            return true;
+                        }();
+                        (void)logged;
+                    }
                     image.usage.texture = 1u;
                     image.binding.proxy_feedback = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
@@ -3915,12 +3939,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 set_ok = false;
                 continue;
             }
-            // knack_pc: a color target the draw also samples is read from a copy taken once per
-            // pass (TextureCache::FeedbackCopy); else the feedback loop layout. It did not change
-            // Knack's smoke noise (2026-10-22). sanctuary (GitHub #15): on by default without the
-            // feedback loop layout (AmdPathsOff::FeedbackCopy).
-            static const bool feedback_copy =
-                AmdPathsOff::FeedbackCopy(instance.IsAttachmentFeedbackLoopLayoutSupported());
+            // It did not change Knack's smoke noise (2026-10-22).
             if (feedback_copy && binding.is_target && !binding.force_general && !is_storage &&
                 !image.info.props.is_depth) {
                 const auto copy_id = texture_cache.FeedbackCopy(image_id, FeedbackEpoch());

@@ -228,21 +228,26 @@ void SceneTargets::SetStage(bool post) {
         recent = {};
     }
 }
-void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLayout layout,
-                               vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
+void SceneTargets::TransitionImage(vk::Image image, vk::ImageLayout& current,
+                                   vk::ImageAspectFlags aspect, vk::ImageLayout layout,
+                                   vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
     scheduler.EndRendering();
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
         .dstStageMask = stages, .dstAccessMask = access,
-        .oldLayout = e.layout, .newLayout = layout,
-        .image = e.image, .subresourceRange = {aspect, 0, 1, 0, 1},
+        .oldLayout = current, .newLayout = layout,
+        .image = image, .subresourceRange = {aspect, 0, 1, 0, 1},
     };
     PassStats::Barrier(std::source_location::current(), 1, 0, 0);
     scheduler.Record([barrier](vk::CommandBuffer cmd) {
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     });
-    e.layout = layout;
+    current = layout;
+}
+void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLayout layout,
+                              vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
+    TransitionImage(e.image, e.layout, aspect, layout, stages, access);
 }
 void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     copying = true;
@@ -823,8 +828,21 @@ vk::ImageLayout SceneTargets::FeedbackLayout() const {
                ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
                : vk::ImageLayout::eGeneral;
 }
+vk::ImageView SceneTargets::CopyView(Entry& e, const VideoCore::ImageViewInfo& info) {
+    for (const auto& [key, view] : e.copy_views) {
+        if (key == info) return *view;
+    }
+    auto view = Check(instance.GetDevice().createImageViewUnique({
+        .image = e.copy, .viewType = vk::ImageViewType::e2D, .format = info.format,
+        .components = info.mapping,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+    const auto result = *view;
+    e.copy_views.emplace_back(info, std::move(view));
+    return result;
+}
 std::optional<SceneTargets::Target> SceneTargets::FeedbackProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, u64 copy_epoch) {
     const u32 level = info.range.base.level;
     if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
@@ -836,7 +854,74 @@ std::optional<SceneTargets::Target> SceneTargets::FeedbackProxy(
                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eColorAttachmentRead |
                    vk::AccessFlagBits2::eColorAttachmentWrite);
-    return MakeTarget(e, image, info);
+    if (copy_epoch == ~u64(0)) {
+        return MakeTarget(e, image, info);
+    }
+    // sanctuary (GitHub #37): AMD without the feedback loop layout sampled the proxy in
+    // eGeneral while drawing it (coloured blocks at 2K/4K). The draw still goes into the proxy
+    // (FeedbackLayout, the layout BeginRenderingFull's Attachment expects); the sampler reads a
+    // copy taken once per pass instead (same semantics as TextureCache::FeedbackCopy).
+    const auto& extent = e.image.image_ci.extent;
+    const auto& format = e.image.image_ci.format;
+    if (!e.copy || e.copy.image_ci.extent != extent || e.copy.image_ci.format != format) {
+        if (e.copy) {
+            // The proxy (or its format) changed: release the old copy once the GPU is done.
+            auto old_image = std::move(e.copy);
+            auto old_views = std::move(e.copy_views);
+            scheduler.DeferOperation(
+                [old_image = std::move(old_image), old_views = std::move(old_views)]() mutable {
+                    old_views.clear();
+                    old_image.Destroy();
+                });
+        }
+        e.copy = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
+        // The proxy's create info (its flags: views may reinterpret the format, as on the proxy).
+        auto ci = e.image.image_ci;
+        ci.pNext = nullptr;
+        ci.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+                   vk::ImageUsageFlagBits::eTransferDst;
+        ci.initialLayout = vk::ImageLayout::eUndefined;
+        e.copy.Create(ci);
+        e.copy_layout = vk::ImageLayout::eUndefined;
+        e.copy_epoch = ~u64(0);
+        e.copy_views.clear();
+    }
+    if (e.copy_epoch != copy_epoch) {
+        // BindTextures runs before BeginRenderingFull: the copy is recorded before this pass's
+        // rendering starts (as Runtime::CopyImage in the native FeedbackCopy path).
+        constexpr auto transfer = vk::PipelineStageFlagBits2::eTransfer;
+        Transition(e, image.aspect_mask, vk::ImageLayout::eTransferSrcOptimal, transfer,
+                   vk::AccessFlagBits2::eTransferRead);
+        TransitionImage(e.copy, e.copy_layout, vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eTransferDstOptimal, transfer,
+                        vk::AccessFlagBits2::eTransferWrite);
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .extent = extent,
+        };
+        const vk::Image src = e.image;
+        const vk::Image dst = e.copy;
+        scheduler.Record([src, dst, region](vk::CommandBuffer cmd) {
+            cmd.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                          vk::ImageLayout::eTransferDstOptimal, region);
+        });
+        // Proxy back to the feedback layout BeginRenderingFull draws it in; copy readable.
+        Transition(e, image.aspect_mask, FeedbackLayout(),
+                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                   vk::AccessFlagBits2::eColorAttachmentRead |
+                       vk::AccessFlagBits2::eColorAttachmentWrite);
+        TransitionImage(e.copy, e.copy_layout, vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eVertexShader |
+                            vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderSampledRead);
+        e.copy_epoch = copy_epoch;
+    }
+    const auto copy_view = CopyView(e, info);
+    return Target{e.copy, copy_view, e.copy_layout, e.image.image_ci.usage,
+                  vk::Extent2D{extent.width, extent.height}};
 }
 void SceneTargets::KeepFeedback(const VideoCore::Image& image, u32 level) {
     const auto it = entries.find(Key(image.image_uid, level, Index()));
