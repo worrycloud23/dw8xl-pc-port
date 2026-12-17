@@ -605,8 +605,9 @@ class Launcher(tk.Tk):
         voice_browse = ttk.Button(voice, text=tr('浏览…'), command=lambda: self.pick_dir('voice_dir', self.check_voice))
         voice_browse.grid(row=0, column=1, padx=4)
         for widget in (voice_entry, voice_browse):
-            self.tip(widget, tr('另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN。'
-                                '游戏会改用其中的语音，你自己的游戏文件不会被改动。'))
+            self.tip(widget, tr('另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN'
+                                '（LINKDATA1、LINKDATA2 和 movie 文件夹也会用上）。对话、战斗语音和过场动画'
+                                '会改用其中的，你自己的游戏文件不会被改动。'))
         self.voice_label = ttk.Label(voice, textvariable=self.v['voice_status'], foreground='#555',
                                      justify='left', wraplength=600)
         self.voice_label.grid(row=1, column=0, columnspan=2, sticky='w')

@@ -1,12 +1,16 @@
 /* Voices from another copy of the game (GitHub #36). SANCTUARY_VOICE_DIR: a folder holding the
- * LINKDATA.IDX and LINKDATA.BIN of a PS4 release with the wanted voices (the Asian or Japanese
- * one, for Japanese voices on CUSA00365). The game's own files are not changed:
- *   - LINKDATA.BIN reads as the game's file with the other copy's voice entries after its end;
- *   - LINKDATA.IDX reads as the game's index with those entries pointing there.
- * Voice entries: uncompressed entries of LINKDATA.BIN (the index has 32-byte records: offset,
- * size, stored size, flags; docs/RE/04-linkdata.md) whose sizes differ between the two copies and
- * that hold RIFF clips, with the same clip count in both (the first word). SANCTUARY_VOICE_SLOTS=all
- * also takes the voice entries of equal size (a test with two copies of one release). */
+ * LINKDATA*.IDX and LINKDATA*.BIN of a PS4 release with the wanted voices (the Asian or Japanese
+ * one, for Japanese voices on CUSA00365). The game's own files are not changed. For each of the
+ * four packs (LINKDATA, LINKDATA1, LINKDATA2, LINKDATA3) found in both:
+ *   - LINKDATA*.BIN reads as the game's file with the other copy's voice entries after its end;
+ *   - LINKDATA*.IDX reads as the game's index with those entries pointing there.
+ * Voice entries: uncompressed entries (the index has 32-byte records: offset, size, stored size,
+ * flags; docs/RE/04-linkdata.md) whose sizes differ between the two copies and that hold sound in
+ * both: RIFF clips (LINKDATA: dialogue) or wave banks ("_HBW", LINKDATA1/2: the officers' voices in
+ * battle), with the same entry count in both (the first word). SANCTUARY_VOICE_SLOTS=all also
+ * takes the voice entries of equal size (a test with two copies of one release).
+ * The story cutscenes are movies with their own sound (/app0/movie/NNN.mp4): a movie of the same
+ * name under SANCTUARY_VOICE_DIR/movie is played instead (runtime_voice_movie). */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_voice.h"
@@ -28,18 +32,21 @@
 
 #define RECORD 32
 #define ALIGN 0x100
-#define MAX_SEGMENTS 64
+#define MAX_SEGMENTS 512
+#define PACKS 4
 typedef struct { uint64_t offset, size, stored, flags; } Record;
 typedef struct { uint64_t virt, donor, stored; } Segment;
-static struct {
+static const char *const pack_names[PACKS]={"LINKDATA","LINKDATA1","LINKDATA2","LINKDATA3"};
+typedef struct {
     int active, donor;
     unsigned char *index;
     uint64_t index_size, base_size, size;
-    Segment segments[MAX_SEGMENTS];
+    Segment *segments;          /* sorted by `virt` */
     unsigned count;
-} voice;
+    char game_index[1024], game_bin[1024];
+} Pack;
+static Pack packs[PACKS];
 static pthread_once_t once=PTHREAD_ONCE_INIT;
-static char game_index[1024], game_bin[1024];
 
 static uint64_t align(uint64_t v) { return (v+ALIGN-1)&~(uint64_t)(ALIGN-1); }
 static unsigned char *read_whole(const char *path,uint64_t *size) {
@@ -58,46 +65,48 @@ static Record record(const unsigned char *index,unsigned slot) {
 static int read_at(int fd,void *buffer,uint64_t size,uint64_t offset) {
     return pread(fd,buffer,size,(int64_t)offset)==(ssize_t)size;
 }
-static int has_riff(int fd,uint64_t offset,uint64_t size) {
+/* RIFF clips or a wave bank header ("_HBW0000") in the first 64 KiB of an entry. */
+static int has_sound(int fd,uint64_t offset,uint64_t size) {
     static unsigned char head[65536];
     uint64_t n=size<sizeof(head) ? size : sizeof(head);
     if (!read_at(fd,head,n,offset)) return 0;
-    for (uint64_t i=0;i+4<=n;++i) if (!memcmp(head+i,"RIFF",4)) return 1;
+    for (uint64_t i=0;i+4<=n;++i)
+        if (!memcmp(head+i,"RIFF",4) || !memcmp(head+i,"_HBW",4)) return 1;
     return 0;
 }
-static void init(void) {
-    const char *dir=getenv("SANCTUARY_VOICE_DIR");
-    if (!dir || !*dir || !game_index[0]) return;
-    const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
-    int all=slots && !strcmp(slots,"all");
+/* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
+static int init_pack(unsigned p,const char *dir,int all,uint64_t *bytes_out,unsigned *skipped_out) {
+    Pack *pk=&packs[p];
+    if (!pk->game_index[0]) return 0;
     char donor_index[1100], donor_bin[1100];
-    snprintf(donor_index,sizeof(donor_index),"%s/LINKDATA.IDX",dir);
-    snprintf(donor_bin,sizeof(donor_bin),"%s/LINKDATA.BIN",dir);
+    snprintf(donor_index,sizeof(donor_index),"%s/%s.IDX",dir,pack_names[p]);
+    snprintf(donor_bin,sizeof(donor_bin),"%s/%s.BIN",dir,pack_names[p]);
     uint64_t ours_size, theirs_size;
-    unsigned char *ours=read_whole(game_index,&ours_size), *theirs=read_whole(donor_index,&theirs_size);
-    int own=open(game_bin,O_RDONLY|O_BINARY_FLAG), donor=open(donor_bin,O_RDONLY|O_BINARY_FLAG);
+    unsigned char *ours=read_whole(pk->game_index,&ours_size), *theirs=read_whole(donor_index,&theirs_size);
+    int own=open(pk->game_bin,O_RDONLY|O_BINARY_FLAG), donor=open(donor_bin,O_RDONLY|O_BINARY_FLAG);
     const int64_t base_size=own>=0 ? (int64_t)file_size(own) : -1;
-    const char *problem=!theirs ? "LINKDATA.IDX missing" : donor<0 ? "LINKDATA.BIN missing"
-        : !ours || own<0 ? "the game's LINKDATA not found"
-        : ours_size!=theirs_size || ours_size%RECORD ? "its LINKDATA.IDX is of another layout"
-        : base_size<=0 ? "the game's LINKDATA.BIN cannot be read" : NULL;
+    const char *problem=!theirs ? "IDX missing" : donor<0 ? "BIN missing"
+        : !ours || own<0 ? "the game's file not found"
+        : ours_size!=theirs_size || ours_size%RECORD ? "its IDX is of another layout"
+        : base_size<=0 ? "the game's BIN cannot be read" : NULL;
+    Segment *segments=problem ? NULL : malloc(sizeof(Segment)*MAX_SEGMENTS);
+    if (!problem && !segments) problem="out of memory";
     if (problem) {
-        printf("Voice: %s: %s; the game's own voices are used\n",dir,problem);
+        printf("Voice: %s/%s: %s; the game's own one is used\n",dir,pack_names[p],problem);
         free(ours); free(theirs); if (own>=0) close(own); if (donor>=0) close(donor);
-        return;
+        return 0;
     }
-    voice.base_size=(uint64_t)base_size;
-    uint64_t end=align(voice.base_size), bytes=0;
-    unsigned skipped=0;
-    for (unsigned i=0;i<ours_size/RECORD && voice.count<MAX_SEGMENTS;++i) {
+    uint64_t end=align((uint64_t)base_size), bytes=0;
+    unsigned count=0, skipped=0;
+    for (unsigned i=0;i<ours_size/RECORD && count<MAX_SEGMENTS;++i) {
         Record a=record(ours,i), b=record(theirs,i);
-        if (!a.size || !b.size || a.flags || b.flags || b.stored!=b.size || b.size<4) continue;
+        if (!a.size || !b.size || a.flags || b.flags || a.stored!=a.size || b.stored!=b.size || b.size<4) continue;
         if (a.size==b.size && !all) continue;
-        if (!has_riff(donor,b.offset,b.size) || !has_riff(own,a.offset,a.size)) continue;
-        uint32_t clips_a, clips_b;
-        if (!read_at(own,&clips_a,4,a.offset) || !read_at(donor,&clips_b,4,b.offset)) continue;
-        if (clips_a!=clips_b) { ++skipped; continue; }
-        voice.segments[voice.count++]=(Segment){end,b.offset,b.stored};
+        if (!has_sound(donor,b.offset,b.size) || !has_sound(own,a.offset,a.size)) continue;
+        uint32_t entries_a, entries_b;
+        if (!read_at(own,&entries_a,4,a.offset) || !read_at(donor,&entries_b,4,b.offset)) continue;
+        if (entries_a!=entries_b) { ++skipped; continue; }
+        segments[count++]=(Segment){end,b.offset,b.stored};
         b.offset=end;
         memcpy(ours+(size_t)i*RECORD,&b,RECORD);
         end=align(end+b.stored);
@@ -105,22 +114,36 @@ static void init(void) {
     }
     close(own);
     free(theirs);
-    if (!voice.count) {
-        printf("Voice: %s: no voice entries to take (%u with another clip count); the game's own "
-               "voices are used\n",dir,skipped);
-        free(ours); close(donor);
-        return;
-    }
-    voice.index=ours; voice.index_size=ours_size;
-    voice.donor=donor; voice.size=end;
-    voice.active=1;
-    printf("Voice: %u voice entries (%.0f MB) read from %s",voice.count,(double)bytes/(1<<20),dir);
-    if (skipped) printf("; %u left to the game (another clip count)",skipped);
+    *skipped_out+=skipped;
+    if (!count) { free(ours); free(segments); close(donor); return 0; }
+    pk->index=ours; pk->index_size=ours_size;
+    pk->base_size=(uint64_t)base_size;
+    pk->segments=segments; pk->count=count;
+    pk->donor=donor; pk->size=end;
+    pk->active=1;
+    *bytes_out+=bytes;
+    printf("Voice: %s: %u entries (%.0f MB)",pack_names[p],count,(double)bytes/(1<<20));
+    if (skipped) printf("; %u left to the game (another entry count)",skipped);
     printf("\n");
+    return 1;
 }
-void runtime_voice_paths(const char *index,const char *bin) {
-    snprintf(game_index,sizeof(game_index),"%s",index);
-    snprintf(game_bin,sizeof(game_bin),"%s",bin);
+static void init(void) {
+    const char *dir=getenv("SANCTUARY_VOICE_DIR");
+    if (!dir || !*dir) return;
+    const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
+    const int all=slots && !strcmp(slots,"all");
+    uint64_t bytes=0;
+    unsigned skipped=0, used=0, entries=0;
+    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
+    if (!used) printf("Voice: %s: no voice entries to take (%u with another entry count); the game's "
+                      "own voices are used\n",dir,skipped);
+    else printf("Voice: %u voice entries (%.0f MB) from %u pack(s) read from %s\n",entries,
+                (double)bytes/(1<<20),used,dir);
+}
+void runtime_voice_paths(unsigned pack,const char *index,const char *bin) {
+    if (pack>=PACKS) return;
+    snprintf(packs[pack].game_index,sizeof(packs[pack].game_index),"%s",index);
+    snprintf(packs[pack].game_bin,sizeof(packs[pack].game_bin),"%s",bin);
 }
 /* The file at the root of the game: /app0/<name>, /hostapp/<name> or a relative <name>. */
 static int is_name(const char *guest,const char *name) {
@@ -130,43 +153,61 @@ static int is_name(const char *guest,const char *name) {
     while (*base=='/') ++base;
     return !strchr(base,'/') && !strcasecmp(base,name);
 }
+/* Kind: 0, or 1 + pack * 2 + (1 for the BIN). */
 int runtime_voice_kind(const char *guest) {
     if (!guest || !getenv("SANCTUARY_VOICE_DIR")) return VOICE_NONE;
-    int kind=is_name(guest,"LINKDATA.IDX") ? VOICE_INDEX : is_name(guest,"LINKDATA.BIN") ? VOICE_DATA : VOICE_NONE;
+    int kind=VOICE_NONE;
+    char name[32];
+    for (unsigned p=0;p<PACKS && !kind;++p) {
+        snprintf(name,sizeof(name),"%s.IDX",pack_names[p]);
+        if (is_name(guest,name)) kind=1+(int)p*2;
+        snprintf(name,sizeof(name),"%s.BIN",pack_names[p]);
+        if (is_name(guest,name)) kind=2+(int)p*2;
+    }
     if (kind==VOICE_NONE) return kind;
     pthread_once(&once,init);
-    return voice.active ? kind : VOICE_NONE;
+    return packs[(kind-1)/2].active ? kind : VOICE_NONE;
 }
+static int is_index(int kind) { return (kind-1)%2==0; }
 uint64_t runtime_voice_size(int kind) {
-    return kind==VOICE_INDEX ? voice.index_size : voice.size;
+    const Pack *pk=&packs[(kind-1)/2];
+    return is_index(kind) ? pk->index_size : pk->size;
+}
+/* The segment holding `at` or the first after it (count when none). */
+static unsigned segment_at(const Pack *pk,uint64_t at) {
+    unsigned lo=0, hi=pk->count;
+    while (lo<hi) {
+        unsigned mid=(lo+hi)/2;
+        if (align(pk->segments[mid].virt+pk->segments[mid].stored)<=at) lo=mid+1; else hi=mid;
+    }
+    return lo;
 }
 int64_t runtime_voice_pread(int kind,int host,void *buffer,uint64_t size,uint64_t offset) {
+    const Pack *pk=&packs[(kind-1)/2];
     uint64_t total=runtime_voice_size(kind);
     if (offset>=total) return 0;
     if (size>total-offset) size=total-offset;
-    if (kind==VOICE_INDEX) { memcpy(buffer,voice.index+offset,size); return (int64_t)size; }
+    if (is_index(kind)) { memcpy(buffer,pk->index+offset,size); return (int64_t)size; }
     unsigned char *out=buffer;
     uint64_t done=0;
     while (done<size) {
         uint64_t at=offset+done, want=size-done;
         ssize_t n;
-        if (at<voice.base_size) {
-            if (want>voice.base_size-at) want=voice.base_size-at;
+        if (at<pk->base_size) {
+            if (want>pk->base_size-at) want=pk->base_size-at;
             n=pread(host,out+done,want,(int64_t)at);
         } else {
-            const Segment *seg=NULL;
-            for (unsigned i=0;i<voice.count;++i)
-                if (at>=voice.segments[i].virt && at<align(voice.segments[i].virt+voice.segments[i].stored)) { seg=&voice.segments[i]; break; }
-            if (!seg || at>=seg->virt+seg->stored) {       /* alignment padding */
-                uint64_t next=seg ? align(seg->virt+seg->stored) : align(voice.base_size);
-                for (unsigned i=0;i<voice.count && !seg;++i) if (voice.segments[i].virt>at) { next=voice.segments[i].virt; break; }
+            const unsigned i=segment_at(pk,at);
+            const Segment *seg=i<pk->count ? &pk->segments[i] : NULL;
+            if (!seg || at<seg->virt || at>=seg->virt+seg->stored) {   /* alignment padding */
+                uint64_t next=!seg ? total : at<seg->virt ? seg->virt : align(seg->virt+seg->stored);
                 if (next<=at) next=at+1;
                 if (want>next-at) want=next-at;
                 memset(out+done,0,want);
                 n=(ssize_t)want;
             } else {
                 if (want>seg->virt+seg->stored-at) want=seg->virt+seg->stored-at;
-                n=pread(voice.donor,out+done,want,(int64_t)(seg->donor+(at-seg->virt)));
+                n=pread(pk->donor,out+done,want,(int64_t)(seg->donor+(at-seg->virt)));
             }
         }
         if (n<0) return done ? (int64_t)done : -errno;
@@ -174,4 +215,20 @@ int64_t runtime_voice_pread(int kind,int host,void *buffer,uint64_t size,uint64_
         done+=(uint64_t)n;
     }
     return (int64_t)done;
+}
+int runtime_voice_movie(const char *rest,char *out,size_t size) {
+    const char *dir=getenv("SANCTUARY_VOICE_DIR");
+    if (!dir || !*dir || !rest) return 0;
+    while (rest[0]=='/' && rest[1]=='/') ++rest;
+    if (strncasecmp(rest,"/movie/",7) || strchr(rest+7,'/')) return 0;
+    char path[1024];
+    if ((size_t)snprintf(path,sizeof(path),"%s%s",dir,rest)>=sizeof(path) || strlen(path)>=size) return 0;
+    const int fd=open(path,O_RDONLY|O_BINARY_FLAG);
+    if (fd<0) return 0;
+    close(fd);
+    static int logged;
+    if (!__atomic_exchange_n(&logged,1,__ATOMIC_RELAXED))
+        printf("Voice: movies read from %s/movie (first: %s)\n",dir,rest+7);
+    snprintf(out,size,"%s",path);
+    return 1;
 }

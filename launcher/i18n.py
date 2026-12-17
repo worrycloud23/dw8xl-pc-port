@@ -144,9 +144,10 @@ EN = {
     '更新补丁目录（可选）': 'Update folder (optional)',
     'DLC 文件夹（可选）': 'DLC folder (optional)',
     '语音数据（可选）': 'Voice data (optional)',
-    '另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN。游戏会改用其中的语音，你自己的游戏文件不会被改动。':
+    '另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN（LINKDATA1、LINKDATA2 和 movie 文件夹也会用上）。对话、战斗语音和过场动画会改用其中的，你自己的游戏文件不会被改动。':
         'The game folder of another release (e.g. the Asian or Japanese one) with LINKDATA.IDX and '
-        'LINKDATA.BIN. The game uses its voices; your own game files are not changed.',
+        'LINKDATA.BIN (LINKDATA1, LINKDATA2 and the movie folder are used too). Dialogue, battle '
+        'voices and cutscenes come from there; your own game files are not changed.',
     '未设置：使用游戏自带的语音。': 'Not set: the game\'s own voices.',
     '这个文件夹里没有 LINKDATA.IDX 和 LINKDATA.BIN。': 'This folder has no LINKDATA.IDX and LINKDATA.BIN.',
     '启动时比较两份索引，只换语音；结果写在 run.log 的「Voice:」一行。':
