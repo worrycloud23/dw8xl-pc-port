@@ -493,6 +493,14 @@ __asm__(".text\n.globl thread_yield_entry\nthread_yield_entry:\n"
 const char *runtime_eventflag_name(void *handle);
 /* The worker object (0xc45bf0): vtable 0x119a9e0, references, thread, event flag, loop, queue. */
 typedef struct { uint64_t vtable; int32_t references, pad; void *thread, *flag; uint64_t loop; const unsigned char *queue; } JobWorker;
+/* The code's places in 1.04 and in 1.00 (no update; GitHub #40): the wait loop's return address,
+ * the worker's vtable, its loop and the per-job function. */
+typedef struct { uintptr_t wait_return, vtable, loop, run; } JobQueueCode;
+static const JobQueueCode job_code[]={
+    {0xabd5b5,0x119a9e0,0xabc8c0,0xabcaa0},     /* 1.04 */
+    {0xa9d9b5,0x1174240,0xa9ccc0,0xa9cea0},     /* 1.00 */
+};
+static _Thread_local const JobQueueCode *job_place;
 typedef ABI const void *(*JobRun)(const unsigned char *queue, const void *job);
 /* Whether the worker thread has ended (its loop returned: woken with nothing to do). */
 static int job_worker_ended(const JobWorker *worker) {
@@ -515,7 +523,7 @@ static void job_queue_run(const unsigned char *queue, const unsigned char *buffe
     uint32_t *count=(uint32_t *)(buffers+0x20+index*0x18);
     const uint32_t jobs=*count;
     const void *job=*(const void *const *)(buffers+0x10+index*0x18);
-    const JobRun run=(JobRun)(uintptr_t)(image+0xabcaa0);
+    const JobRun run=(JobRun)(uintptr_t)(image+job_place->run);
     for (uint32_t i=0;i<jobs;++i) job=run(queue,job);
     *(volatile uint32_t *)(buffers+0x1c+index*0x18)=0;
     *(volatile uint32_t *)count=0;
@@ -539,12 +547,12 @@ static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
         return;
     }
     const JobWorker *worker=*(const JobWorker *const *)(buffers+8);
-    const int ours=worker->vtable==(uint64_t)(uintptr_t)(image+0x119a9e0) && worker->queue==queue;
+    const int ours=worker->vtable==(uint64_t)(uintptr_t)(image+job_place->vtable) && worker->queue==queue;
     /* The worker's loop returns when it is woken with nothing to do, and its thread ends; the
      * queue then waits forever (#34, a freeze when a mode loads). Its jobs are run here as the
      * loop 0xabc8c0 runs them (0xabcaa0 per job), and the count cleared as it clears it. Once a
      * queue's worker is seen ended (after a second's wait), later waits on it check at once. */
-    const int runnable=ours && worker->loop==(uint64_t)(uintptr_t)(image+0xabc8c0);
+    const int runnable=ours && worker->loop==(uint64_t)(uintptr_t)(image+job_place->loop);
     if (runnable && job_queue_orphaned(queue) && job_worker_ended(worker)) { job_queue_run(queue,buffers,index); spin_count=NULL; return; }
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC,&now);
@@ -570,7 +578,13 @@ static void job_queue_spin(const unsigned char *queue, const uint32_t *count) {
 ABI int32_t thread_yield_spin(const unsigned char *queue, const uint32_t *count, uintptr_t ret) {
     static const unsigned char wait_loop[5]={0x83,0x3b,0x00,0x75,0xf6};  /* cmpl $0,(%rbx); jne <yield> */
     const unsigned char *image=runtime_image_base();
-    if (image && ret-(uintptr_t)image==0xabd5b5 && !memcmp((const void *)ret,wait_loop,5)) job_queue_spin(queue,count);
+    if (image)
+        for (size_t i=0;i<sizeof(job_code)/sizeof(*job_code);++i)
+            if (ret-(uintptr_t)image==job_code[i].wait_return && !memcmp((const void *)ret,wait_loop,5)) {
+                job_place=&job_code[i];
+                job_queue_spin(queue,count);
+                break;
+            }
     sched_yield();
     return 0;
 }
