@@ -259,11 +259,14 @@ def main():
         except (OSError, subprocess.TimeoutExpired):
             pass
     style, _, pad_name = gamepad.resolve(choice, probe_output)
+    variant = ''
     if style == 'xbox':
         import button_icons
         icons = out / 'button_icons'
         try:
-            count = button_icons.build(icons, env.get('SANCTUARY_PAD_MAP', ''))
+            variant = env.get('SANCTUARY_GLYPH_VARIANT') or \
+                graphics_options.read_ini(env['SANCTUARY_CONFIG']).get('glyph_variant', '')
+            count = button_icons.build(icons, env.get('SANCTUARY_PAD_MAP', ''), variant)
         except OSError as error:
             print(f'Button icons: {error}', flush=True)
             count = 0
@@ -273,6 +276,7 @@ def main():
         else:
             style = 'playstation'
     print(f'Button icons: {"xbox" if style == "xbox" else "playstation"}'
+          + (f', {variant} style' if style == 'xbox' and variant else '')
           + (f' ({pad_name})' if pad_name else ''), flush=True)
 
     game = Path(env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243'))

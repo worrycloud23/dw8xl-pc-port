@@ -144,6 +144,9 @@ EN = {
     '更新补丁目录（可选）': 'Update folder (optional)',
     'DLC 文件夹（可选）': 'DLC folder (optional)',
     '语音数据（可选）': 'Voice data (optional)',
+    'Xbox 图标样式': 'Xbox icon style',
+    '重绘版': 'Redrawn',
+    'PC 版 mod 原图': 'PC mod originals',
     '另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN（LINKDATA1、LINKDATA2 和 movie 文件夹也会用上）。对话、战斗语音和过场动画会改用其中的，你自己的游戏文件不会被改动。':
         'The game folder of another release (e.g. the Asian or Japanese one) with LINKDATA.IDX and '
         'LINKDATA.BIN (LINKDATA1, LINKDATA2 and the movie folder are used too). Dialogue, battle '

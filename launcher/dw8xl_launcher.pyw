@@ -81,10 +81,12 @@ INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rc
                 'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
-                'glyph_style': 'auto', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
+                'glyph_style': 'auto', 'glyph_variant': 'drawn', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
                 'dlss_preset': 'default'}
 # dw8xl.ini glyph_style: the button icons in the game (run.py, scripts/button_icons.py).
 GLYPH_STYLES = [('auto', tr('自动（按连接的手柄）')), ('xbox', 'Xbox'), ('playstation', 'PlayStation')]
+# dw8xl.ini glyph_variant: which drawing of the Xbox icons (scripts/button_icons.py VARIANT_DIRS).
+GLYPH_VARIANTS = [('drawn', tr('重绘版')), ('pc', tr('PC 版 mod 原图'))]
 TEMPORAL_AA = [('off', tr('关')), ('fsr3', 'FSR 3'), ('dlss', tr('DLSS（NVIDIA RTX）'))]
 # dw8xl.ini preset: the 3D scene's size for FSR 3 / DLSS, the output divided by
 # SceneResolution::PresetScale (docs/RESOLUTION.md); stored values, listed by size. The in-game menu
@@ -449,6 +451,7 @@ class Launcher(tk.Tk):
             'mouse_camera': tk.BooleanVar(value=ini['mouse_camera'] == '1'),
             'mouse_aim_sensitivity': tk.IntVar(value=int(ini['mouse_aim_sensitivity'] or 100)),
             'glyph_style': tk.StringVar(value=dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1])),
+            'glyph_variant': tk.StringVar(value=dict(GLYPH_VARIANTS).get(ini['glyph_variant'], GLYPH_VARIANTS[0][1])),
             # A size the list has not got (set by hand) is shown as it is and kept.
             'aspect': tk.StringVar(value=dict(ASPECTS).get(ini['render_resolution'], ini['render_resolution'])),
             'output_res': tk.StringVar(value=output_label(ini['render_resolution'], ini['output_res'])),
@@ -763,8 +766,13 @@ class Launcher(tk.Tk):
             self.symbol_label(page, label).grid(row=1 + i, column=0, sticky='w', pady=2, padx=(0, 12))
             ttk.Combobox(page, textvariable=self.pad_vars[button], values=names, state='readonly', width=22).grid(
                 row=1 + i, column=1, sticky='w', pady=2)
-        self.row(page, 11, tr('按键图标'), ttk.Combobox(page, textvariable=self.v['glyph_style'], state='readonly',
-                                                     width=36, values=[n for _, n in GLYPH_STYLES]))
+        glyphs = ttk.Frame(page)
+        ttk.Combobox(glyphs, textvariable=self.v['glyph_style'], state='readonly',
+                     width=36, values=[n for _, n in GLYPH_STYLES]).pack(side='left')
+        ttk.Label(glyphs, text=tr('Xbox 图标样式')).pack(side='left', padx=(12, 4))
+        ttk.Combobox(glyphs, textvariable=self.v['glyph_variant'], state='readonly',
+                     width=16, values=[n for _, n in GLYPH_VARIANTS]).pack(side='left')
+        self.row(page, 11, tr('按键图标'), glyphs)
         self.row(page, 12, tr('震动强度'), ttk.Scale(page, from_=0, to=100, variable=self.v['vibration'], length=220))
         speaker = ttk.Frame(page)
         ttk.Scale(speaker, from_=0, to=100, variable=self.v['pad_speaker'], length=220).pack(side='left')
@@ -1346,6 +1354,7 @@ class Launcher(tk.Tk):
                    'mouse_camera': int(self.v['mouse_camera'].get()),
                    'mouse_aim_sensitivity': int(self.v['mouse_aim_sensitivity'].get()),
                    'glyph_style': {n: k for k, n in GLYPH_STYLES}.get(self.v['glyph_style'].get(), 'auto'),
+                   'glyph_variant': {n: k for k, n in GLYPH_VARIANTS}.get(self.v['glyph_variant'].get(), 'drawn'),
                    'temporal_aa': temporal_aa,
                    'preset': {n: k for k, n in PRESETS}.get(self.v['preset'].get(), '0'),
                    'dlss_preset': {n: k for k, n in DLSS_MODELS}.get(self.v['dlss_preset'].get(), 'default'),

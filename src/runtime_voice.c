@@ -5,10 +5,11 @@
  *   - LINKDATA*.BIN reads as the game's file with the other copy's voice entries after its end;
  *   - LINKDATA*.IDX reads as the game's index with those entries pointing there.
  * Voice entries: uncompressed entries (the index has 32-byte records: offset, size, stored size,
- * flags; docs/RE/04-linkdata.md) whose sizes differ between the two copies and that hold sound in
- * both: RIFF clips (LINKDATA: dialogue) or wave banks ("_HBW", LINKDATA1/2: the officers' voices in
- * battle), with the same entry count in both (the first word). SANCTUARY_VOICE_SLOTS=all also
- * takes the voice entries of equal size (a test with two copies of one release).
+ * flags; docs/RE/04-linkdata.md) that hold sound in both copies: RIFF clips (LINKDATA: dialogue) or
+ * wave banks ("_HBW", LINKDATA1/2: the officers' voices in battle and in the story scenes), with the
+ * same entry count in both (the first word). Many wave banks have the same size in the English and
+ * the Asian release (GitHub #36: 128 of LINKDATA2's 155), so equal sizes are taken too; a bank
+ * without voices is the same in both. SANCTUARY_VOICE_SLOTS=differ: only entries of another size.
  * The story cutscenes are movies with their own sound (/app0/movie/NNN.mp4): a movie of the same
  * name under SANCTUARY_VOICE_DIR/movie is played instead (runtime_voice_movie). */
 #define _GNU_SOURCE
@@ -131,7 +132,7 @@ static void init(void) {
     const char *dir=getenv("SANCTUARY_VOICE_DIR");
     if (!dir || !*dir) return;
     const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
-    const int all=slots && !strcmp(slots,"all");
+    const int all=!(slots && !strcmp(slots,"differ"));
     uint64_t bytes=0;
     unsigned skipped=0, used=0, entries=0;
     for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
