@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+// sanctuary (GitHub #19): some pixel shaders build a per-pixel 2x2 parity/dither mask from
+// FragCoord, e.g. fract(fma(0.5, FragCoord.x, -0.25)) -> bitcast -> bitwise and 0x7fffffff,
+// which gives +/-0.25 on alternating columns/rows. The backend emits FragCoord scaled by
+// native (1920/1080) / scene size so that screen-space UVs and texelFetch stay in guest pixels.
+// At a non-integer scale (1920 -> 2560, ratio 0.75) the parity/quantisation beats against the
+// raster grid: 2-pixel columns become a 2.667-pixel sawtooth (visible stripes on the horse and
+// other character surfaces).
+// When a FragCoord component flows through float arithmetic into fract, that chain is switched
+// to the unscaled raster coordinate (FragCoordRaw): the dither stays a crisp 2x2 raster pattern at any resolution, while
+// UV/texelFetch arithmetic keeps using the scaled coordinate.
+// SANCTUARY_FRAGCOORD_DITHER=0 restores the old behaviour (Profile::fragcoord_dither_raw).
+
+#include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/ir/passes/ir_passes.h"
+#include "shader_recompiler/ir/program.h"
+
+namespace Shader::Optimization {
+
+namespace {
+
+bool IsQuantize(IR::Opcode op) {
+    switch (op) {
+    // Only fract: floor/trunc/float-to-int of FragCoord usually address guest-sized textures
+    // (texelFetch), which must keep the scaled coordinate.
+    case IR::Opcode::FPFract32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsCoordinateArithmetic(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::FPFma32:
+    case IR::Opcode::FPAdd32:
+    case IR::Opcode::FPSub32:
+    case IR::Opcode::FPMul32:
+    case IR::Opcode::FPDiv32:
+    case IR::Opcode::FPNeg32:
+    case IR::Opcode::FPAbs32:
+    case IR::Opcode::FPMin32:
+    case IR::Opcode::FPMax32:
+    case IR::Opcode::FPClamp32:
+    case IR::Opcode::FPSaturate32:
+    case IR::Opcode::SelectF32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsFragCoord(IR::Inst* inst) {
+    return inst->GetOpcode() == IR::Opcode::GetAttribute &&
+           inst->Arg(0).Attribute() == IR::Attribute::FragCoord && inst->Arg(1).U32() < 2;
+}
+
+} // namespace
+
+void FragCoordDitherPass(IR::Program& program) {
+    if (program.info.sw_stage != SwStage::Fragment) {
+        return;
+    }
+    struct Edge {
+        IR::Inst* user;
+        u32 arg;
+        IR::Inst* root;
+    };
+    std::vector<Edge> edges;
+    std::unordered_set<IR::Inst*> visited;
+    std::vector<IR::Inst*> work;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (IsQuantize(inst.GetOpcode()) && visited.insert(&inst).second) {
+                work.push_back(&inst);
+            }
+        }
+    }
+    // Walk backwards from each fract through float arithmetic; a GetAttribute FragCoord (x or y)
+    // reached this way feeds a dither/parity use.
+    while (!work.empty()) {
+        IR::Inst* user = work.back();
+        work.pop_back();
+        for (size_t arg = 0; arg < user->NumArgs(); ++arg) {
+            const IR::Value value{user->Arg(arg)};
+            if (value.IsImmediate()) {
+                continue;
+            }
+            IR::Inst* src = value.TryInst();
+            if (!src) {
+                continue;
+            }
+            if (IsFragCoord(src)) {
+                edges.push_back({user, static_cast<u32>(arg), src});
+                continue;
+            }
+            if (IsCoordinateArithmetic(src->GetOpcode()) && visited.insert(src).second) {
+                work.push_back(src);
+            }
+        }
+    }
+    if (edges.empty()) {
+        return;
+    }
+    // Give each FragCoord root an unscaled twin and use it only on the dither edges, so the
+    // same attribute can still feed scaled screen-space UVs elsewhere in the shader.
+    std::unordered_map<IR::Inst*, IR::Value> raw_of;
+    for (const Edge& edge : edges) {
+        IR::Inst* root = edge.root;
+        auto it = raw_of.find(root);
+        if (it == raw_of.end()) {
+            auto it_next = IR::Block::InstructionList::s_iterator_to(*root);
+            ++it_next;
+            IR::IREmitter ir{*root->GetParent(), it_next};
+            const IR::Value raw{ir.GetAttribute(IR::Attribute::FragCoordRaw, root->Arg(1).U32())};
+            it = raw_of.emplace(root, raw).first;
+        }
+        edge.user->SetArg(edge.arg, it->second);
+    }
+    static u32 logged = 0;
+    if (logged++ < 64) {
+        std::printf("Shader: fragcoord dither on raw raster coords, %u attribute(s), %u use(s) "
+                    "in %016llx\n",
+                    static_cast<u32>(raw_of.size()), static_cast<u32>(edges.size()),
+                    static_cast<unsigned long long>(program.info.pgm_hash));
+    }
+}
+
+} // namespace Shader::Optimization

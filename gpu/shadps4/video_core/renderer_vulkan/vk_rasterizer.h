@@ -391,6 +391,10 @@ private:
     /// sanctuary: whether this draw takes the upscaler's jitter (DW8XL: the opaque scene only).
     /// `pipeline`: its pixel and vertex shaders, for the SANCTUARY_NO_JITTER_PS/_VS bisect lists.
     bool Dw8Jittered(const GraphicsPipeline* pipeline);
+    /// sanctuary (GitHub #41): the game's own AO draw or its copy back into the lighting, skipped
+    /// while the menu's "Game ambient occlusion" is off.
+    bool Dw8GameAoDraw(const GraphicsPipeline* pipeline);
+    VAddr dw8_ao_skipped_target = 0; ///< target of the AO draw just skipped
     /// sanctuary (#21 bisect): the shader pairs already reported as kept off the jitter.
     std::vector<std::pair<u64, u64>> no_jitter_logged;
     /// sanctuary: DW8XL: the viewport's depth mapping of the current draw.

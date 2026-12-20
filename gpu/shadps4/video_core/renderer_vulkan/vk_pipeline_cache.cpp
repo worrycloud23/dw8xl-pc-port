@@ -442,6 +442,17 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 }
                 return on;
             }(),
+        // sanctuary (GitHub #19): SANCTUARY_FRAGCOORD_DITHER=0 disables the raw-raster
+        // FragCoord path for dither/parity maths (see Shader::Profile::fragcoord_dither_raw).
+        .fragcoord_dither_raw = [] {
+            const char* v = std::getenv("SANCTUARY_FRAGCOORD_DITHER");
+            const bool on = !v || *v != '0';
+            if (v) {
+                std::printf("GPU: FragCoord dither on raw raster coords: %s\n",
+                            on ? "on" : "off (SANCTUARY_FRAGCOORD_DITHER=0)");
+            }
+            return on;
+        }(),
     };
     // sanctuary (GitHub #15): SANCTUARY_CLAMP_PS=<hex hash>, SANCTUARY_CLAMP_PS_MODE=1|2 (see
     // Shader::Profile::clamp_ps_hash).

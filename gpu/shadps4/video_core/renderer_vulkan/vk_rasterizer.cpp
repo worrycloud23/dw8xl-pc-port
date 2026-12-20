@@ -410,6 +410,60 @@ static const std::vector<u64>& NoJitterVs() {
     return list;
 }
 
+// sanctuary (GitHub #41): DW8XL's own screen-space AO. One full-screen draw samples the lighting
+// (RGBA16F), the linear depth (R32F), the normals (RGBA8) and a 4x4 RGBA8 rotation texture over
+// the whole screen, and writes lighting x AO to an RGBA16F target; the next draw copies that
+// target back into the lighting. The rotation texture is stretched over the screen (no tiling by
+// screen size) and decoded as 0.5n-1, so every pixel offsets its depth samples the same way and
+// a faint copy of each character's outline shows beside it. With the menu's "Game ambient
+// occlusion" off both draws are skipped: the lighting keeps its value without the AO.
+bool Rasterizer::Dw8GameAoDraw(const GraphicsPipeline* pipeline) {
+    if (!Dw8Layout() || Regs().num_indices != 4) {
+        return false;
+    }
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps) {
+        return false;
+    }
+    const VAddr target = Regs().color_buffers[0] ? Regs().color_buffers[0].Address() : 0;
+    const bool enabled = SanctuarySettings::Get().game_ao.load(std::memory_order_relaxed);
+    if (ps->images.size() == 1) {
+        // The copy back into the lighting, right after a skipped AO draw.
+        const VAddr skipped = dw8_ao_skipped_target;
+        dw8_ao_skipped_target = 0;
+        return skipped && ps->images[0].GetSharp(*ps).Address() == skipped;
+    }
+    dw8_ao_skipped_target = 0;
+    if (enabled || ps->images.size() != 4 || !target) {
+        return false;
+    }
+    bool rotation = false, depth = false, half_float = false, rgba8_full = false;
+    u32 width = 0, height = 0;
+    for (const auto& image : ps->images) {
+        const auto sharp = image.GetSharp(*ps);
+        const u32 w = u32(sharp.width) + 1, h = u32(sharp.height) + 1;
+        const auto fmt = sharp.GetDataFmt();
+        if (w == 4 && h == 4 && fmt == AmdGpu::DataFormat::Format8_8_8_8) {
+            rotation = true;
+            continue;
+        }
+        if (width == 0) {
+            width = w;
+            height = h;
+        } else if (w != width || h != height) {
+            return false;
+        }
+        depth |= fmt == AmdGpu::DataFormat::Format32;
+        half_float |= fmt == AmdGpu::DataFormat::Format16_16_16_16;
+        rgba8_full |= fmt == AmdGpu::DataFormat::Format8_8_8_8;
+    }
+    if (!rotation || !depth || !half_float || !rgba8_full || width < 64 || height < 64) {
+        return false;
+    }
+    dw8_ao_skipped_target = target;
+    return true;
+}
+
 bool Rasterizer::Dw8Jittered(const GraphicsPipeline* pipeline) {
     // sanctuary (#21 bisect): SANCTUARY_NO_JITTER_PS=<ps,...> / SANCTUARY_NO_JITTER_VS=<vs,...>
     // exclude a shader from the sub-pixel jitter without a rebuild, to find the pass whose jitter
@@ -1816,6 +1870,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     // Here, not in Draw: pipelined draws pick their pipeline on the recording thread.
     if (SkippedDraw(pipeline, Regs().num_indices)) {
+        return;
+    }
+    if (Dw8GameAoDraw(pipeline)) {
         return;
     }
     DiagPassBoundary(false);
@@ -3842,6 +3899,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             const auto redirected = [&] {
                 return upscaler->Enabled() && upscaler->RedirectsSampled(image_id);
             };
+            // knack_pc: a color target the draw also samples is read from a copy taken once per
+            // pass (TextureCache::FeedbackCopy); else the feedback loop layout. sanctuary
+            // (GitHub #15): on by default without the feedback loop layout
+            // (AmdPathsOff::FeedbackCopy).
+            static const bool feedback_copy =
+                AmdPathsOff::FeedbackCopy(instance.IsAttachmentFeedbackLoopLayoutSupported());
+            // sanctuary (GitHub #37): on AMD (feedback_copy) a SceneFeedbackProxy draw sampled
+            // the proxy in eGeneral while drawing it (coloured blocks at 2K/4K); it samples a
+            // copy of the proxy taken once per pass instead. SANCTUARY_PROXY_FEEDBACK_COPY=0
+            // restores the old behaviour.
+            static const bool proxy_copy = [] {
+                const char* v = std::getenv("SANCTUARY_PROXY_FEEDBACK_COPY");
+                return !v || *v != '0';
+            }();
             // SceneFeedbackProxy: a color target this draw also samples (DW8XL's distortion
             // effects) reads its proxy in the feedback layout, and BeginRenderingFull draws into
             // that proxy. Natively, each such draw cost a full-screen resolve of the proxy and,
@@ -3849,7 +3920,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (binding_proxy_ok[binding_index] && binding.is_target && image.scene_proxy &&
                 !is_storage && !binding.force_general && !image.info.props.is_depth &&
                 !SanctuaryToggle::Disabled(SanctuaryToggle::SceneFeedbackProxy) && !redirected()) {
-                if (const auto proxy = scene_targets->FeedbackProxy(image, desc.view_info)) {
+                const bool copy = feedback_copy && proxy_copy;
+                if (const auto proxy = scene_targets->FeedbackProxy(
+                        image, desc.view_info, copy ? FeedbackEpoch() : ~u64(0))) {
+                    if (copy) {
+                        static const bool logged = [] {
+                            std::printf("Scene feedback: proxy copy for sampled targets "
+                                        "(AMD, #37)\n");
+                            return true;
+                        }();
+                        (void)logged;
+                    }
                     image.usage.texture = 1u;
                     image.binding.proxy_feedback = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
@@ -3915,12 +3996,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 set_ok = false;
                 continue;
             }
-            // knack_pc: a color target the draw also samples is read from a copy taken once per
-            // pass (TextureCache::FeedbackCopy); else the feedback loop layout. It did not change
-            // Knack's smoke noise (2026-10-22). sanctuary (GitHub #15): on by default without the
-            // feedback loop layout (AmdPathsOff::FeedbackCopy).
-            static const bool feedback_copy =
-                AmdPathsOff::FeedbackCopy(instance.IsAttachmentFeedbackLoopLayoutSupported());
+            // It did not change Knack's smoke noise (2026-10-22).
             if (feedback_copy && binding.is_target && !binding.force_general && !is_storage &&
                 !image.info.props.is_depth) {
                 const auto copy_id = texture_cache.FeedbackCopy(image_id, FeedbackEpoch());

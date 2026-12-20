@@ -8,11 +8,16 @@ Xbox button that now presses its PlayStation button (SANCTUARY_PAD_MAP, the laun
 built from the pieces tools/make_button_icons.py draws (several, and the controller picture, drawn by
 dnfwan12, GitHub #18). The RGBA8 pieces hold red and blue swapped, as the game's icons do. Pure
 Python: run.py calls build() at every start.
+
+Variant 'pc' (dw8xl.ini glyph_variant): the pieces in launcher/button_icons/xbox_pc replace those of
+the same name, the PC release mod's own drawings at their native size (dnfwan12, GitHub #18).
 """
 import struct
 from pathlib import Path
 
 ICON_DIR = Path(__file__).resolve().parents[1] / 'launcher' / 'button_icons' / 'xbox'
+VARIANT_DIRS = {'pc': ICON_DIR.parent / 'xbox_pc'}
+_variant_dir = None  # set by build()
 LABELS = ('A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'LS', 'RS', 'MENU', 'VIEW')
 SDL_LABELS = {'a': 'A', 'b': 'B', 'x': 'X', 'y': 'Y', 'leftshoulder': 'LB', 'rightshoulder': 'RB',
               'leftstick': 'LS', 'rightstick': 'RS', 'start': 'MENU', 'back': 'VIEW'}
@@ -20,9 +25,9 @@ SDL_LABELS = {'a': 'A', 'b': 'B', 'x': 'X', 'y': 'Y', 'leftshoulder': 'LB', 'rig
 DEFAULT_MAP = {'cross': 'a', 'circle': 'b', 'square': 'x', 'triangle': 'y', 'l1': 'leftshoulder',
                'r1': 'rightshoulder', 'l3': 'leftstick', 'r3': 'rightstick', 'options': 'start',
                'touchpad_right': 'back'}
-# Not remapped: the triggers and the stick itself.
+# Not remapped: the triggers, the stick itself and the D-pad.
 FIXED = {'l2': 'LT', 'r2': 'RT', 'right_stick': 'RS',
-         'left_stick_ud': 'LS_UP', 'left_stick_lr': 'LS_LR'}
+         'left_stick_ud': 'LS_UP', 'left_stick_lr': 'LS_LR', 'dpad': 'DPAD'}
 
 # game texture -> (piece, width, height, PS4 buttons shown)
 GAME_ICONS = {
@@ -42,6 +47,8 @@ GAME_ICONS = {
     # The left stick prompts of the controller settings and button guide pages (up/down, left/right).
     '516eca981763d794': ('icon', 64, 64, ('left_stick_ud',)),
     'becf623a5148d8d2': ('icon', 64, 64, ('left_stick_lr',)),
+    # The D-pad prompt of the menu bar ("十字鍵 選擇" and others; dnfwan12, GitHub #18).
+    'bf96f3a56bb6778c': ('icon', 64, 64, ('dpad',)),
 }
 # Whole pictures, the same for every button map: the controller on the button guide page.
 GAME_PICTURES = {
@@ -87,12 +94,17 @@ def label_for(button, mapping):
 
 
 def piece(kind, label):
-    path = ICON_DIR / f'{kind}_{label}.dds'
-    return path.read_bytes()[HEADER:] if path.is_file() else None
+    for folder in (_variant_dir, ICON_DIR):
+        path = folder / f'{kind}_{label}.dds' if folder else None
+        if path and path.is_file():
+            return path.read_bytes()[HEADER:]
+    return None
 
 
-def build(out_dir, pad_map=''):
-    """Writes the icons for this button map to out_dir; returns how many."""
+def build(out_dir, pad_map='', variant=''):
+    """Writes the icons for this button map (and icon variant) to out_dir; returns how many."""
+    global _variant_dir
+    _variant_dir = VARIANT_DIRS.get(variant)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob('*.dds'):

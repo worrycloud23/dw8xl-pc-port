@@ -65,6 +65,11 @@ struct Profile {
     /// clamped (NaN to 0): mode 1 alpha to [0, 1]; mode 2 also RGB to [0, 65504].
     u64 clamp_ps_hash{};
     u32 clamp_ps_mode{};
+    /// sanctuary (GitHub #19): SANCTUARY_FRAGCOORD_DITHER=0 restores the old scaling of
+    /// FragCoord for dither/parity maths (fract/floor/trunc/float-to-int). On by default: such
+    /// uses ran on the guest-scaled coordinate and beat against the raster grid at non-integer
+    /// scales (vertical stripes). Part of the profile: a change rebuilds the cache.
+    bool fragcoord_dither_raw{true};
 
     bool operator==(const Profile&) const = default;
 };

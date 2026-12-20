@@ -448,12 +448,23 @@ void ImageTab() {
     }
     ImGui::SeparatorText("Ambient occlusion");
     if (BeginRows("##occlusion")) {
-        static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
-        static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,
-                                          SanctuarySettings::GtaoHigh};
-        ChoiceRow("GTAO (experimental)", s.gtao, gtao_labels, gtao_values, 3,
-                  "Improves contact shadows in the 3D scene. Low is lighter for integrated GPUs; "
-                  "Off restores the game's SSAO.");
+        // DW8XL: GTAO replaces Diablo III's R8 SSAO output only; this game has its own AO.
+        static const bool dw8_layout = [] {
+            const char* layout = std::getenv("SANCTUARY_SCENE_LAYOUT");
+            return layout && std::strcmp(layout, "dw8xl") == 0;
+        }();
+        if (dw8_layout) {
+            CheckRow("Game ambient occlusion", s.game_ao,
+                     "The game's own contact shadows. If a faint copy of each character's outline "
+                     "shows beside it, turn this off.");
+        } else {
+            static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
+            static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,
+                                              SanctuarySettings::GtaoHigh};
+            ChoiceRow("GTAO (experimental)", s.gtao, gtao_labels, gtao_values, 3,
+                      "Improves contact shadows in the 3D scene. Low is lighter for integrated GPUs; "
+                      "Off restores the game's SSAO.");
+        }
         ImGui::EndTable();
     }
     ImGui::SeparatorText("Upscaling");

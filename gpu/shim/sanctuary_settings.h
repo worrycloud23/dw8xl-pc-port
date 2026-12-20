@@ -102,6 +102,11 @@ struct Values {
     /// Ground-truth ambient occlusion replacing Diablo III's SSAO upscale output (vk_gtao.cpp),
     /// dw8xl.ini `gtao` (off, low, high). Live, opt-in, falls back to stock SSAO.
     std::atomic<int> gtao{GtaoOff};
+    /// DW8XL: the game's own screen-space AO (dw8xl.ini `game_ao`). Its 4x4 rotation texture is
+    /// stretched over the whole screen, so every pixel offsets its samples the same way and a
+    /// faint copy of each character's outline appears beside it (GitHub #41). Off skips the AO
+    /// pass and the draw that multiplies it into the lighting (Rasterizer::Dw8GameAoDraw). Live.
+    std::atomic<bool> game_ao{true};
     /// DW8XL depth of field (dw8xl.ini `depth_of_field`, `dof_strength` in percent): scales the
     /// circle of confusion the game writes (vk_pipeline_cache.cpp Dw8DofCocScale). At start.
     std::atomic<bool> depth_of_field{true};

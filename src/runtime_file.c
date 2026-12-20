@@ -117,12 +117,15 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     int result=0;
     /* Only the folder mounts of the game have a lower layer, not an exact-file mount under them. */
-    int layered=m && app0_lower[0] && (!strcmp(m->guest,"/app0") || !strcmp(m->guest,"/hostapp"));
+    const int game=m && (!strcmp(m->guest,"/app0") || !strcmp(m->guest,"/hostapp"));
+    int layered=game && app0_lower[0];
     char rest[1024]="";
     if (!m) result=ENOENT;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
-    else if (layered) snprintf(rest,sizeof(rest),"%s",buffer+best);
+    else if (game) snprintf(rest,sizeof(rest),"%s",buffer+best);
     pthread_mutex_unlock(&lock);
+    /* GitHub #36: the cutscene movies of the voice folder (runtime_voice.c). */
+    if (!result && game && runtime_voice_movie(rest,out,size)) return 0;
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     if (!result && layered) {
         HostStat s;
@@ -266,9 +269,14 @@ static int game_path(const char *p) {
 }
 /* The host paths of the game's LINKDATA, for runtime_voice.c. */
 static void voice_paths(void) {
-    char index[1024], bin[1024];
-    if (!translate("/app0/LINKDATA.IDX",index,sizeof(index)) && !translate("/app0/LINKDATA.BIN",bin,sizeof(bin)))
-        runtime_voice_paths(index,bin);
+    static const char *const names[]={"LINKDATA","LINKDATA1","LINKDATA2","LINKDATA3"};
+    for (unsigned p=0;p<4;++p) {
+        char guest_index[64], guest_bin[64], index[1024], bin[1024];
+        snprintf(guest_index,sizeof(guest_index),"/app0/%s.IDX",names[p]);
+        snprintf(guest_bin,sizeof(guest_bin),"/app0/%s.BIN",names[p]);
+        if (!translate(guest_index,index,sizeof(index)) && !translate(guest_bin,bin,sizeof(bin)))
+            runtime_voice_paths(p,index,bin);
+    }
 }
 /* What a game file is to runtime_voice.c (VOICE_NONE for most). */
 static int voice_kind(const char *guest) {
