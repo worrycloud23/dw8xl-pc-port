@@ -147,6 +147,18 @@ EN = {
     'Xbox 图标样式': 'Xbox icon style',
     '重绘版': 'Redrawn',
     'PC 版 mod 原图': 'PC mod originals',
+    '自定义': 'Custom',
+    '导入…': 'Import…',
+    '打开文件夹': 'Open folder',
+    '选择一个 .zip 或文件夹，里面是 icon_A.dds 这类图标文件（文件名和格式与 launcher\\button_icons\\xbox 里的相同）。导入后样式切换为「自定义」，缺少的图标仍用重绘版。':
+        'Pick a .zip or a folder with icon files such as icon_A.dds (same names and formats as in launcher\\button_icons\\xbox). The style switches to Custom; any icon missing from it stays the redrawn one.',
+    '自定义图标的文件夹：也可以手动把 .dds 文件放进去，再把样式选为「自定义」。':
+        'The folder of the custom icons: you can also put .dds files there by hand and choose Custom.',
+    '选择图标 .zip（取消则选择文件夹）': 'Choose an icon .zip (cancel to choose a folder)',
+    '选择图标文件夹': 'Choose the icon folder',
+    '没有找到 .dds 图标文件。': 'No .dds icon files found.',
+    '已导入 {n} 个图标文件到 {path}，样式已切换为「自定义」，下次启动游戏生效。':
+        'Imported {n} icon files into {path}. The style is now Custom; it takes effect at the next start.',
     '另一个版本（如亚洲版、日版）的游戏目录，里面要有 LINKDATA.IDX 和 LINKDATA.BIN（LINKDATA1、LINKDATA2 和 movie 文件夹也会用上）。对话、战斗语音和过场动画会改用其中的，你自己的游戏文件不会被改动。':
         'The game folder of another release (e.g. the Asian or Japanese one) with LINKDATA.IDX and '
         'LINKDATA.BIN (LINKDATA1, LINKDATA2 and the movie folder are used too). Dialogue, battle '
@@ -213,9 +225,9 @@ EN = {
         'With FSR 3 / DLSS the 3D scene is drawn smaller by this ratio and enlarged to the render '
         'resolution; the HUD stays sharp. Faster, a little softer. Native = not reduced, anti-aliasing '
         'only (DLAA with DLSS). Also in the in-game menu.',
-    '在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。':
+    '在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。目前只在输出分辨率为 1920×1080 时有效（2K/4K 输出下不生效）。':
         'Inserts a frame between two frames; needs temporal AA, a 120 Hz or faster display, and '
-        'fullscreen or borderless fullscreen.',
+        'fullscreen or borderless fullscreen. For now it works at a 1920×1080 output only (not at 2K/4K).',
     '运动矢量': 'Motion vectors',
     '人物运动矢量': 'Character motion',
     '告诉 FSR 3 / DLSS 每个人物怎么移动（减少人群中的闪烁和拖影）；画面异常时可关闭':

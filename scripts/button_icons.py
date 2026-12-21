@@ -11,6 +11,8 @@ Python: run.py calls build() at every start.
 
 Variant 'pc' (dw8xl.ini glyph_variant): the pieces in launcher/button_icons/xbox_pc replace those of
 the same name, the PC release mod's own drawings at their native size (dnfwan12, GitHub #18).
+Variant 'custom': the player's own pieces in <UserData>/button_icons/xbox_custom (GitHub #44), same
+names and formats as launcher/button_icons/xbox; a missing piece falls back to the bundled one.
 """
 import struct
 from pathlib import Path
@@ -101,10 +103,11 @@ def piece(kind, label):
     return None
 
 
-def build(out_dir, pad_map='', variant=''):
-    """Writes the icons for this button map (and icon variant) to out_dir; returns how many."""
+def build(out_dir, pad_map='', variant='', custom_dir=None):
+    """Writes the icons for this button map (and icon variant) to out_dir; returns how many.
+    custom_dir: the folder of variant 'custom'."""
     global _variant_dir
-    _variant_dir = VARIANT_DIRS.get(variant)
+    _variant_dir = Path(custom_dir) if variant == 'custom' and custom_dir else VARIANT_DIRS.get(variant)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob('*.dds'):

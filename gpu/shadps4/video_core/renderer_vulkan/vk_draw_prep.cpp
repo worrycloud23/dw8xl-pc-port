@@ -54,8 +54,11 @@ u32 DefaultWorkerCount() {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
     }
     // Workers are SCHED_IDLE and claim whole buffers, so more of them only use more idle
-    // cores: half the hardware threads (Steam Deck 4, 16-thread desktop 8).
-    return std::clamp<u32>(SanctuaryThreads::Available() / 2, 1, 8);
+    // cores: half the hardware threads (Steam Deck 4, 16-thread desktop 8). With 8 hardware
+    // threads or fewer a quarter (GitHub #42): an idle-priority worker on the other hyperthread
+    // of a busy core still slows the game's thread there, and such CPUs have few spare cores.
+    const u32 threads = SanctuaryThreads::Available();
+    return std::clamp<u32>(threads <= 8 ? threads / 4 : threads / 2, 1, 8);
 }
 
 /// Flattened user data of one submission: chunks never move, so the GPU thread can read a

@@ -464,6 +464,26 @@ bool Rasterizer::Dw8GameAoDraw(const GraphicsPipeline* pipeline) {
     return true;
 }
 
+// sanctuary (GitHub #42): DW8XL draws its shadow casters into one 2048x4096 depth target without
+// colour targets, about 400 draws in a battle, most of them small (distant soldiers' low-detail
+// models, props). Medium/low shadow detail leaves casters under 500/1500 indices out: both draw
+// threads skip them and the GPU draws less. The full-screen clears of that target (3-4 indices)
+// stay. Checked before the pipeline lookup, so a skipped draw costs almost nothing.
+bool Rasterizer::Dw8ShadowSkip() const {
+    const int level = SanctuarySettings::Get().shadow_detail.load(std::memory_order_relaxed);
+    if (level <= 0 || !Dw8Layout()) {
+        return false;
+    }
+    const auto& regs = Regs();
+    const u32 indices = regs.num_indices;
+    if (indices <= 6 || indices >= (level == 1 ? 500u : 1500u) || regs.color_buffers[0] ||
+        !regs.depth_control.depth_write_enable) {
+        return false;
+    }
+    const auto& db = regs.depth_buffer;
+    return db.DepthValid() && db.Pitch() == 2048 && db.Height() >= 4096;
+}
+
 bool Rasterizer::Dw8Jittered(const GraphicsPipeline* pipeline) {
     // sanctuary (#21 bisect): SANCTUARY_NO_JITTER_PS=<ps,...> / SANCTUARY_NO_JITTER_VS=<vs,...>
     // exclude a shader from the sub-pixel jitter without a rebuild, to find the pass whose jitter
@@ -1526,6 +1546,9 @@ static bool SkippedDraw(const GraphicsPipeline* pipeline, u32 num_indices) {
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
     SanctuaryStats::draws.fetch_add(1, std::memory_order_relaxed);
+    if (Dw8ShadowSkip()) {
+        return;
+    }
 
     // sanctuary: with the draw pipeline this thread only selects the pipeline and hands the draw
     // to the recording thread (DrawRecord there); draws FilterDraw handles itself run here.
@@ -1855,9 +1878,16 @@ void Rasterizer::MaybeStartPost() {
         upscaler->SanitizeScene();
     }
     // Frame generation works on guest-size frames: not at a larger output (Scaled).
-    if (upscaler->Enabled() && upscaler->RunBeforePost() && frame_generation->Enabled() &&
-        !upscaler->Scaled()) {
-        frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
+    if (upscaler->Enabled() && upscaler->RunBeforePost() && frame_generation->Enabled()) {
+        if (!upscaler->Scaled()) {
+            frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
+        } else if (!fg_scaled_told) {
+            // GitHub #42: no generated frames at a larger output yet; say so once.
+            fg_scaled_told = true;
+            std::printf("Frame generation: off while the output is larger than the game's "
+                        "1920x1080 (works at 1920x1080 output only for now)\n");
+            std::fflush(stdout);
+        }
     }
 }
 

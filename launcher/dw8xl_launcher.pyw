@@ -81,12 +81,16 @@ INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rc
                 'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
-                'glyph_style': 'auto', 'glyph_variant': 'drawn', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0',
+                'glyph_style': 'auto', 'glyph_variant': 'drawn', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0', 'shadow_detail': '0',
                 'dlss_preset': 'default'}
+# dw8xl.ini shadow_detail (GitHub #42): small shadow casters left out at medium/low.
+SHADOW_DETAILS = [('0', tr('游戏原样')), ('1', tr('中（省去小物体阴影）')), ('2', tr('低（省去更多）'))]
 # dw8xl.ini glyph_style: the button icons in the game (run.py, scripts/button_icons.py).
 GLYPH_STYLES = [('auto', tr('自动（按连接的手柄）')), ('xbox', 'Xbox'), ('playstation', 'PlayStation')]
 # dw8xl.ini glyph_variant: which drawing of the Xbox icons (scripts/button_icons.py VARIANT_DIRS).
-GLYPH_VARIANTS = [('drawn', tr('重绘版')), ('pc', tr('PC 版 mod 原图'))]
+GLYPH_VARIANTS = [('drawn', tr('重绘版')), ('pc', tr('PC 版 mod 原图')), ('custom', tr('自定义'))]
+# GitHub #44: the player's own Xbox icon pieces (scripts/button_icons.py, variant 'custom').
+CUSTOM_ICONS = DATA / 'button_icons' / 'xbox_custom'
 TEMPORAL_AA = [('off', tr('关')), ('fsr3', 'FSR 3'), ('dlss', tr('DLSS（NVIDIA RTX）'))]
 # dw8xl.ini preset: the 3D scene's size for FSR 3 / DLSS, the output divided by
 # SceneResolution::PresetScale (docs/RESOLUTION.md); stored values, listed by size. The in-game menu
@@ -366,6 +370,63 @@ def symbol_font(root):
     return ''
 
 
+class FlowRow:
+    """A row of controls packed side by side that moves its later controls onto further lines when
+    the page is narrower than the row (large display scale, long English labels), instead of
+    running past the window's right edge."""
+
+    def __init__(self, frame):
+        self.frame = frame
+        self.items = []
+        for child in frame.winfo_children():
+            info = child.pack_info()
+            padx = info.get('padx', 0)
+            padx = tuple(int(str(v)) for v in padx) if isinstance(padx, (tuple, list)) else (int(str(padx)),) * 2
+            self.items.append((child, padx))
+            child.pack_forget()
+        self.layout = None
+        self.place(10 ** 6)
+
+    @staticmethod
+    def suitable(frame):
+        children = frame.winfo_children()
+        if len(children) < 2:
+            return False
+        try:
+            return all(c.winfo_manager() == 'pack' and c.pack_info().get('side') == 'left' for c in children)
+        except tk.TclError:
+            return False
+
+    def place(self, width):
+        lines, x, line = [], 0, []
+        for child, padx in self.items:
+            need = child.winfo_reqwidth() + padx[0] + padx[1]
+            if line and x + need > width:
+                lines.append(line)
+                line, x = [], 0
+            line.append((child, padx))
+            x += need
+        if line:
+            lines.append(line)
+        layout = [len(line) for line in lines]
+        if layout == self.layout:
+            return
+        self.layout = layout
+        for r, line in enumerate(lines):
+            for c, (child, padx) in enumerate(line):
+                child.grid(row=r, column=c, sticky='w', padx=(0 if c == 0 else padx[0], padx[1]),
+                           pady=(0 if r == 0 else 3, 0))
+
+    def reflow(self):
+        try:
+            top = self.frame.winfo_toplevel()
+            width = top.winfo_rootx() + top.winfo_width() - self.frame.winfo_rootx() - 40
+        except tk.TclError:
+            return
+        if width > 50:
+            self.place(width)
+
+
 class Tooltip:
     """A hover hint: <Enter> shows a borderless Toplevel under the widget, <Leave> hides it.
 
@@ -444,6 +505,7 @@ class Launcher(tk.Tk):
             'rcas': tk.BooleanVar(value=ini['rcas'] == '1'),
             'rcas_strength': tk.IntVar(value=int(ini['rcas_strength'] or 75)),
             'depth_of_field': tk.BooleanVar(value=ini['depth_of_field'] != '0'),
+            'shadow_detail': tk.StringVar(value=dict(SHADOW_DETAILS).get(ini['shadow_detail'], SHADOW_DETAILS[0][1])),
             'dof_strength': tk.IntVar(value=int(ini['dof_strength'] or 100)),
             'vibration': tk.IntVar(value=int(ini['vibration'] or 100)),
             'pad_speaker': tk.IntVar(value=int(ini['pad_speaker'] or 0)),
@@ -492,8 +554,12 @@ class Launcher(tk.Tk):
         self.symbol_font = symbol_font(self)
         self.dlss_model_boxes = []
         self.wrap_labels = []                # notes whose wraplength follows the window width
+        self.scroll_pages = []               # (tab, canvas, page) of each scrolling page
+        self.wrap_rows = []                  # control rows whose parts flow onto more lines
         root = ttk.Frame(self, padding=8)
         root.grid(sticky='nsew')
+        self.columnconfigure(0, weight=1)    # the pages fill the window as it grows
+        self.rowconfigure(0, weight=1)
         # Start and save on top, the language at the right (the choice applies after a restart):
         # at a large display scale (300%) the window is taller than the screen and a button row
         # under the tabs was off it (GitHub #37).
@@ -521,9 +587,25 @@ class Launcher(tk.Tk):
         self.page_advanced(self.add_tab(tr('高级')))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
-        # The height follows the content and the user; a width floor keeps every page readable.
-        self.minsize(780, 560)
         self.bind('<Configure>', self.rewrap)
+        self.bind_all('<MouseWheel>', self.wheel, add='+')
+        self.bind_all('<Button-4>', self.wheel, add='+')
+        self.bind_all('<Button-5>', self.wheel, add='+')
+        self.fit_to_screen()
+
+    def fit_to_screen(self):
+        """Opens at the size the pages want, but never larger than the screen's work area (the
+        pages scroll), and centred on it; the floor stays small enough for any screen."""
+        self.update_idletasks()
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        # The widest page, every page at full height: the window as large as the old fixed layout
+        # (about 780x660 at 100%), only cut down to the screen, never smaller than the content.
+        want_w = max(frame.winfo_reqwidth() for _o, _c, frame in self.scroll_pages) + 50
+        want_h = max(frame.winfo_reqheight() for _o, _c, frame in self.scroll_pages) + 120
+        width = min(max(want_w, 780), int(screen_w * 0.92))
+        height = min(want_h, int(screen_h * 0.86))
+        self.minsize(min(640, width), min(420, height))
+        self.geometry(f'{width}x{height}+{max(0, (screen_w - width) // 2)}+{max(0, (screen_h - height) // 3)}')
 
     def rewrap(self, event=None):
         """Notes wrap at the window width, so a narrower window (or a larger DPI) cuts nothing."""
@@ -535,10 +617,54 @@ class Launcher(tk.Tk):
         self.wrap_width = width
         for label in self.wrap_labels:
             label.config(wraplength=width)
+        self.after_idle(self.reflow_rows)
+
+    def reflow_rows(self):
+        for flow in self.wrap_rows:
+            flow.reflow()
 
     def aspect_key(self):
         """The dw8xl.ini render_resolution of the aspect choice (ASPECTS; a size set by hand as it is)."""
         return {n: k for k, n in ASPECTS}.get(self.v['aspect'].get(), self.v['aspect'].get())
+
+    def open_custom_icons(self):
+        CUSTOM_ICONS.mkdir(parents=True, exist_ok=True)
+        open_path(CUSTOM_ICONS)
+
+    def import_icons(self):
+        """GitHub #44: copies the .dds pieces of a zip or a folder (subfolders too) into CUSTOM_ICONS."""
+        import zipfile
+        source = filedialog.askopenfilename(title=tr('选择图标 .zip（取消则选择文件夹）'),
+                                            filetypes=[('ZIP', '*.zip'), (tr('所有文件'), '*.*')])
+        if not source:
+            source = filedialog.askdirectory(title=tr('选择图标文件夹'))
+        if not source:
+            return
+        found = {}
+        try:
+            if source.lower().endswith('.zip'):
+                with zipfile.ZipFile(source) as archive:
+                    for name in archive.namelist():
+                        base = name.replace('\\', '/').rsplit('/', 1)[-1]
+                        if base.lower().endswith('.dds'):
+                            found[base] = archive.read(name)
+            else:
+                for path in Path(source).rglob('*.dds'):
+                    found[path.name] = path.read_bytes()
+        except (OSError, zipfile.BadZipFile) as error:
+            messagebox.showerror('DW8XL', str(error))
+            return
+        if not found:
+            messagebox.showwarning('DW8XL', tr('没有找到 .dds 图标文件。'))
+            return
+        CUSTOM_ICONS.mkdir(parents=True, exist_ok=True)
+        for old in CUSTOM_ICONS.glob('*.dds'):
+            old.unlink()
+        for name, data in found.items():
+            (CUSTOM_ICONS / name).write_bytes(data)
+        self.v['glyph_variant'].set(dict(GLYPH_VARIANTS)['custom'])
+        messagebox.showinfo('DW8XL', tr('已导入 {n} 个图标文件到 {path}，样式已切换为「自定义」，下次启动游戏生效。').format(
+            n=len(found), path=CUSTOM_ICONS))
 
     def tip(self, widget, text):
         """A hover hint on a widget: the label stays short, the explanation lives in the tooltip."""
@@ -555,16 +681,60 @@ class Launcher(tk.Tk):
         return ttk.Label(parent, text=text)
 
     def add_tab(self, name):
-        frame = ttk.Frame(self.tabs, padding=10)
-        self.tabs.add(frame, text=name)
+        """A page in a vertically scrolling canvas: a page taller than the window (large display
+        scale, small screen, longer English labels) scrolls instead of being cut off."""
+        outer = ttk.Frame(self.tabs)
+        self.tabs.add(outer, text=name)
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0,
+                           background=ttk.Style().lookup('TFrame', 'background') or None)
+        bar = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.grid(row=0, column=0, sticky='nsew')
+        outer.rowconfigure(0, weight=1)
+        outer.columnconfigure(0, weight=1)
+        frame = ttk.Frame(canvas, padding=10)
+        window = canvas.create_window(0, 0, window=frame, anchor='nw')
+
+        def layout(_event=None):
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), frame.winfo_reqheight()))
+            if frame.winfo_reqheight() > canvas.winfo_height() + 1:
+                bar.grid(row=0, column=1, sticky='ns')
+            else:
+                bar.grid_remove()
+                canvas.yview_moveto(0)
+        frame.bind('<Configure>', layout)
+        canvas.bind('<Configure>', layout)
+        # A hidden page misses the canvas resize: fit it again when it is shown.
+        outer.bind('<Map>', lambda _e: self.after(30, layout), add='+')
+        outer.bind('<Configure>', lambda _e: self.after_idle(layout), add='+')
+        self.scroll_pages.append((outer, canvas, frame))
         return frame
 
-    @staticmethod
-    def row(parent, row, label, widget):
+    def wheel(self, event):
+        """The mouse wheel scrolls the page under the pointer (not a combobox's list)."""
+        widget = self.winfo_containing(event.x_root, event.y_root)
+        if widget is None or isinstance(widget, (ttk.Combobox, tk.Listbox, tk.Text)) or \
+                str(widget).endswith('.popdown.f.l'):
+            return
+        for outer, canvas, frame in self.scroll_pages:
+            if not str(widget).startswith(str(outer)):
+                continue
+            if frame.winfo_reqheight() <= canvas.winfo_height() + 1:
+                return
+            delta = event.delta if event.delta else (120 if event.num == 4 else -120)
+            canvas.yview_scroll(int(-delta / 120) or (-1 if delta > 0 else 1), 'units')
+            return
+
+    def row(self, parent, row, label, widget):
         """A labelled control row: the label column takes the widest label of the page (no width
-        limit, so the longer English labels are not cut off)."""
+        limit, so the longer English labels are not cut off). A row of several controls wraps
+        onto more lines when the page is narrower than it (FlowRow)."""
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky='w', pady=3, padx=(0, 12))
-        widget.grid(row=row, column=1, sticky='w', pady=3)
+        widget.grid(row=row, column=1, columnspan=3, sticky='w', pady=3)
+        for frame in [widget] + [c for c in widget.winfo_children() if isinstance(c, ttk.Frame)]:
+            if isinstance(frame, ttk.Frame) and FlowRow.suitable(frame):
+                self.wrap_rows.append(FlowRow(frame))
 
     def note(self, parent, row, text):
         label = ttk.Label(parent, text=text, foreground='#666', justify='left', wraplength=600)
@@ -691,7 +861,7 @@ class Launcher(tk.Tk):
         self.rcas_widgets = (rcas, strength)
         self.row(page, 7, tr('锐化'), sharpen)
         frame_gen = ttk.Checkbutton(page, variable=self.v['frame_gen'], text=tr('FSR 3 帧生成（实验性）'))
-        self.tip(frame_gen, tr('在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。'))
+        self.tip(frame_gen, tr('在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。目前只在输出分辨率为 1920×1080 时有效（2K/4K 输出下不生效）。'))
         self.row(page, 8, tr('帧生成'), frame_gen)
         motion = ttk.Checkbutton(page, variable=self.v['object_motion'], text=tr('人物运动矢量'))
         self.tip(motion, tr('告诉 FSR 3 / DLSS 每个人物怎么移动（减少人群中的闪烁和拖影）；画面异常时可关闭'))
@@ -724,8 +894,13 @@ class Launcher(tk.Tk):
                                '数值越小越清晰；关闭等于 0。'))
         ttk.Scale(dof, from_=0, to=100, variable=self.v['dof_strength'], length=160).pack(side='left', padx=6)
         self.row(page, 13, tr('景深'), dof)
-        self.note(page, 14, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
-        self.note(page, 15, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
+        shadows = ttk.Combobox(page, textvariable=self.v['shadow_detail'], state='readonly', width=22,
+                               values=[n for _, n in SHADOW_DETAILS])
+        self.tip(shadows, tr('大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」不画这些小物体的影子，'
+                             '老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能改。'))
+        self.row(page, 14, tr('阴影细节'), shadows)
+        self.note(page, 15, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
+        self.note(page, 16, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
                               'Alt+F4 直接退出。'))
 
     def page_keys(self, page):
@@ -767,11 +942,24 @@ class Launcher(tk.Tk):
             ttk.Combobox(page, textvariable=self.pad_vars[button], values=names, state='readonly', width=22).grid(
                 row=1 + i, column=1, sticky='w', pady=2)
         glyphs = ttk.Frame(page)
-        ttk.Combobox(glyphs, textvariable=self.v['glyph_style'], state='readonly',
+        top = ttk.Frame(glyphs)
+        top.pack(side='top', anchor='w')
+        ttk.Combobox(top, textvariable=self.v['glyph_style'], state='readonly',
                      width=36, values=[n for _, n in GLYPH_STYLES]).pack(side='left')
-        ttk.Label(glyphs, text=tr('Xbox 图标样式')).pack(side='left', padx=(12, 4))
-        ttk.Combobox(glyphs, textvariable=self.v['glyph_variant'], state='readonly',
+        # GitHub #44: the Xbox icon style and the custom icons on their own line (a wide row hid them).
+        line = ttk.Frame(glyphs)
+        line.pack(side='top', anchor='w', pady=(4, 0))
+        ttk.Label(line, text=tr('Xbox 图标样式')).pack(side='left', padx=(0, 4))
+        ttk.Combobox(line, textvariable=self.v['glyph_variant'], state='readonly',
                      width=16, values=[n for _, n in GLYPH_VARIANTS]).pack(side='left')
+        importer = ttk.Button(line, text=tr('导入…'), command=self.import_icons)
+        importer.pack(side='left', padx=(6, 0))
+        self.tip(importer, tr('选择一个 .zip 或文件夹，里面是 icon_A.dds 这类图标文件（文件名和格式与 '
+                              'launcher\\button_icons\\xbox 里的相同）。导入后样式切换为「自定义」，'
+                              '缺少的图标仍用重绘版。'))
+        folder = ttk.Button(line, text=tr('打开文件夹'), command=self.open_custom_icons)
+        folder.pack(side='left', padx=(6, 0))
+        self.tip(folder, tr('自定义图标的文件夹：也可以手动把 .dds 文件放进去，再把样式选为「自定义」。'))
         self.row(page, 11, tr('按键图标'), glyphs)
         self.row(page, 12, tr('震动强度'), ttk.Scale(page, from_=0, to=100, variable=self.v['vibration'], length=220))
         speaker = ttk.Frame(page)
@@ -1348,6 +1536,7 @@ class Launcher(tk.Tk):
                    'rcas': int(self.v['rcas'].get()), 'rcas_strength': int(self.v['rcas_strength'].get()),
                    'depth_of_field': int(self.v['depth_of_field'].get()),
                    'dof_strength': int(self.v['dof_strength'].get()),
+                   'shadow_detail': {n: k for k, n in SHADOW_DETAILS}.get(self.v['shadow_detail'].get(), '0'),
                    'show_fps': int(self.v['show_fps'].get()), 'vibration': int(self.v['vibration'].get()),
                    'pad_speaker': int(self.v['pad_speaker'].get()),
                    'mouse_lock': int(self.v['mouse_lock'].get()),

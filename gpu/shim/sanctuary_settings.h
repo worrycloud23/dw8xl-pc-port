@@ -107,6 +107,11 @@ struct Values {
     /// faint copy of each character's outline appears beside it (GitHub #41). Off skips the AO
     /// pass and the draw that multiplies it into the lighting (Rasterizer::Dw8GameAoDraw). Live.
     std::atomic<bool> game_ao{true};
+    /// DW8XL shadow detail (dw8xl.ini `shadow_detail`, GitHub #42): 0 the game's shadows, 1 medium,
+    /// 2 low. Medium and low leave small shadow casters (fewer indices than a limit: distant
+    /// soldiers' low-detail models, small props) out of the shadow map, which saves CPU time on
+    /// both draw threads and GPU time (Rasterizer::Dw8ShadowSkip). Live.
+    std::atomic<int> shadow_detail{0};
     /// DW8XL depth of field (dw8xl.ini `depth_of_field`, `dof_strength` in percent): scales the
     /// circle of confusion the game writes (vk_pipeline_cache.cpp Dw8DofCocScale). At start.
     std::atomic<bool> depth_of_field{true};

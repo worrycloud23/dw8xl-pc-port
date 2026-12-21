@@ -457,6 +457,11 @@ void ImageTab() {
             CheckRow("Game ambient occlusion", s.game_ao,
                      "The game's own contact shadows. If a faint copy of each character's outline "
                      "shows beside it, turn this off.");
+            static const char* const shadow_labels[] = {"Game", "Medium", "Low"};
+            static const int shadow_values[] = {0, 1, 2};
+            ChoiceRow("Shadow detail", s.shadow_detail, shadow_labels, shadow_values, 3,
+                      "Medium and Low leave small objects (distant soldiers, small props) out of the "
+                      "shadows: less CPU and GPU work in big battles. Low drops more.");
         } else {
             static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
             static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,

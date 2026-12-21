@@ -266,7 +266,8 @@ def main():
         try:
             variant = env.get('SANCTUARY_GLYPH_VARIANT') or \
                 graphics_options.read_ini(env['SANCTUARY_CONFIG']).get('glyph_variant', '')
-            count = button_icons.build(icons, env.get('SANCTUARY_PAD_MAP', ''), variant)
+            custom = Path(env['SANCTUARY_CONFIG']).parent / 'button_icons' / 'xbox_custom'
+            count = button_icons.build(icons, env.get('SANCTUARY_PAD_MAP', ''), variant, custom)
         except OSError as error:
             print(f'Button icons: {error}', flush=True)
             count = 0
