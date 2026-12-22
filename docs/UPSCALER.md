@@ -27,6 +27,11 @@ offset that depends on the shader. `CameraMotion::OnDw8Constants` finds that pai
 view-projection `clip * inverse(world)` and votes; the most common one is the frame's camera
 (`ResolveDw8Camera`; a few objects disagree). Projection: right-handed, clip w = -view z, depth 0..1.
 
+The world matrices are not all in one space: the votes hold the same camera in several spaces, from
+140 to tens of thousands of units apart. Each candidate is therefore paired with last frame's nearest
+one, and the camera movement most votes agree on is used. No pair at all is a camera cut: the
+upscaler and frame generation start a new history.
+
 ## Status
 
 - FSR 3 as anti-aliasing at 1920x1080 with camera motion vectors: in testing.

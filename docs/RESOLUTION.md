@@ -59,8 +59,10 @@ chain is drawn into the guest images, as without an output above the guest frame
 
 Without an upscaler dispatch (upscaler off, no camera, a failed provider) the frame stays in the
 scene stage: the post chain is drawn at the scene raster (no preset: the output's) or, after a
-pass that found no camera, into the guest images. Frame generation only runs when the output is
-the guest frame (`TemporalUpscaler::Scaled` is false).
+pass that found no camera, into the guest images.
+
+Frame generation works at every output size: it takes the depth from the scene stage's proxy and
+the HUD-less frame from the display buffer's post-stage proxy (`Rasterizer::NoteDisplayDraw`).
 
 ## Redirected draws
 
@@ -127,7 +129,7 @@ so the rasterizer (`TallViewport`, vk_rasterizer.cpp) places it:
 | `SceneTargets` (`vk_scene_resolution.cpp`) | which targets get proxies (`Divisor`), proxy sizes |
 | `TemporalUpscaler::OnFrameStart` | sets both stages' raster sizes each frame (output or preset changed), enters the scene stage |
 | `TemporalUpscaler::RunBeforePost` / `Run` | upscales scene raster -> post raster, enters the post stage |
-| `TemporalUpscaler::Scaled` | `OutputFrame` differs from the guest frame (frame generation off) |
+| `TemporalUpscaler::Scaled` | `OutputFrame` differs from the guest frame |
 | `TemporalUpscaler::SceneMipBias` | texture LOD bias of scene materials, log2(scene raster / output frame) |
 | `Rasterizer` | G-buffer detection (guest-size depth), post chain start (`BelowGuest`), viewport scale, pushed size |
 | `Presenter` | shows the display buffer's newest proxy when it is larger than the guest frame (`DisplayProxy`) |

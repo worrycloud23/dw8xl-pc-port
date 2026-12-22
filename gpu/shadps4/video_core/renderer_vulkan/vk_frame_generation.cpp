@@ -245,7 +245,7 @@ void FrameGeneration::BeginFrame(VAddr address, const TemporalUpscaler::FrameGen
     if (!w || !h || inputs.width > w || inputs.height > h) {
         return;
     }
-    if (depth.info.size.width < w || depth.info.size.height < h) {
+    if (!inputs.depth_proxy && (depth.info.size.width < w || depth.info.size.height < h)) {
         return;
     }
     if (!slot->depth || slot->depth_w != w || slot->depth_h != h) {
@@ -261,12 +261,16 @@ void FrameGeneration::BeginFrame(VAddr address, const TemporalUpscaler::FrameGen
         slot->depth_h = h;
     }
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
+    // The proxy is in General already, for the compute reads of the upscaler just before.
+    if (!inputs.depth_proxy) {
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
     const auto device = instance.GetDevice();
     const vk::ImageView depth_view = Check(device.createImageView({
-        .image = depth.GetImage(),
+        .image = inputs.depth_proxy ? inputs.depth_proxy : depth.GetImage(),
         .viewType = vk::ImageViewType::e2D,
         .format = depth_format,
         .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},

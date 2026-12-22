@@ -377,6 +377,10 @@ extern "C" int sanctuarygpu_pad_speaker_percent(void) {
     return SanctuarySettings::Get().pad_speaker.load(std::memory_order_relaxed);
 }
 
+extern "C" int sanctuarygpu_block_title_combo(void) {
+    return SanctuarySettings::Get().block_title_combo.load(std::memory_order_relaxed);
+}
+
 extern "C" int sanctuarygpu_vibration_percent(void) {
     return SanctuarySettings::Get().vibration.load(std::memory_order_relaxed);
 }

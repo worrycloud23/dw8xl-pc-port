@@ -178,6 +178,9 @@ public:
     struct FrameGenInputs {
         bool valid = false;
         VideoCore::ImageId depth{};
+        /// DW8XL at a render size of its own: the depth's scene-stage proxy, which the upscaler
+        /// read (`depth` is then the guest-size image, not up to date). Null: `depth` itself.
+        vk::Image depth_proxy{};
         vk::Image motion{};
         u32 width = 0, height = 0;               ///< the scene's viewport (dynamic resolution)
         u32 target_width = 0, target_height = 0; ///< its targets (the largest viewport)
@@ -344,6 +347,7 @@ private:
     std::mutex display_mutex;
     u64 frame_count = 0; ///< OnFrameStart calls
     FrameGenInputs frame_gen_inputs;
+    vk::Image frame_gen_depth{}; ///< Run: the depth proxy it read, null at the guest size
     void NoteFrameGenInputs(u32 w, u32 h, float frame_ms, bool was_reset);
     std::unordered_map<VAddr, DisplayImage> displays;
     FfxVkPortableUpscaleContext* context = nullptr;

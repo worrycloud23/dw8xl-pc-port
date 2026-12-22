@@ -984,6 +984,9 @@ bool TemporalUpscaler::RunBeforePost() {
         }
         return true;
     }
+    if (camera_motion.TakeCut()) {
+        reset = true;
+    }
     const bool was_reset = reset;
     dispatched_last_frame = false;
     Run();
@@ -992,13 +995,16 @@ bool TemporalUpscaler::RunBeforePost() {
     if (dispatched_last_frame) {
         scene_targets.EnterPost();
     }
-    if (dispatched_last_frame && !Scaled()) {
-        NoteFrameGenInputs(texture_cache.GetImage(scene_color).info.size.width,
-                           texture_cache.GetImage(scene_color).info.size.height, 0.0f, was_reset);
+    if (dispatched_last_frame) {
+        // The render size, not the guest's: the motion vectors and the depth proxy have it.
+        NoteFrameGenInputs(width, height, 0.0f, was_reset);
+        frame_gen_inputs.depth_proxy = frame_gen_depth;
     }
     if (++frames % 1800 == 1) {
         std::printf("Upscaler: %s on the DW8XL scene, %u frames (%u without a camera)\n",
                     UseDlss() ? "DLSS" : "FSR 3", frames, missed);
+        const auto jumps = camera_motion.Dw8Jumps();
+        std::printf("Camera motion: %u changes of space, %u cuts\n", jumps[0], jumps[1]);
     }
     return true;
 }
@@ -2067,6 +2073,7 @@ void TemporalUpscaler::Run() {
     if (dispatched) {
         reset = false;
         dispatched_last_frame = true;
+        frame_gen_depth = reduced ? input_depth : vk::Image{};
         if (const int dump = DumpFrame(); dump >= 0) {
             DumpImages(instance, scheduler, cmdbuf, dump,
                        {{input_color, w, h, 8, "input", "rgba16f"},

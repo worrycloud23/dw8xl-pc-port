@@ -225,9 +225,9 @@ EN = {
         'With FSR 3 / DLSS the 3D scene is drawn smaller by this ratio and enlarged to the render '
         'resolution; the HUD stays sharp. Faster, a little softer. Native = not reduced, anti-aliasing '
         'only (DLAA with DLSS). Also in the in-game menu.',
-    '在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。目前只在输出分辨率为 1920×1080 时有效（2K/4K 输出下不生效）。':
+    '在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。2K/4K 输出下会多占一些显存；显卡已经跑满时，原本的帧率会下降。':
         'Inserts a frame between two frames; needs temporal AA, a 120 Hz or faster display, and '
-        'fullscreen or borderless fullscreen. For now it works at a 1920×1080 output only (not at 2K/4K).',
+        'fullscreen or borderless fullscreen. It takes more video memory at 2K/4K, and lowers the real frame rate when the GPU is already at its limit.',
     '运动矢量': 'Motion vectors',
     '人物运动矢量': 'Character motion',
     '告诉 FSR 3 / DLSS 每个人物怎么移动（减少人群中的闪烁和拖影）；画面异常时可关闭':
@@ -280,6 +280,9 @@ EN = {
     '关（在电脑上播放）': "Off (on the PC's speakers)",
     '鼠标': 'Mouse',
     '把鼠标锁在游戏窗口内': 'Keep the mouse inside the game window',
+    '防止误回标题画面': 'Block return to title',
+    '游戏里同时按 Start 和 Back 会直接回到标题画面。打开后只有先按下的那个键有效。':
+        'Start and Back pressed together return the game to its title screen. On: only the one pressed first counts.',
     '移动鼠标转动视角': 'Mouse turns the camera',
     '鼠标视角速度': 'Mouse camera speed',
     '鼠标移动当作右摇杆（转动镜头），同时把鼠标锁在窗口内；暂停键或切到别的窗口会放开鼠标。'

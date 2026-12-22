@@ -22,6 +22,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 
+#include <string>
+#include <mutex>
 #include <cstdlib>
 #include <miniz.h>
 
@@ -45,6 +47,9 @@
 #include <system_error>
 #include <vector>
 #include <vk_mem_alloc.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifdef MemoryBarrier
 #undef MemoryBarrier // sanctuary: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
@@ -83,6 +88,64 @@ struct PresentStats {
     }
 };
 PresentStats g_present_stats;
+
+/// sanctuary: SANCTUARY_FRAME_STATS=1 with frame generation: how evenly the frames are presented.
+struct PairStats { // swap thread
+    std::chrono::steady_clock::time_point last{}, start = std::chrono::steady_clock::now();
+    bool last_generated = false;
+    std::array<std::vector<double>, 2> gaps; ///< before a real frame, before a generated one
+
+    void Shown(bool generated) {
+        const auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() && generated != last_generated) {
+            gaps[generated].push_back(std::chrono::duration<double, std::milli>(now - last).count());
+        }
+        last = now;
+        last_generated = generated;
+        if (now - start < std::chrono::seconds(5)) {
+            return;
+        }
+        start = now;
+        if (gaps[0].size() > 10 && gaps[1].size() > 10) {
+            std::printf("Frame generation pacing:");
+            for (const bool g : {false, true}) {
+                auto& v = gaps[g];
+                std::sort(v.begin(), v.end());
+                std::printf(" %s p5 %.1f median %.1f p95 %.1f ms, %u of %zu under 3 ms;",
+                            g ? "real to generated" : "generated to real", v[v.size() / 20],
+                            v[v.size() / 2], v[v.size() * 19 / 20],
+                            u32(std::lower_bound(v.begin(), v.end(), 3.0) - v.begin()), v.size());
+            }
+            std::printf("\n");
+        }
+        gaps[0].clear();
+        gaps[1].clear();
+    }
+};
+PairStats g_pair_stats;
+
+/// sanctuary: std::this_thread::sleep_until wakes up to 1.5 ms late on Windows.
+void SleepUntil(std::chrono::steady_clock::time_point until) {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static thread_local const HANDLE timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          until - std::chrono::steady_clock::now()).count();
+    if (left <= 0) {
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -(left / 100);
+    if (timer && due.QuadPart && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(timer, INFINITE);
+        return;
+    }
+#endif
+    std::this_thread::sleep_until(until);
+}
 
 /// sanctuary: vkQueuePresentKHR needs its queue to itself. Presents have a queue of their own by
 /// default (vk_instance.cpp), guarded by this mutex, so a present that waits for the display (a
@@ -351,11 +414,14 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
+    // sanctuary: frame generation holds each real frame for half an interval: one more frame, so
+    // that the GPU thread does not wait for it.
+    const u32 num_frames = num_images + (rasterizer->GetFrameGeneration().Enabled() ? 1 : 0);
     const vk::Device device = instance.GetDevice();
 
     // Create presentation frames.
-    present_frames.resize(num_images);
-    for (u32 i = 0; i < num_images; i++) {
+    present_frames.resize(num_frames);
+    for (u32 i = 0; i < num_frames; i++) {
         Frame& frame = present_frames[i];
         frame.id = i;
         auto fence = Check<"create present done fence">(
@@ -911,6 +977,23 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // sanctuary: the frame between the previous real frame and this one.
     if (hudless_frame) {
         frame->generated = frame_gen.Generate(cmdbuf, *frame, cpu_address);
+        if (frame_dump) {
+            // With "output" of the same number: the real frame, shown after "generated".
+            const int index = frame_dump_index - 1;
+            const vk::MemoryBarrier2 done{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                          .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                          .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                          .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+            DumpRaw(instance, draw_scheduler, cmdbuf, hudless_frame->image,
+                    vk::ImageLayout::eGeneral, hudless_frame->width, hudless_frame->height,
+                    "hudless", index);
+            if (frame->generated) {
+                DumpRaw(instance, draw_scheduler, cmdbuf, frame->generated->image,
+                        vk::ImageLayout::eGeneral, frame->generated->width,
+                        frame->generated->height, "generated", index);
+            }
+        }
     }
 
     // Flush frame creation commands.
@@ -1078,30 +1161,57 @@ void Presenter::PresentLoadingFrame() {
     present_scheduler.Finish();
 }
 
+std::chrono::steady_clock::time_point Presenter::NextGeneratedSlot(const Frame& frame) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto ticks = [](double ms) { return std::chrono::duration_cast<Clock::duration>(Ms(ms)); };
+    // Both pictures are ready once the GPU finished the frame. Timed from the hand-over alone,
+    // the generated frame waited for the GPU and the real one followed right behind it.
+    auto ready = frame.queued_at;
+    const auto device = instance.GetDevice();
+    const vk::SemaphoreWaitInfo wait{
+        .semaphoreCount = 1,
+        .pSemaphores = &frame.ready_semaphore,
+        .pValues = &frame.ready_tick,
+    };
+    if (device.waitSemaphores(wait, 0) != vk::Result::eSuccess) {
+        (void)device.waitSemaphores(wait, std::numeric_limits<u64>::max());
+        ready = Clock::now();
+    }
+    const double ms = Ms(ready - last_ready).count();
+    const bool steady = ms > 4.0 && ms < 100.0;
+    if (steady) {
+        real_interval_ms += (ms - real_interval_ms) * 0.1;
+    }
+    last_ready = ready;
+    // An even beat that follows the frames slowly, and is never more than `slack` behind them:
+    // it takes up their jitter but cannot hold the game back.
+    const double slack = std::clamp(real_interval_ms * 0.2, 1.0, 4.0);
+    const auto aim = ready + ticks(slack * 0.5);
+    auto slot = aim;
+    if (steady) {
+        slot = last_slot + ticks(real_interval_ms);
+        slot += ticks(Ms(aim - slot).count() * 0.1);
+    }
+    last_slot = std::clamp(slot, ready, ready + ticks(slack));
+    return last_slot;
+}
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // sanctuary: frame generation: the interpolated frame first, the real one half a real
     // frame interval later (the display needs twice the game's frame rate for this to help).
     using Clock = std::chrono::steady_clock;
-    if (!is_reusing_frame && is_game_frame && !presenting_generated) {
-        const auto now = Clock::now();
-        if (last_real_present.time_since_epoch().count()) {
-            const double ms =
-                std::chrono::duration<double, std::milli>(now - last_real_present).count();
-            if (ms > 4.0 && ms < 100.0) {
-                real_interval_ms += (ms - real_interval_ms) * 0.1;
-            }
-        }
-        last_real_present = now;
-    }
     if (Frame* generated = std::exchange(frame->generated, nullptr); generated) {
+        const auto slot = NextGeneratedSlot(*frame);
+        SleepUntil(slot);
         presenting_generated = true;
         Present(generated, true, false);
         presenting_generated = false;
         rasterizer->GetFrameGeneration().OnPresented(generated);
-        const auto shown = Clock::now();
+        // From the slot, not from now: a late generated frame does not push the real one back.
         const auto half = std::chrono::duration<double, std::milli>(
             std::clamp(real_interval_ms * 0.5, 2.0, 25.0));
-        std::this_thread::sleep_until(shown + std::chrono::duration_cast<Clock::duration>(half));
+        SleepUntil(slot + std::chrono::duration_cast<Clock::duration>(half));
     }
     // Free the frame for reuse
     const auto free_frame = [&] {
@@ -1289,6 +1399,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         if (!swapchain.Present() && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
+    }
+    if (g_present_stats.on && (presenting_generated || (is_game_frame && !is_reusing_frame))) {
+        g_pair_stats.Shown(presenting_generated);
     }
     if (g_present_stats.on && is_game_frame) {
         g_present_stats.Shown(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -709,7 +709,7 @@ void CameraMotion::OnDw8Constants(const float* data, u32 floats, bool flip_x, bo
                 return;
             }
         }
-        if (dw8_votes.size() < 16) {
+        if (dw8_votes.size() < 64) {
             vote.count = 1;
             dw8_votes.push_back(vote);
         }
@@ -717,24 +717,11 @@ void CameraMotion::OnDw8Constants(const float* data, u32 floats, bool flip_x, bo
     }
 }
 
-void CameraMotion::ResolveDw8Camera() {
-    if (camera_resolved || !depth_id) {
-        return;
-    }
-    camera_resolved = true;
-    const Dw8Vote* best = nullptr;
-    for (const auto& vote : dw8_votes) {
-        if (!best || vote.count > best->count) {
-            best = &vote;
-        }
-    }
-    if (!best) {
-        return;
-    }
+CameraMotion::Camera CameraMotion::Dw8Camera(const Dw8Vote& vote) const {
     // vp = projection * view with clip w = -view z (right-handed, depth 0..1). As the motion
     // shader takes it: view rows x, y and the forward axis (z' = -z = w), and
     // depth = zs + zo / z'.
-    const auto& vp = best->vp;
+    const auto& vp = vote.vp;
     const double px = std::sqrt(vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2]);
     const double py = std::sqrt(vp[4] * vp[4] + vp[5] * vp[5] + vp[6] * vp[6]);
     Camera camera;
@@ -763,11 +750,99 @@ void CameraMotion::ResolveDw8Camera() {
     }
     camera.proj = {float(px), float(py), float(zs), float(zo)};
     camera.valid = zo < 0.0 && zs > 0.5;
-    if (!camera.valid) {
+    return camera;
+}
+
+void CameraMotion::ResolveDw8Camera() {
+    if (camera_resolved || !depth_id) {
         return;
     }
-    previous = current;
-    current = camera;
+    camera_resolved = true;
+    // The objects' world matrices are not all in one space: the votes hold the same camera in
+    // several spaces, thousands of units apart, and the space with the most votes changes with
+    // what is in view. Taking the winner alone compared this frame's camera in one space with the
+    // last one's in another: a huge false movement for one frame (a torn generated frame).
+    // The movement from last frame to this one, seen from the camera, is the same in every space.
+    // So each candidate is paired with last frame's nearest one, and the movement most votes agree
+    // on wins: a candidate whose own space was not there last frame pairs with another space
+    // (some are only 140 units apart) and is outvoted.
+    constexpr float MaxTurn = 0.9063f; // cos 25 degrees
+    constexpr float MaxMove = 500.0f;  // world units; walking and turning: up to about 130
+    struct Pair {
+        Camera camera;
+        const Camera* old;
+        std::array<float, 12> movement; ///< this view to the last one
+        u32 count;
+    };
+    std::vector<Pair> pairs;
+    dw8_cameras.clear();
+    u32 top_count = 0;
+    Camera top;
+    for (const auto& vote : dw8_votes) {
+        const Camera camera = Dw8Camera(vote);
+        if (!camera.valid) {
+            continue;
+        }
+        dw8_cameras.push_back(camera);
+        if (vote.count > top_count) {
+            top = camera;
+            top_count = vote.count;
+        }
+        const Camera* nearest = nullptr;
+        float best = MaxMove * MaxMove;
+        for (const auto& old : dw8_previous_cameras) {
+            const float turn = camera.view[8] * old.view[8] + camera.view[9] * old.view[9] +
+                               camera.view[10] * old.view[10];
+            const float dx = camera.inv_view[3] - old.inv_view[3];
+            const float dy = camera.inv_view[7] - old.inv_view[7];
+            const float dz = camera.inv_view[11] - old.inv_view[11];
+            const float d = dx * dx + dy * dy + dz * dz;
+            if (turn > MaxTurn && d < best) {
+                best = d;
+                nearest = &old;
+            }
+        }
+        if (nearest) {
+            pairs.push_back(
+                {camera, nearest, Multiply(nearest->view, camera.inv_view), vote.count});
+        }
+    }
+    const Camera* from = nullptr;
+    Camera next;
+    u32 next_support = 0, next_count = 0;
+    for (const auto& pair : pairs) {
+        u32 support = 0;
+        for (const auto& other : pairs) {
+            bool same = true;
+            for (int i = 0; i < 12 && same; ++i) {
+                // Rotation, and translation in world units (positions reach 60000: rounding).
+                same = std::abs(pair.movement[i] - other.movement[i]) < (i % 4 == 3 ? 5.0f : 0.01f);
+            }
+            support += same ? other.count : 0;
+        }
+        if (support > next_support || (support == next_support && pair.count > next_count)) {
+            next = pair.camera;
+            from = pair.old;
+            next_support = support;
+            next_count = pair.count;
+        }
+    }
+    if (!top_count) {
+        return;
+    }
+    if (from && current.valid) {
+        dw8_switches += from->inv_view != current.inv_view;
+        previous = *from;
+        current = next;
+    } else if (current.valid) {
+        // A cut: nothing to move from. The upscaler starts a new history (TakeCut).
+        previous = current = top;
+        dw8_cut = true;
+        ++dw8_cuts;
+    } else {
+        previous = current;
+        current = top;
+    }
     frame_has_camera = true;
     const auto& size = texture_cache.GetImage(depth_id).info.size;
     if (render_size[0] != size.width || render_size[1] != size.height) {
@@ -784,6 +859,10 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     if (Dw8Layout()) {
         ResolveDw8Camera();
         dw8_votes.clear();
+        dw8_previous_cameras.clear();
+        if (frame_has_camera) {
+            dw8_previous_cameras.swap(dw8_cameras);
+        }
     } else if (!camera_resolved) {
         ResolveObjectCamera(false);
     }

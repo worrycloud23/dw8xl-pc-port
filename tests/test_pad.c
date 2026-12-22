@@ -11,6 +11,9 @@ static int vibration_percent=100;
 static uint16_t rumble_low, rumble_high;
 int sanctuarygpu_overlay_captures_input(void) { return capture; }
 int sanctuarygpu_vibration_percent(void) { return vibration_percent; }
+int sanctuarygpu_mouse_camera(void) { return 0; }
+int sanctuarygpu_mouse_held(void) { return 0; }
+int sanctuarygpu_block_title_combo(void) { return 0; }
 
 static bool SDLCALL record_rumble(void *userdata, uint16_t low, uint16_t high) {
     (void)userdata;

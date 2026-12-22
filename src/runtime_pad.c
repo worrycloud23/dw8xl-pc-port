@@ -773,6 +773,22 @@ static void note_pause_key(const PadData *d, uint32_t keyboard) {
     held=pause;
 }
 
+/* GitHub #47: OPTIONS and the touchpad click together return the game to its title screen, from
+ * anywhere. With the menu's "Block return to title" on, the one pressed first counts and the other
+ * stays hidden until it is released (both in one sample: OPTIONS counts). Runs on the buttons as
+ * the game gets them, after play_click has delayed the click. `hidden` is kept per player. */
+static uint32_t title_hidden[MAX_PLAYERS+1], title_last[MAX_PLAYERS+1];
+static void block_title_combo(int user, PadData *d) {
+    const uint32_t both=BTN_OPTIONS|BTN_TOUCHPAD;
+    const uint32_t held=d->buttons & both;
+    if (!sanctuarygpu_block_title_combo()) { title_hidden[user]=0; title_last[user]=held; return; }
+    title_hidden[user]&=held;
+    if (held==both && !title_hidden[user])
+        title_hidden[user]=title_last[user]==BTN_TOUCHPAD ? BTN_OPTIONS : BTN_TOUCHPAD;
+    d->buttons&=~title_hidden[user];
+    title_last[user]=held & ~title_hidden[user];
+}
+
 /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
  * name) stay hidden until released: the game would take them as a new press. */
 static int hold_after_capture;
@@ -803,6 +819,7 @@ static void sample(PadData *d) {
     apply_mouse_aim(d);
     note_pause_key(d,host_keyboard_buttons);
     play_click(d);
+    block_title_combo(1,d);
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
@@ -821,6 +838,7 @@ static void sample_extra(int user, PadData *d) {
     d->buttons|=in->buttons;
     if (d->buttons & (CLICK_LEFT|CLICK_RIGHT)) d->buttons|=BTN_TOUCHPAD; /* no touch surface to aim */
     d->buttons&=~(CLICK_LEFT|CLICK_RIGHT);
+    block_title_combo(user,d);
     if (in->buttons & BTN_L2) d->l2=255;
     if (in->buttons & BTN_R2) d->r2=255;
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};

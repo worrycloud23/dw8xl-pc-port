@@ -570,6 +570,18 @@ void Rasterizer::NoteDisplayDraw(u64 vs_hash) {
                                          host.format, host.width, host.height);
     } else if (display_image) {
         auto& image = texture_cache.GetImage(display_image);
+        // An output above the guest frame (2K/4K): the frame is in the display buffer's proxy,
+        // which the presenter shows (SceneTargets::DisplayProxy); the HUD draws over it next.
+        if (scene_targets->ProxyCurrent(image) &&
+            scene_targets->ProxySize(image).width > image.info.size.width) {
+            const auto proxy = scene_targets->Read(display_image, cb_descs[0].second.view_info,
+                                                   vk::PipelineStageFlagBits2::eTransfer,
+                                                   vk::AccessFlagBits2::eTransferRead);
+            frame_generation->CaptureHudless(last_display_buffer, proxy.image, proxy.layout,
+                                             image.info.pixel_format, proxy.extent.width,
+                                             proxy.extent.height);
+            return;
+        }
         scheduler.EndRendering();
         runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
@@ -1878,17 +1890,8 @@ void Rasterizer::MaybeStartPost() {
     if (upscaler->SanitizeOn()) {
         upscaler->SanitizeScene();
     }
-    // Frame generation works on guest-size frames: not at a larger output (Scaled).
     if (upscaler->Enabled() && upscaler->RunBeforePost() && frame_generation->Enabled()) {
-        if (!upscaler->Scaled()) {
-            frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
-        } else if (!fg_scaled_told) {
-            // GitHub #42: no generated frames at a larger output yet; say so once.
-            fg_scaled_told = true;
-            std::printf("Frame generation: off while the output is larger than the game's "
-                        "1920x1080 (works at 1920x1080 output only for now)\n");
-            std::fflush(stdout);
-        }
+        frame_generation->BeginFrame(last_display_buffer, upscaler->TakeFrameGenInputs());
     }
 }
 

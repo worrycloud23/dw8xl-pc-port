@@ -78,6 +78,7 @@ DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'voice_dir': ''
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
                 'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'pad_speaker': '0', 'mouse_lock': '0',
+                'block_title_combo': '0',
                 'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
                 'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
@@ -509,6 +510,7 @@ class Launcher(tk.Tk):
             'dof_strength': tk.IntVar(value=int(ini['dof_strength'] or 100)),
             'vibration': tk.IntVar(value=int(ini['vibration'] or 100)),
             'pad_speaker': tk.IntVar(value=int(ini['pad_speaker'] or 0)),
+            'block_title_combo': tk.BooleanVar(value=ini['block_title_combo'] == '1'),
             'mouse_lock': tk.BooleanVar(value=ini['mouse_lock'] == '1'),
             'mouse_camera': tk.BooleanVar(value=ini['mouse_camera'] == '1'),
             'mouse_aim_sensitivity': tk.IntVar(value=int(ini['mouse_aim_sensitivity'] or 100)),
@@ -861,7 +863,7 @@ class Launcher(tk.Tk):
         self.rcas_widgets = (rcas, strength)
         self.row(page, 7, tr('锐化'), sharpen)
         frame_gen = ttk.Checkbutton(page, variable=self.v['frame_gen'], text=tr('FSR 3 帧生成（实验性）'))
-        self.tip(frame_gen, tr('在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。目前只在输出分辨率为 1920×1080 时有效（2K/4K 输出下不生效）。'))
+        self.tip(frame_gen, tr('在两帧之间插入一帧，需要开启时间抗锯齿、120Hz 以上显示器，并使用全屏或无边框全屏。2K/4K 输出下会多占一些显存；显卡已经跑满时，原本的帧率会下降。'))
         self.row(page, 8, tr('帧生成'), frame_gen)
         motion = ttk.Checkbutton(page, variable=self.v['object_motion'], text=tr('人物运动矢量'))
         self.tip(motion, tr('告诉 FSR 3 / DLSS 每个人物怎么移动（减少人群中的闪烁和拖影）；画面异常时可关闭'))
@@ -989,7 +991,10 @@ class Launcher(tk.Tk):
         self.v['mouse_aim_sensitivity'].trace_add('write', show_speed)
         show_speed()
         self.row(page, 16, tr('鼠标视角速度'), speed)
-        self.note(page, 17, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
+        title = ttk.Checkbutton(page, variable=self.v['block_title_combo'], text=tr('防止误回标题画面'))
+        self.row(page, 17, 'Start + Back', title)
+        self.tip(title, tr('游戏里同时按 Start 和 Back 会直接回到标题画面。打开后只有先按下的那个键有效。'))
+        self.note(page, 18, tr('摇杆、十字键以及模拟扳机 LT/RT（= L2 呼唤战马 / R2 地图）保持原位。'))
 
     def page_build(self, page):
         ttk.Label(page, textvariable=self.v['status'], justify='left').grid(row=0, column=0, columnspan=3, sticky='w')
@@ -1539,6 +1544,7 @@ class Launcher(tk.Tk):
                    'shadow_detail': {n: k for k, n in SHADOW_DETAILS}.get(self.v['shadow_detail'].get(), '0'),
                    'show_fps': int(self.v['show_fps'].get()), 'vibration': int(self.v['vibration'].get()),
                    'pad_speaker': int(self.v['pad_speaker'].get()),
+                   'block_title_combo': int(self.v['block_title_combo'].get()),
                    'mouse_lock': int(self.v['mouse_lock'].get()),
                    'mouse_camera': int(self.v['mouse_camera'].get()),
                    'mouse_aim_sensitivity': int(self.v['mouse_aim_sensitivity'].get()),

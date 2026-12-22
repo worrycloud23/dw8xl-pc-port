@@ -10,6 +10,9 @@
 
 int sanctuarygpu_overlay_captures_input(void) { return 0; }
 int sanctuarygpu_vibration_percent(void) { return 100; }
+int sanctuarygpu_mouse_camera(void) { return 0; }
+int sanctuarygpu_mouse_held(void) { return 0; }
+int sanctuarygpu_block_title_combo(void) { return 0; }
 void runtime_user_events(void) {}
 /* Profiles (runtime_profiles.c): every seat has one unless a test says otherwise. */
 static unsigned not_ready, seats_left;

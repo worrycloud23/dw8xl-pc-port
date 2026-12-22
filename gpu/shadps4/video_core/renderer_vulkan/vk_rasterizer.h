@@ -397,7 +397,6 @@ private:
     /// sanctuary (GitHub #42): a small shadow caster left out at the menu's lower shadow detail.
     bool Dw8ShadowSkip() const;
     VAddr dw8_ao_skipped_target = 0; ///< target of the AO draw just skipped
-    bool fg_scaled_told = false;     ///< GitHub #42: "frame generation off above 1080p" logged
     /// sanctuary (#21 bisect): the shader pairs already reported as kept off the jitter.
     std::vector<std::pair<u64, u64>> no_jitter_logged;
     /// sanctuary: DW8XL: the viewport's depth mapping of the current draw.

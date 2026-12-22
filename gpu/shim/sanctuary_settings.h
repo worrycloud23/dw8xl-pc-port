@@ -127,6 +127,9 @@ struct Values {
     /// GitHub #26: volume in percent of the game's controller-speaker sounds on a PS4 / PS5
     /// controller connected by USB; 0 keeps them on the PC's speakers (runtime_audio.c). Live.
     std::atomic<int> pad_speaker{0};
+    /// GitHub #47: Start and Back together (OPTIONS + touchpad click) no longer return the game to
+    /// its title screen: only the one pressed first counts (runtime_pad.c). Live.
+    std::atomic<bool> block_title_combo{false};
     /// Mouse movement in px that counts as one step of a stick prompt (runtime_pad.c). Live.
     std::atomic<int> mouse_prompt_distance{48};
     /// Keep the mouse in the game window while the game has it (window.cpp). Live.

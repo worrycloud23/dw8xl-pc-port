@@ -53,6 +53,8 @@ int sanctuarygpu_overlay_captures_input(void);
 unsigned long long sanctuarygpu_flips(void);
 /* Controller vibration strength set in the menu, 0 (off) to 100 (the game's own). */
 int sanctuarygpu_vibration_percent(void);
+/* GitHub #47: 1 = OPTIONS and the touchpad click never reach the game together. */
+int sanctuarygpu_block_title_combo(void);
 /* GitHub #26: controller speaker volume in percent; 0 keeps those sounds on the PC. */
 int sanctuarygpu_pad_speaker_percent(void);
 /* The video decoder handed the game a picture: a cutscene is on screen (the presenter draws

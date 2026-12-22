@@ -151,6 +151,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.vibration = value.empty() ? 100 : std::clamp(i, 0, 100);
     } else if (key == "pad_speaker") {
         v.pad_speaker = std::clamp(i, 0, 100);
+    } else if (key == "block_title_combo") {
+        v.block_title_combo = i != 0;
     } else if (key == "mouse_prompt_distance") {
         v.mouse_prompt_distance = value.empty() ? 48 : std::clamp(i, 16, 200);
     } else if (key == "mouse_lock") {
@@ -230,6 +232,7 @@ void Load() {
         {"SANCTUARY_RCAS", "rcas"},                        {"SANCTUARY_FRAMES_AHEAD", "frames_queued"},
         {"SANCTUARY_ANISOTROPY", "anisotropy"},            {"SANCTUARY_VIBRATION", "vibration"},
         {"SANCTUARY_PAD_SPEAKER", "pad_speaker"},
+        {"SANCTUARY_BLOCK_TITLE_COMBO", "block_title_combo"},
         {"SANCTUARY_MOUSE_PROMPT_DISTANCE", "mouse_prompt_distance"}, {"SANCTUARY_MOUSE_LOCK", "mouse_lock"},
         {"SANCTUARY_MOUSE_CAMERA", "mouse_camera"},
         {"SANCTUARY_MOUSE_AIM_STYLE", "mouse_aim_style"}, {"SANCTUARY_VSYNC", "vsync"}, {"SANCTUARY_MOUSE_AIM_SENSITIVITY", "mouse_aim_sensitivity"},
@@ -407,6 +410,7 @@ static void SaveOwnKeys(FILE* file) {
     std::fprintf(file, "gtao=%s\n", gtao == GtaoHigh ? "high" : gtao == GtaoLow ? "low" : "off");
     std::fprintf(file, "game_ao=%d\n", int(v.game_ao.load()));
     std::fprintf(file, "shadow_detail=%d\n", v.shadow_detail.load());
+    std::fprintf(file, "block_title_combo=%d\n", int(v.block_title_combo.load()));
     std::fprintf(file, "pad_speaker=%d\nmouse_camera=%d\n", v.pad_speaker.load(),
                  int(v.mouse_camera.load()));
     std::fprintf(file, "anisotropy=%d\nvibration=%d\nmouse_prompt_distance=%d\nmouse_lock=%d\nmouse_aim_style=%d\n"

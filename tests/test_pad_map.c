@@ -5,14 +5,17 @@
 
 int sanctuarygpu_overlay_captures_input(void) { return 0; }
 int sanctuarygpu_vibration_percent(void) { return 100; }
+int sanctuarygpu_mouse_camera(void) { return 0; }
+int sanctuarygpu_mouse_held(void) { return 0; }
+static int title_block;
+int sanctuarygpu_block_title_combo(void) { return title_block; }
 void sanctuarygpu_request_screenshot(void) {}
 void runtime_user_events(void) {}
 /* Profiles (runtime_profiles.c): every seat has one unless a test says otherwise. */
-static unsigned not_ready, seats_left;
+static unsigned not_ready;
 int runtime_profile_seat_ready(int user) { return !(not_ready & (1u<<user)); }
-void runtime_profile_seat_left(int user) { seats_left|=1u<<user; }
-static int devices_seen;
-void runtime_profile_device(int user, const char *serial, const char *path, const char *guid) { (void)user; (void)serial; (void)path; (void)guid; ++devices_seen; }
+void runtime_profile_seat_left(int user) { (void)user; }
+void runtime_profile_device(int user, const char *serial, const char *path, const char *guid) { (void)user; (void)serial; (void)path; (void)guid; }
 static int pause_keys;
 void sanctuarygpu_mouse_pause_key(void) { ++pause_keys; }
 static int aim_style;
@@ -31,7 +34,29 @@ static uint32_t pressed_by(const ButtonMap *map, int source) {
     return ps;
 }
 
+/* What the game gets of `held` OPTIONS / touchpad (and any other buttons) for player `user`. */
+static uint32_t title_filter(int user, uint32_t held) {
+    PadData d={.buttons=held};
+    block_title_combo(user,&d);
+    return d.buttons;
+}
+static void test_title_combo(void) {
+    const uint32_t start=BTN_OPTIONS, back=BTN_TOUCHPAD, both=BTN_OPTIONS|BTN_TOUCHPAD;
+    assert(title_filter(1,both)==both);                       /* off: as the game ships */
+    assert(title_filter(1,0)==0);
+    title_block=1;
+    assert(title_filter(1,start)==start && title_filter(1,both|BTN_CROSS)==(start|BTN_CROSS));
+    assert(title_filter(1,back)==0);                          /* Start let go: Back stays hidden */
+    assert(title_filter(1,both)==start);                      /* Start again, Back never released */
+    assert(title_filter(1,0)==0 && title_filter(1,back)==back); /* pressed anew: counts */
+    assert(title_filter(1,both)==back && title_filter(1,start)==0);
+    assert(title_filter(2,both)==start);                      /* both at once; players apart */
+    assert(title_filter(1,0)==0 && title_filter(1,start)==start && title_filter(1,0)==0);
+    title_block=0;
+}
+
 int main(void) {
+    test_title_combo();
     ButtonMap keys=key_map;
     assert(apply_button_map(&keys,NULL,true)==0 && apply_button_map(&keys,"",true)==0);
     assert(keys.count==key_map.count);

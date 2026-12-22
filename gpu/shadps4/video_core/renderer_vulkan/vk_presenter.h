@@ -41,6 +41,7 @@ struct Frame {
     vk::Format format{}; ///< sanctuary: of `image` (screenshots)
     /// sanctuary: frame generation: the interpolated frame shown before this one, or null.
     Frame* generated = nullptr;
+    std::chrono::steady_clock::time_point queued_at{}; ///< handed to the swap thread
 };
 
 enum SchedulerType {
@@ -137,8 +138,10 @@ private:
     std::vector<Frame> present_frames;
     std::queue<Frame*> free_queue;
     Frame* last_submit_frame;
-    // sanctuary: frame generation pacing (present thread): the real frames' interval.
-    std::chrono::steady_clock::time_point last_real_present{};
+    // sanctuary: frame generation pacing (swap thread): when to show the generated frame before
+    // `frame`; the last frame's times and the real frames' interval.
+    std::chrono::steady_clock::time_point NextGeneratedSlot(const Frame& frame);
+    std::chrono::steady_clock::time_point last_ready{}, last_slot{};
     double real_interval_ms = 16.7;
     bool presenting_generated = false;
     std::mutex free_mutex;

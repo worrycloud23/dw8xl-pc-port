@@ -166,6 +166,14 @@ public:
     /// DW8XL: this frame's camera from the votes (once per frame: the first call after the
     /// G-buffer pass; OnDisplayPass resolves it when no upscale did).
     void ResolveDw8Camera();
+    /// DW8XL: the camera jumped this frame (a cut): no history to use. Once per cut.
+    [[nodiscard]] bool TakeCut() noexcept {
+        return std::exchange(dw8_cut, false);
+    }
+    /// DW8XL: frames whose camera came from another space than the last one's, and cuts.
+    [[nodiscard]] std::array<u32, 2> Dw8Jumps() const noexcept {
+        return {dw8_switches, dw8_cuts};
+    }
 
 private:
     struct Camera {
@@ -225,6 +233,10 @@ private:
         u32 count = 0;
     };
     std::vector<Dw8Vote> dw8_votes;
+    Camera Dw8Camera(const Dw8Vote& vote) const;
+    std::vector<Camera> dw8_cameras, dw8_previous_cameras; ///< all candidates, this/last frame
+    bool dw8_cut = false;
+    u32 dw8_switches = 0, dw8_cuts = 0;
     bool dw8_flip_x = false, dw8_flip_y = false;
     float dw8_depth_scale = 1.0f, dw8_depth_offset = 0.0f;
     u32 trace_frames = 0;
