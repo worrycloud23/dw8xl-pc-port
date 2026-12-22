@@ -159,6 +159,7 @@ private:
 
     void Run(std::stop_token stop) {
         Common::SetCurrentThreadName("sanctuary:DrawRec");
+        SanctuaryThreads::PreferPerformanceCores("recording thread");
         on_stage_b = true;
         CpuProfile::SetRole(CpuProfile::StageB);
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);

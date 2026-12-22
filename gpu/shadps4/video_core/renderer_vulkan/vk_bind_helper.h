@@ -10,6 +10,7 @@
 #include <chrono>
 #include <thread>
 #include <x86intrin.h>
+#include "sanctuary_threads.h"
 
 #include "common/thread.h"
 #include "common/types.h"
@@ -86,6 +87,7 @@ public:
 private:
     void Run(std::stop_token stop) {
         Common::SetCurrentThreadName("sanctuary:TexBind");
+        SanctuaryThreads::PreferPerformanceCores("texture helper");
         on_helper = true;
         u64 seen = 0;
         while (!stop.stop_requested()) {

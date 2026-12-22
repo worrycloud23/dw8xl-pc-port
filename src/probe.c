@@ -1588,6 +1588,7 @@ int main(int argc, char **argv) {
     atexit(report_exit_caller); /* registered last, so it runs first */
     if ((profiling=getenv("SANCTUARY_PROFILE")!=NULL)) CloseHandle(CreateThread(NULL,0,profiler_thread,NULL,0,NULL));
 #endif
+    sanctuarygpu_prefer_performance_cores("game main thread");
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32

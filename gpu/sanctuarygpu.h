@@ -16,6 +16,8 @@ typedef struct {
 } SanctuaryGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void sanctuarygpu_register_kernel(void);
+/* The calling thread prefers the performance cores of a hybrid CPU (SANCTUARY_PREFER_PCORES=1). */
+void sanctuarygpu_prefer_performance_cores(const char *name);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int sanctuarygpu_init(const SanctuaryGpuConfig *config);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */

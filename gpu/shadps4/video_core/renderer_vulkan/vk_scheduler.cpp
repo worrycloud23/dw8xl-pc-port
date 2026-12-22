@@ -366,6 +366,7 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("sanctuary:VkRecorder");
+    SanctuaryThreads::PreferPerformanceCores("Vulkan recorder");
     CpuProfile::SetRole(CpuProfile::Recorder);
     while (true) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,

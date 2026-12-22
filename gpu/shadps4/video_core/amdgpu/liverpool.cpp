@@ -8,6 +8,7 @@
 #endif
 #include <time.h>
 #include "sanctuary_copy.h"
+#include "sanctuary_threads.h"
 #include "sanctuary_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -127,6 +128,7 @@ void Liverpool::ProcessCommands() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+    SanctuaryThreads::PreferPerformanceCores("GPU thread");
 #ifndef _WIN32
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         SanctuaryStats::gpu_thread_clock.store(static_cast<int>(clock));

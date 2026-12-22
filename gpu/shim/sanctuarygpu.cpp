@@ -4,6 +4,7 @@
 #include "sanctuary_png.h"
 #include "sanctuary_settings.h"
 #include "sanctuary_copy.h"
+#include "sanctuary_threads.h"
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -264,6 +265,10 @@ extern "C" int sanctuarygpu_init(const SanctuaryGpuConfig* config) {
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
     return 0;
+}
+
+extern "C" void sanctuarygpu_prefer_performance_cores(const char* name) {
+    SanctuaryThreads::PreferPerformanceCores(name);
 }
 
 namespace Libraries::Kernel { void StartKernelService(); }
