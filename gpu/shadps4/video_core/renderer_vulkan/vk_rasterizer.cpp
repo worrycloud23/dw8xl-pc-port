@@ -415,8 +415,9 @@ static const std::vector<u64>& NoJitterVs() {
 // the whole screen, and writes lighting x AO to an RGBA16F target; the next draw copies that
 // target back into the lighting. The rotation texture is stretched over the screen (no tiling by
 // screen size) and decoded as 0.5n-1, so every pixel offsets its depth samples the same way and
-// a faint copy of each character's outline shows beside it. With the menu's "Game ambient
-// occlusion" off both draws are skipped: the lighting keeps its value without the AO.
+// a faint copy of each character's outline shows beside it; Dw8AoNoisePass repeats the texture
+// every 4 pixels instead. With the menu's "Game ambient occlusion" off both draws are skipped:
+// the lighting keeps its value without the AO.
 bool Rasterizer::Dw8GameAoDraw(const GraphicsPipeline* pipeline) {
     if (!Dw8Layout() || Regs().num_indices != 4) {
         return false;

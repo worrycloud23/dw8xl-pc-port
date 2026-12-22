@@ -70,6 +70,11 @@ struct Profile {
     /// uses ran on the guest-scaled coordinate and beat against the raster grid at non-integer
     /// scales (vertical stripes). Part of the profile: a change rebuilds the cache.
     bool fragcoord_dither_raw{true};
+    /// sanctuary (GitHub #41): 1 (default): DW8XL's AO repeats its 4x4 rotation texture every 4
+    /// pixels; stretched over the screen it left a faint shifted copy of each character.
+    /// SANCTUARY_AO_NOISE=0 restores the stretched one; 2 (testing) also decodes it as 2n-1
+    /// instead of 0.5n-1. Part of the profile: a change rebuilds the cache.
+    u8 dw8_ao_noise{1};
 
     bool operator==(const Profile&) const = default;
 };

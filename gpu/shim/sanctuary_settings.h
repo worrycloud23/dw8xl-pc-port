@@ -102,10 +102,9 @@ struct Values {
     /// Ground-truth ambient occlusion replacing Diablo III's SSAO upscale output (vk_gtao.cpp),
     /// dw8xl.ini `gtao` (off, low, high). Live, opt-in, falls back to stock SSAO.
     std::atomic<int> gtao{GtaoOff};
-    /// DW8XL: the game's own screen-space AO (dw8xl.ini `game_ao`). Its 4x4 rotation texture is
-    /// stretched over the whole screen, so every pixel offsets its samples the same way and a
-    /// faint copy of each character's outline appears beside it (GitHub #41). Off skips the AO
-    /// pass and the draw that multiplies it into the lighting (Rasterizer::Dw8GameAoDraw). Live.
+    /// DW8XL: the game's own screen-space AO (dw8xl.ini `game_ao`). Off skips the AO pass and the
+    /// draw that multiplies it into the lighting (Rasterizer::Dw8GameAoDraw). Live. The faint
+    /// copies of each character it used to leave (GitHub #41) are fixed in Dw8AoNoisePass.
     std::atomic<bool> game_ao{true};
     /// DW8XL shadow detail (dw8xl.ini `shadow_detail`, GitHub #42): 0 the game's shadows, 1 medium,
     /// 2 low. Medium and low leave small shadow casters (fewer indices than a limit: distant

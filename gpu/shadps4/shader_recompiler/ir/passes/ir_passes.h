@@ -27,6 +27,8 @@ void DeadCodeEliminationPass(IR::Program& program);
 void InterpolatedIntegerPass(IR::Program& program);
 /// sanctuary (GitHub #19): let FragCoord dither/parity maths use the raw raster coordinate.
 void FragCoordDitherPass(IR::Program& program);
+/// sanctuary (GitHub #41): DW8XL's AO rotation texture per pixel (Profile::dw8_ao_noise).
+void Dw8AoNoisePass(IR::Program& program, u32 mode);
 void ConstantPropagationPass(IR::BlockList& program);
 void FlattenExtendedUserdataPass(IR::Program& program);
 void ReadLaneEliminationPass(IR::Program& program);

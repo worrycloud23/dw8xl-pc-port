@@ -455,8 +455,7 @@ void ImageTab() {
         }();
         if (dw8_layout) {
             CheckRow("Game ambient occlusion", s.game_ao,
-                     "The game's own contact shadows. If a faint copy of each character's outline "
-                     "shows beside it, turn this off.");
+                     "The game's own contact shadows. Off saves a little GPU time.");
             static const char* const shadow_labels[] = {"Game", "Medium", "Low"};
             static const int shadow_values[] = {0, 1, 2};
             ChoiceRow("Shadow detail", s.shadow_detail, shadow_labels, shadow_values, 3,

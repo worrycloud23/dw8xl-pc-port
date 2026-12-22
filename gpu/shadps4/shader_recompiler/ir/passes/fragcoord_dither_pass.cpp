@@ -133,4 +133,61 @@ void FragCoordDitherPass(IR::Program& program) {
     }
 }
 
+// sanctuary (GitHub #41): DW8XL's AO (vk_rasterizer.cpp Dw8GameAoDraw) samples a 4x4
+// rotation texture once with full-screen UVs, so neighbouring pixels share a direction and the AO
+// holds shifted copies of each outline. The sample is recognised by its decode, 0.5 * n - 1 on
+// three components, which nothing else in that shader has.
+void Dw8AoNoisePass(IR::Program& program, u32 mode) {
+    constexpr u64 Dw8AoPs = 0xc72f698ef944621fULL;
+    if (program.info.pgm_hash != Dw8AoPs) {
+        return;
+    }
+    const auto is_imm = [](const IR::Value& value, float expected) {
+        return value.IsImmediate() && value.Type() == IR::Type::F32 && value.F32() == expected;
+    };
+    std::vector<IR::Inst*> decodes;
+    IR::Inst* sample = nullptr;
+    bool single = true;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::FPFma32 || !is_imm(inst.Arg(0), 0.5f) ||
+                !is_imm(inst.Arg(2), -1.0f) || inst.Arg(1).IsImmediate()) {
+                continue;
+            }
+            IR::Inst* const extract = inst.Arg(1).TryInst();
+            if (!extract || extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4) {
+                continue;
+            }
+            IR::Inst* const source = extract->Arg(0).TryInst();
+            if (!source || source->GetOpcode() != IR::Opcode::ImageSampleImplicitLod) {
+                continue;
+            }
+            single &= !sample || sample == source;
+            sample = source;
+            decodes.push_back(&inst);
+        }
+    }
+    if (!sample || !single || decodes.size() != 3) {
+        std::printf("Shader: DW8XL AO noise: shader not as expected (%zu decodes), unchanged\n",
+                    decodes.size());
+        return;
+    }
+    // Pixel centres divided by 4 are the texel centres of the 4x4 texture.
+    IR::IREmitter ir{*sample->GetParent(), IR::Block::InstructionList::s_iterator_to(*sample)};
+    const auto tiled = [&](u32 comp) {
+        const IR::F32 coord{ir.GetAttribute(IR::Attribute::FragCoordRaw, comp)};
+        return ir.FPFract(ir.FPMul(coord, ir.Imm32(0.25f)));
+    };
+    const IR::Value x{tiled(0)};
+    const IR::Value y{tiled(1)};
+    sample->SetArg(1, ir.CompositeConstruct(x, y));
+    if (mode == 2) {
+        for (IR::Inst* const decode : decodes) {
+            decode->SetArg(0, ir.Imm32(2.0f));
+        }
+    }
+    std::printf("Shader: DW8XL AO noise per pixel, mode %u, in %016llx\n", mode,
+                static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
 } // namespace Shader::Optimization
