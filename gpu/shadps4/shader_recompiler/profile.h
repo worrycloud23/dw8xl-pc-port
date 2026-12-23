@@ -75,6 +75,10 @@ struct Profile {
     /// SANCTUARY_AO_NOISE=0 restores the stretched one; 2 (testing) also decodes it as 2n-1
     /// instead of 0.5n-1. Part of the profile: a change rebuilds the cache.
     u8 dw8_ao_noise{1};
+    /// sanctuary (GitHub #41): DW8XL's AO counts samples past the screen edge as open instead of
+    /// reading the edge row (a dark band along the bottom). SANCTUARY_AO_EDGE=0 restores the game's
+    /// behaviour. Part of the profile: a change rebuilds the cache.
+    bool dw8_ao_edge{true};
 
     bool operator==(const Profile&) const = default;
 };

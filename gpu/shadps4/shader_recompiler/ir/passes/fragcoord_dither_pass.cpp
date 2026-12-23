@@ -190,6 +190,58 @@ void Dw8AoNoisePass(IR::Program& program, u32 mode) {
                 static_cast<unsigned long long>(program.info.pgm_hash));
 }
 
+// sanctuary (GitHub #41): DW8XL's AO clamps each sample position to the screen and only then tests
+// whether it is on the screen, so the test never fails: samples past the bottom edge read the last
+// row and count as occluders wherever its depth is within the AO's range. That darkens a band of
+// about 57 of 1080 rows along the bottom of the picture. The tests get the position before the
+// clamp: samples off the screen count as open, which the shader already does when a test fails.
+void Dw8AoEdgePass(IR::Program& program) {
+    constexpr u64 Dw8AoPs = 0xc72f698ef944621fULL;
+    if (program.info.pgm_hash != Dw8AoPs) {
+        return;
+    }
+    const auto is_bound = [](const IR::Value& value) {
+        return value.IsImmediate() && value.Type() == IR::Type::F32 &&
+               (value.F32() == 0.0f || value.F32() == 1.0f);
+    };
+    struct Test {
+        IR::Inst* compare;
+        size_t arg;
+        IR::Value position;
+    };
+    std::vector<Test> tests;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::FPOrdGreaterThanEqual32 &&
+                inst.GetOpcode() != IR::Opcode::FPOrdLessThanEqual32) {
+                continue;
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                if (!is_bound(inst.Arg(1 - i)) || inst.Arg(i).IsImmediate()) {
+                    continue;
+                }
+                const IR::Inst* const clamp = inst.Arg(i).TryInst();
+                if (clamp && (clamp->GetOpcode() == IR::Opcode::FPSaturate32 ||
+                              (clamp->GetOpcode() == IR::Opcode::FPClamp32 &&
+                               is_bound(clamp->Arg(1)) && is_bound(clamp->Arg(2))))) {
+                    tests.push_back({&inst, i, clamp->Arg(0)});
+                }
+            }
+        }
+    }
+    // 16 samples, x and y, each against 0 and 1.
+    if (tests.size() != 64) {
+        std::printf("Shader: DW8XL AO edge: shader not as expected (%zu tests), unchanged\n",
+                    tests.size());
+        return;
+    }
+    for (const Test& test : tests) {
+        test.compare->SetArg(test.arg, test.position);
+    }
+    std::printf("Shader: DW8XL AO ignores samples off the screen, in %016llx\n",
+                static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
 // sanctuary (GitHub #46): DW8XL's shadowed point lights (fires at night) filter a wide penumbra with
 // as few as 2x2 samples, moved by +/-0.25 of a sample step on alternating pixels: bright characters
 // show a grid of dots and stripes. The mode (dw8xl.ini light_shadows) comes with the push constants,
