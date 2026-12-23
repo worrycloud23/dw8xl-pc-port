@@ -98,6 +98,8 @@ enum class Attribute : u64 {
     // sanctuary (GitHub #19): unscaled raster pixel coordinate of FragCoord (x/y), used for
     // per-pixel dither/parity maths that must not follow the guest-coordinate scaling.
     FragCoordRaw = 101,
+    // sanctuary (GitHub #46): DW8XL's point light shadow mode (PushData::scene_size, top bits), as F32.
+    Dw8LightShadowMode = 102,
     Max,
 };
 

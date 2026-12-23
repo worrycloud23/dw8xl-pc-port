@@ -374,7 +374,7 @@ void CaptureScreenshot(const Instance& instance, Scheduler& scheduler, vk::Comma
         vmaDestroyBuffer(allocator, buffer, allocation);
         if (!converted) {
             LOG_ERROR(Render_Vulkan, "Screenshot: unsupported format {}", vk::to_string(format));
-            SanctuaryOverlay::ShowNotice("Screenshot failed: unsupported image format");
+            SanctuaryOverlay::ShowNotice(SanctuaryOverlay::Tr("Screenshot failed: unsupported image format"));
             return;
         }
         size_t png_size = 0;
@@ -395,10 +395,10 @@ void CaptureScreenshot(const Instance& instance, Scheduler& scheduler, vk::Comma
         }
         if (saved) {
             std::printf("Screenshot: %s (%ux%u)\n", Common::FS::PathToUTF8String(path).c_str(), width, height);
-            SanctuaryOverlay::ShowNotice("Screenshot saved: " + Common::FS::PathToUTF8String(path.filename()));
+            SanctuaryOverlay::ShowNotice(SanctuaryOverlay::Tr("Screenshot saved: ") + Common::FS::PathToUTF8String(path.filename()));
         } else {
             LOG_ERROR(Render_Vulkan, "Screenshot: cannot write {}", Common::FS::PathToUTF8String(path));
-            SanctuaryOverlay::ShowNotice("Screenshot failed: cannot write the file");
+            SanctuaryOverlay::ShowNotice(SanctuaryOverlay::Tr("Screenshot failed: cannot write the file"));
         }
     });
 }

@@ -122,6 +122,14 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         // sanctuary (GitHub #19): raw raster coordinate, not mapped to guest pixels.
         return ctx.OpLoad(ctx.F32[1],
                           ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
+    case IR::Attribute::Dw8LightShadowMode: {
+        const Id packed = ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(
+            ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
+            ctx.push_data_block, ctx.ConstU32(PushData::SceneSizeIndex)));
+        return ctx.OpConvertUToF(ctx.F32[1],
+            ctx.OpShiftRightLogical(ctx.U32[1], packed,
+                                    ctx.ConstU32(PushData::LightShadowModeShift)));
+    }
     case IR::Attribute::FragCoord: {
         const Id value = ctx.OpLoad(ctx.F32[1],
             ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
@@ -133,7 +141,9 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
             ctx.push_data_block, ctx.ConstU32(PushData::SceneSizeIndex)));
         const Id dimension = comp == 0
             ? ctx.OpBitwiseAnd(ctx.U32[1], packed, ctx.ConstU32(65535u))
-            : ctx.OpShiftRightLogical(ctx.U32[1], packed, ctx.ConstU32(16u));
+            : ctx.OpBitwiseAnd(ctx.U32[1],
+                               ctx.OpShiftRightLogical(ctx.U32[1], packed, ctx.ConstU32(16u)),
+                               ctx.ConstU32(PushData::SceneHeightMask));
         const Id native = ctx.ConstU32(comp == 0 ? 1920u : 1080u);
         const Id safe = ctx.OpSelect(ctx.U32[1],
             ctx.OpIEqual(ctx.U1[1], dimension, ctx.u32_zero_value), native, dimension);

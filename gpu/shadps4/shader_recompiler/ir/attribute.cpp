@@ -132,6 +132,8 @@ std::string NameOf(Attribute attribute) {
         return "FragCoord";
     case Attribute::FragCoordRaw:
         return "FragCoordRaw";
+    case Attribute::Dw8LightShadowMode:
+        return "Dw8LightShadowMode";
     case Attribute::BaryCoordNoPersp:
         return "BaryCoordNoPersp";
     case Attribute::BaryCoordNoPerspCentroid:

@@ -12,12 +12,15 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <SDL3/SDL.h>
 #include "sanctuary_settings.h"
 #include "sanctuary_graphics.h"
 #include "sanctuary_perf_stats.h"
+#include "sanctuary_overlay_zh.h"
 
 extern "C" void runtime_restart(void); // src/probe.c: starts run.py again, ends this process
 #include "common/elf_info.h"
@@ -51,10 +54,47 @@ asm(".section .rodata\n"
     "sanctuary_font_ttf_end:\n"
     ".previous\n");
 #endif
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned short __stdcall GetUserDefaultUILanguage(void);
+#endif
 extern "C" const unsigned char sanctuary_font_ttf[];
 extern "C" const unsigned char sanctuary_font_ttf_end[];
 
 namespace SanctuaryOverlay {
+
+namespace {
+bool cjk_font = false; // Init found a system font with Chinese characters
+
+// SANCTUARY_LANG (zh or en) is the launcher's language; without it the Windows UI language decides.
+bool ChineseWanted() {
+    static const bool chinese = [] {
+        if (const char* lang = std::getenv("SANCTUARY_LANG"); lang && lang[0]) {
+            return !std::strcmp(lang, "zh");
+        }
+#ifdef _WIN32
+        return (GetUserDefaultUILanguage() & 0x3FF) == 0x04; // LANG_CHINESE
+#else
+        return false;
+#endif
+    }();
+    return chinese;
+}
+} // namespace
+
+const char* Tr(const char* text) {
+    if (!text || !cjk_font || !ChineseWanted()) {
+        return text;
+    }
+    static const auto table = [] {
+        std::unordered_map<std::string_view, const char*> map;
+        for (const auto& [en, zh] : ChineseTexts) {
+            map.emplace(en, zh);
+        }
+        return map;
+    }();
+    const auto found = table.find(text);
+    return found == table.end() ? text : found->second;
+}
 
 namespace {
 
@@ -190,7 +230,11 @@ void Choice(const char* label, std::atomic<int>& target, const char* const* labe
     for (int i = 0; i < count; ++i) {
         if ((values ? values[i] : i) == target.load()) current = i;
     }
-    if (ImGui::Combo(label, &current, labels, count)) {
+    std::vector<const char*> shown(labels, labels + count);
+    for (const char*& text : shown) {
+        text = Tr(text);
+    }
+    if (ImGui::Combo(label, &current, shown.data(), count)) {
         Store(target, values ? values[current] : current, true);
     }
 }
@@ -208,7 +252,7 @@ const char* footer_help = nullptr;
 
 void Help(const char* text) {
     if (text && (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || ImGui::IsItemFocused())) {
-        footer_help = text;
+        footer_help = Tr(text);
     }
 }
 
@@ -226,7 +270,7 @@ void Row(const char* label) {
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
+    ImGui::TextUnformatted(Tr(label));
     ImGui::TableNextColumn();
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::PushID(label);
@@ -250,7 +294,7 @@ void ChoiceRow(const char* label, std::atomic<int>& target, const char* const* l
 
 void InfoRow(const char* label, const char* text) {
     Row(label);
-    ImGui::TextDisabled("%s", text);
+    ImGui::TextDisabled("%s", Tr(text));
     ImGui::PopID();
 }
 
@@ -321,7 +365,7 @@ bool Hidden(const char* name) {
 
 void GameTab() {
     auto& s = SanctuarySettings::Get();
-    ImGui::SeparatorText("Controller");
+    ImGui::SeparatorText(Tr("Controller"));
     if (BeginRows("##controller")) {
         SliderRow("Vibration", s.vibration, 0, 100, "%d%%",
                   "Strength of the controller's vibration. 0% turns it off.");
@@ -345,7 +389,7 @@ void GameTab() {
 void ImageTab() {
     namespace G = SanctuaryGraphics;
     auto& s = SanctuarySettings::Get();
-    ImGui::SeparatorText("Display");
+    ImGui::SeparatorText(Tr("Display"));
     if (BeginRows("##display")) {
         ChoiceRow("Display mode", s.display_mode, G::DisplayModeNames.data(), nullptr, G::DisplayModeCount,
                   "Windowed, borderless window or exclusive fullscreen.");
@@ -359,7 +403,7 @@ void ImageTab() {
     const bool fsr3 = s.upscaler == SanctuarySettings::UpscalerFsr3 ||
                       s.upscaler == SanctuarySettings::UpscalerDlss;
     const int iw = s.image_width, ih = s.image_height, ww = s.window_width, wh = s.window_height;
-    ImGui::SeparatorText("Anti-aliasing");
+    ImGui::SeparatorText(Tr("Anti-aliasing"));
     if (BeginRows("##temporal")) {
         static const char* const aa_labels[] = {"Off", "FSR 3 (experimental)", "DLSS (NVIDIA RTX)"};
         static const int aa_values[] = {SanctuarySettings::UpscalerOff, SanctuarySettings::UpscalerFsr3,
@@ -449,7 +493,7 @@ void ImageTab() {
         }
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Ambient occlusion");
+    ImGui::SeparatorText(Tr("Ambient occlusion"));
     if (BeginRows("##occlusion")) {
         // DW8XL: GTAO replaces Diablo III's R8 SSAO output only; this game has its own AO.
         static const bool dw8_layout = [] {
@@ -459,11 +503,16 @@ void ImageTab() {
         if (dw8_layout) {
             CheckRow("Game ambient occlusion", s.game_ao,
                      "The game's own contact shadows. Off saves a little GPU time.");
-            static const char* const shadow_labels[] = {"Game", "Medium", "Low"};
+            static const char* const shadow_labels[] = {"Original", "Medium", "Low"};
             static const int shadow_values[] = {0, 1, 2};
             ChoiceRow("Shadow detail", s.shadow_detail, shadow_labels, shadow_values, 3,
                       "Medium and Low leave small objects (distant soldiers, small props) out of the "
                       "shadows: less CPU and GPU work in big battles. Low drops more.");
+            static const char* const light_labels[] = {"Original", "More samples", "Smooth"};
+            static const int light_values[] = {0, 1, 2};
+            ChoiceRow("Fire light shadows", s.light_shadows, light_labels, light_values, 3,
+                      "Shadows from fires and lamps. The game's show a grid of dots on bright "
+                      "characters; the others filter them more, for some GPU time.");
         } else {
             static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
             static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,
@@ -474,7 +523,7 @@ void ImageTab() {
         }
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Upscaling");
+    ImGui::SeparatorText(Tr("Upscaling"));
     if (BeginRows("##scaling")) {
         // DW8XL: FSR 3 runs at the game's size there (anti-aliasing); FSR 1 still enlarges.
         static const bool fsr3_at_window = [] {
@@ -498,7 +547,7 @@ void ImageTab() {
         ImGui::EndDisabled();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Textures (applied on restart)");
+    ImGui::SeparatorText(Tr("Textures (applied on restart)"));
     if (BeginRows("##textures")) {
         static const char* const anisotropy_labels[] = {"Off (game default)", "2x", "4x", "8x", "16x"};
         ChoiceRow("Anisotropic filtering", s.anisotropy, anisotropy_labels, G::Anisotropies.data(),
@@ -506,8 +555,8 @@ void ImageTab() {
                   "Sharper floors and walls seen at an angle. Little cost on most GPUs.");
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("F12 saves a screenshot to the user\\screenshots folder.");
-    ImGui::SeparatorText("Information");
+    ImGui::TextDisabled("%s", Tr("F12 saves a screenshot to the user\\screenshots folder."));
+    ImGui::SeparatorText(Tr("Information"));
     if (BeginRows("##image_info")) {
         char text[96];
         std::snprintf(text, sizeof(text), "%d x %d", iw, ih);
@@ -522,7 +571,7 @@ void ImageTab() {
 void PerformanceTab() {
     namespace G = SanctuaryGraphics;
     auto& s = SanctuarySettings::Get();
-    ImGui::SeparatorText("Live");
+    ImGui::SeparatorText(Tr("Live"));
     if (BeginRows("##live")) {
         static const char* const fps_labels[] = {"30", "60", "100", "120", "240", "Unlimited"};
         if (!Hidden("fps_limit")) {
@@ -535,7 +584,7 @@ void PerformanceTab() {
         const int effective = G::EffectiveFps(s.fps_limit, s.applied_engine_fps);
         if (!Hidden("fps_limit") && (s.fps_limit == 0 || effective < s.fps_limit)) {
             char text[48];
-            std::snprintf(text, sizeof(text), "%d FPS (engine frame rate)", effective);
+            std::snprintf(text, sizeof(text), Tr("%d FPS (engine frame rate)"), effective);
             InfoRow("Effective limit", text);
         }
         if (!Hidden("engine_fps") && s.applied_engine_fps < s.startup_engine_fps) {
@@ -551,7 +600,7 @@ void PerformanceTab() {
                  "GPU is the limit. Turn off if the picture flickers or breaks.");
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Applied on restart");
+    ImGui::SeparatorText(Tr("Applied on restart"));
     if (BeginRows("##restart")) {
         // The built-in sizes, then those of the enabled mods' patch files (ultrawide, for one).
         // The same labels as the launcher (graphics_options.resolution_label): name, exact size, aspect ratio.
@@ -603,7 +652,7 @@ void OverlayTab() {
         ImGui::EndTable();
     }
     ImGui::BeginDisabled(!s.show_fps);
-    ImGui::SeparatorText("What to show");
+    ImGui::SeparatorText(Tr("What to show"));
     if (ImGui::BeginTable("##overlay_items", 2, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableNextColumn();
         static const char* const names[] = {"FPS", "Frametime", "Upscaler", "GPU (name and use)", "CPU (game)",
@@ -611,22 +660,22 @@ void OverlayTab() {
         for (unsigned item = 0; item < 7; ++item) {
             const unsigned bit = 1u << item;
             bool on = (s.overlay_items & bit) != 0;
-            if (ImGui::Checkbox(names[item], &on)) {
+            if (ImGui::Checkbox(Tr(names[item]), &on)) {
                 s.overlay_items = on ? (s.overlay_items | bit) : (s.overlay_items & ~bit);
                 dirty = true;
             }
         }
         ImGui::TableNextColumn();
-        ImGui::TextDisabled("Preview");
+        ImGui::TextDisabled("%s", Tr("Preview"));
         ImGui::BeginChild("##preview", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
         ImGui::SetWindowFontScale(s.overlay_scale / 100.0f);
         const std::string text = OverlayText();
-        ImGui::TextUnformatted(text.empty() ? "(nothing selected)" : text.c_str());
+        ImGui::TextUnformatted(text.empty() ? Tr("(nothing selected)") : text.c_str());
         ImGui::SetWindowFontScale(1.0f);
         ImGui::EndChild();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Appearance");
+    ImGui::SeparatorText(Tr("Appearance"));
     if (BeginRows("##appearance")) {
         SliderRow("Font size", s.overlay_scale, 50, 300, "%d%%", "Size of the overlay text.");
         static const char* const corners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -637,7 +686,7 @@ void OverlayTab() {
         ImGui::EndTable();
     }
     ImGui::EndDisabled();
-    ImGui::SeparatorText("About");
+    ImGui::SeparatorText(Tr("About"));
     if (BeginRows("##about")) {
         const auto& elf = Common::ElfInfo::Instance();
         char text[160];
@@ -646,7 +695,7 @@ void OverlayTab() {
         InfoRow("Game", text);
         const u32 total = background_total;
         if (total) {
-            std::snprintf(text, sizeof(text), "loading %u%%", u32(u64(background_done) * 100 / total));
+            std::snprintf(text, sizeof(text), Tr("loading %u%%"), u32(u64(background_done) * 100 / total));
         } else {
             std::snprintf(text, sizeof(text), "ready");
         }
@@ -699,7 +748,7 @@ void Menu() {
         static const char* const tabs[TabCount] = {"Game", "Image", "Performance", "Overlay"};
         for (int tab = 0; tab < TabCount; ++tab) {
             const ImGuiTabItemFlags flags = requested_tab == tab ? ImGuiTabItemFlags_SetSelected : 0;
-            if (!ImGui::BeginTabItem(tabs[tab], nullptr, flags)) {
+            if (!ImGui::BeginTabItem(Tr(tabs[tab]), nullptr, flags)) {
                 continue;
             }
             if (s.menu_tab != tab && requested_tab < 0) {
@@ -727,14 +776,14 @@ void Menu() {
 
     ImGui::Separator();
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", footer_help ? footer_help : PadText("L1 / R1 or Q / E: switch tabs. Changes are saved.", "LB / RB or Q / E: switch tabs. Changes are saved.", "L / R or Q / E: switch tabs. Changes are saved."));
+    ImGui::TextDisabled("%s", footer_help ? footer_help : Tr(PadText("L1 / R1 or Q / E: switch tabs. Changes are saved.", "LB / RB or Q / E: switch tabs. Changes are saved.", "L / R or Q / E: switch tabs. Changes are saved.")));
     ImGui::PopTextWrapPos();
     if (const int changes = RestartChanges()) {
-        ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%d change%s need%s a restart (unsaved progress is lost).",
-                           changes, changes == 1 ? "" : "s", changes == 1 ? "s" : "");
+        ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), Tr("%d change(s) need a restart (unsaved progress is lost)."),
+                           changes);
         ImGui::SameLine();
         ImGui::BeginDisabled(!std::getenv("SANCTUARY_RESTART_COMMAND"));
-        if (ImGui::Button("Apply and restart")) {
+        if (ImGui::Button(Tr("Apply and restart"))) {
             // The new launch confirms the options once the game shows; run.py restores the
             // previous ones if it never does (restart_unconfirmed).
             s.restart_unconfirmed = true;
@@ -745,20 +794,20 @@ void Menu() {
     } else {
         ImGui::NewLine();
     }
-    const float close_width = ImGui::CalcTextSize("Close").x + ImGui::GetStyle().FramePadding.x * 2;
+    const float close_width = ImGui::CalcTextSize(Tr("Close")).x + ImGui::GetStyle().FramePadding.x * 2;
     // A "Quit game" button, the same as closing the window (no need to go back to the
     // game's main menu first).
-    const float quit_width = ImGui::CalcTextSize("Quit game").x + ImGui::GetStyle().FramePadding.x * 2;
+    const float quit_width = ImGui::CalcTextSize(Tr("Quit game")).x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - close_width -
                          quit_width - ImGui::GetStyle().ItemSpacing.x);
-    if (ImGui::Button("Quit game")) {
+    if (ImGui::Button(Tr("Quit game"))) {
         SDL_Event quit{};
         quit.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&quit);
         keep_open = false;
     }
     ImGui::SameLine();
-    if (ImGui::Button("Close")) {
+    if (ImGui::Button(Tr("Close"))) {
         keep_open = false;
     }
     ImGui::End();
@@ -787,8 +836,8 @@ void TextEntryBox() {
     ImGui::Text("%s_", text_entry_text.c_str());
     ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
-    ImGui::TextDisabled("Keyboard: type, Backspace to erase, Enter = OK, Esc = cancel");
-    ImGui::TextDisabled("%s", PadText("Controller: Cross (A) = OK, Circle (B) = cancel", "Controller: A = OK, B = cancel", "Controller: B = OK, A = cancel"));
+    ImGui::TextDisabled("%s", Tr("Keyboard: type, Backspace to erase, Enter = OK, Esc = cancel"));
+    ImGui::TextDisabled("%s", Tr(PadText("Controller: Cross (A) = OK, Circle (B) = cancel", "Controller: A = OK, B = cancel", "Controller: B = OK, A = cancel")));
     ImGui::End();
 }
 
@@ -841,7 +890,7 @@ void ChoiceBox() {
         }
     }
     ImGui::Separator();
-    ImGui::TextDisabled("%s", PadText("Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel", "Up/Down or D-pad: choose   Enter or A: OK   Esc or B: cancel", "Up/Down or D-pad: choose   Enter or B: OK   Esc or A: cancel"));
+    ImGui::TextDisabled("%s", Tr(PadText("Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel", "Up/Down or D-pad: choose   Enter or A: OK   Esc or B: cancel", "Up/Down or D-pad: choose   Enter or B: OK   Esc or A: cancel")));
     ImGui::End();
 }
 
@@ -857,7 +906,7 @@ void LoadingScreen() {
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
     const u32 done = loading_done, total = loading_total;
     ImGui::SetWindowFontScale(1.6f);
-    ImGui::TextUnformatted(total ? "Loading shader cache..." : "Preparing graphics...");
+    ImGui::TextUnformatted(Tr(total ? "Loading shader cache..." : "Preparing graphics..."));
     ImGui::SetWindowFontScale(1.0f);
     if (total) {
         char count[64];
@@ -865,7 +914,7 @@ void LoadingScreen() {
                       u32(u64(done) * 100 / total));
         ImGui::ProgressBar(float(done) / float(total), ImVec2(-1.0f, 0.0f), count);
     }
-    ImGui::TextDisabled("The first start after an update takes longer.");
+    ImGui::TextDisabled("%s", Tr("The first start after an update takes longer."));
     ImGui::End();
 }
 
@@ -904,7 +953,7 @@ void BackgroundLoading() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::TextDisabled("Loading shader cache %u%%", u32(u64(done) * 100 / total));
+    ImGui::TextDisabled(Tr("Loading shader cache %u%%"), u32(u64(done) * 100 / total));
     ImGui::End();
 }
 
@@ -992,14 +1041,21 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     {
         const char* windir = std::getenv("WINDIR");
         const std::string fonts = std::string(windir ? windir : "C:/Windows") + "/Fonts/";
-        for (const char* name : {"msjh.ttc", "msyh.ttc", "mingliu.ttc", "simsun.ttc", "YuGothR.ttc",
-                                 "meiryo.ttc", "malgun.ttf"}) {
+        // The menu's Chinese is simplified: a font that has all of it first.
+        std::vector<const char*> names{"msjh.ttc", "msyh.ttc", "mingliu.ttc", "simsun.ttc",
+                                       "YuGothR.ttc", "meiryo.ttc", "malgun.ttf"};
+        if (ChineseWanted()) {
+            names.insert(names.begin(), {"msyh.ttc", "simsun.ttc"});
+        }
+        for (const char* name : names) {
             const std::string path = fonts + name;
             if (SDL_GetPathInfo(path.c_str(), nullptr)) {
                 ImFontConfig cjk;
                 cjk.MergeMode = true;
                 io.Fonts->AddFontFromFileTTF(path.c_str(), 18.0f, &cjk);
-                std::printf("Overlay: CJK font %s\n", name);
+                cjk_font = !std::strcmp(name, "msyh.ttc") || !std::strcmp(name, "simsun.ttc");
+                std::printf("Overlay: CJK font %s, menu in %s\n", name,
+                            cjk_font && ChineseWanted() ? "Chinese" : "English");
                 break;
             }
         }
@@ -1168,7 +1224,7 @@ bool HandleEvent(const SDL_Event& event) {
             if (down && !event.key.repeat) {
                 if (FILE* f = std::fopen(dump_file, "wb")) {
                     std::fclose(f);
-                    ShowNotice("Diagnostics written to the log (F10)", 3000);
+                    ShowNotice(Tr("Diagnostics written to the log (F10)"), 3000);
                 }
             }
             return true;

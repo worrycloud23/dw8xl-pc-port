@@ -29,6 +29,9 @@ void InterpolatedIntegerPass(IR::Program& program);
 void FragCoordDitherPass(IR::Program& program);
 /// sanctuary (GitHub #41): DW8XL's AO rotation texture per pixel (Profile::dw8_ao_noise).
 void Dw8AoNoisePass(IR::Program& program, u32 mode);
+/// sanctuary (GitHub #46): DW8XL's point light shadows with more samples / no dither, live.
+constexpr u64 Dw8LightShadowPs = 0xe191a2c1a113173eULL;
+void Dw8LightShadowPass(IR::Program& program);
 void ConstantPropagationPass(IR::BlockList& program);
 void FlattenExtendedUserdataPass(IR::Program& program);
 void ReadLaneEliminationPass(IR::Program& program);

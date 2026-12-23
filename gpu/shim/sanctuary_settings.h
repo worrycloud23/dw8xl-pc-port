@@ -111,6 +111,9 @@ struct Values {
     /// soldiers' low-detail models, small props) out of the shadow map, which saves CPU time on
     /// both draw threads and GPU time (Rasterizer::Dw8ShadowSkip). Live.
     std::atomic<int> shadow_detail{0};
+    /// DW8XL point light shadows (dw8xl.ini `light_shadows`, GitHub #46): 0 the game's (few samples and
+    /// a visible dither), 1 more samples, 2 (default) also no dither (Dw8LightShadowPass). Live.
+    std::atomic<int> light_shadows{2};
     /// DW8XL depth of field (dw8xl.ini `depth_of_field`, `dof_strength` in percent): scales the
     /// circle of confusion the game writes (vk_pipeline_cache.cpp Dw8DofCocScale). At start.
     std::atomic<bool> depth_of_field{true};

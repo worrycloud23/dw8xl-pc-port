@@ -58,6 +58,7 @@ import tkinter as tk                                   # noqa: E402  (not needed
 from tkinter import filedialog, messagebox, scrolledtext, ttk   # noqa: E402
 
 import game_profiles                                   # noqa: E402
+import i18n                                            # noqa: E402
 from i18n import tr                                    # noqa: E402
 import exit_diagnosis                                  # noqa: E402
 import dlss_setup                                      # noqa: E402
@@ -1569,6 +1570,7 @@ class Launcher(tk.Tk):
                    SANCTUARY_GAMMA=f'{float(self.cfg["gamma"]):.2f}',
                    SANCTUARY_VSYNC='1' if self.cfg['vsync'] else '0',
                    SANCTUARY_KEY_MAP=game_profiles.key_map_spec(self.cfg['keys']),
+                   SANCTUARY_LANG=i18n.LANG,  # the in-game menu's language
                    PYTHONIOENCODING='utf-8')
         # F10 in the game: thread stacks and audio voices into run.log (for a game stuck waiting).
         dump_request = DATA / 'user' / 'dump.request'

@@ -127,6 +127,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "shadow_detail") {
         v.shadow_detail = std::clamp(i, 0, 2);
+    } else if (key == "light_shadows") {
+        v.light_shadows = value.empty() ? 2 : std::clamp(i, 0, 2);
     } else if (key == "game_ao") {
         v.game_ao = value.empty() || i != 0;
     } else if (key == "depth_of_field") {
@@ -236,7 +238,7 @@ void Load() {
         {"SANCTUARY_MOUSE_PROMPT_DISTANCE", "mouse_prompt_distance"}, {"SANCTUARY_MOUSE_LOCK", "mouse_lock"},
         {"SANCTUARY_MOUSE_CAMERA", "mouse_camera"},
         {"SANCTUARY_MOUSE_AIM_STYLE", "mouse_aim_style"}, {"SANCTUARY_VSYNC", "vsync"}, {"SANCTUARY_MOUSE_AIM_SENSITIVITY", "mouse_aim_sensitivity"},
-        {"SANCTUARY_GTAO", "gtao"}, {"SANCTUARY_GAME_AO", "game_ao"}, {"SANCTUARY_SHADOW_DETAIL", "shadow_detail"},                        {"SANCTUARY_SPLIT_SUBMIT", "split_submit"},
+        {"SANCTUARY_GTAO", "gtao"}, {"SANCTUARY_GAME_AO", "game_ao"}, {"SANCTUARY_SHADOW_DETAIL", "shadow_detail"}, {"SANCTUARY_LIGHT_SHADOWS", "light_shadows"},                        {"SANCTUARY_SPLIT_SUBMIT", "split_submit"},
         {"SANCTUARY_DEPTH_OF_FIELD", "depth_of_field"},    {"SANCTUARY_DOF_STRENGTH", "dof_strength"},
     };
     for (const auto& [env, key] : env_keys) {
@@ -410,6 +412,7 @@ static void SaveOwnKeys(FILE* file) {
     std::fprintf(file, "gtao=%s\n", gtao == GtaoHigh ? "high" : gtao == GtaoLow ? "low" : "off");
     std::fprintf(file, "game_ao=%d\n", int(v.game_ao.load()));
     std::fprintf(file, "shadow_detail=%d\n", v.shadow_detail.load());
+    std::fprintf(file, "light_shadows=%d\n", v.light_shadows.load());
     std::fprintf(file, "block_title_combo=%d\n", int(v.block_title_combo.load()));
     std::fprintf(file, "pad_speaker=%d\nmouse_camera=%d\n", v.pad_speaker.load(),
                  int(v.mouse_camera.load()));

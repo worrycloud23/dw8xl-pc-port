@@ -19,6 +19,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -2124,6 +2125,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .vertices = range,
             }, Dw8Layout() && dw8_object_valid ? dw8_object_position : nullptr);
         }
+    }
+    // sanctuary (GitHub #46): the point light shadow mode, for the one shader that reads it. After
+    // BeginRendering, whose memo keeps the plain scene size.
+    if (const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        ps && ps->pgm_hash == Shader::Optimization::Dw8LightShadowPs) {
+        push_data.scene_size |=
+            u32(SanctuarySettings::Get().light_shadows.load(std::memory_order_relaxed))
+            << Shader::PushData::LightShadowModeShift;
     }
     CpuProfile::Mark(CpuProfile::Motion);
     pipeline->BindResources(set_writes, push_data);

@@ -226,7 +226,11 @@ struct PushData {
     std::array<u32, NUM_USER_DATA_REGS> ud_regs;
     std::array<u8, NUM_BUFFERS> buf_offsets;
     u32 motion_param; ///< sanctuary: object motion parameter index (0: off)
-    u32 scene_size; ///< reduced width | height << 16; zero means native pixel coordinates
+    /// Reduced width | height << 16 (14 bits); zero means native pixel coordinates. The top two bits
+    /// are DW8XL's point light shadow mode (GitHub #46, Dw8LightShadowPass).
+    u32 scene_size;
+    static constexpr u32 SceneHeightMask = 0x3fff;
+    static constexpr u32 LightShadowModeShift = 30;
 
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());

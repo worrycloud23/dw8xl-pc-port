@@ -267,6 +267,9 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     if (info.sw_stage == SwStage::Fragment && profile.dw8_ao_noise != 0) {
         Shader::Optimization::Dw8AoNoisePass(program, profile.dw8_ao_noise);
     }
+    if (info.sw_stage == SwStage::Fragment) {
+        Shader::Optimization::Dw8LightShadowPass(program);
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 

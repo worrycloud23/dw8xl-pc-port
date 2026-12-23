@@ -190,4 +190,87 @@ void Dw8AoNoisePass(IR::Program& program, u32 mode) {
                 static_cast<unsigned long long>(program.info.pgm_hash));
 }
 
+// sanctuary (GitHub #46): DW8XL's shadowed point lights (fires at night) filter a wide penumbra with
+// as few as 2x2 samples, moved by +/-0.25 of a sample step on alternating pixels: bright characters
+// show a grid of dots and stripes. The mode (dw8xl.ini light_shadows) comes with the push constants,
+// so it switches live: 0 the game's, 1 at least 4x4 samples (the game's own maximum), 2 also without
+// the per-pixel offset. The sites: samples = max(2, min(limit, x)) and the two "abs(fract) - 0.25".
+void Dw8LightShadowPass(IR::Program& program) {
+    if (program.info.pgm_hash != Dw8LightShadowPs) {
+        return;
+    }
+    const auto is_imm = [](const IR::Value& value, float expected) {
+        return value.IsImmediate() && value.Type() == IR::Type::F32 && value.F32() == expected;
+    };
+    // The other operand of a commutative instruction with this constant.
+    const auto other = [&](const IR::Inst& inst, float constant) -> IR::Inst* {
+        for (size_t i = 0; i < 2; ++i) {
+            if (is_imm(inst.Arg(i), constant) && !inst.Arg(1 - i).IsImmediate()) {
+                return inst.Arg(1 - i).TryInst();
+            }
+        }
+        return nullptr;
+    };
+    const auto from_fract = [](IR::Inst* inst) {
+        for (u32 depth = 0; inst && depth < 6; ++depth) {
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::FPFract32:
+                return true;
+            case IR::Opcode::FPAbs32:
+            case IR::Opcode::BitCastF32U32:
+            case IR::Opcode::BitCastU32F32:
+                inst = inst->Arg(0).TryInst();
+                break;
+            case IR::Opcode::BitwiseAnd32:
+                inst = inst->Arg(inst->Arg(0).IsImmediate() ? 1 : 0).TryInst();
+                break;
+            default:
+                return false;
+            }
+        }
+        return false;
+    };
+    std::vector<IR::Inst*> counts, dithers;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::FPMax32) {
+                const IR::Inst* const source = other(inst, 2.0f);
+                if (source && source->GetOpcode() == IR::Opcode::FPMin32) {
+                    counts.push_back(&inst);
+                }
+            } else if (inst.GetOpcode() == IR::Opcode::FPAdd32) {
+                if (from_fract(other(inst, -0.25f))) {
+                    dithers.push_back(&inst);
+                }
+            }
+        }
+    }
+    if (counts.size() != 1 || dithers.size() != 2) {
+        std::printf("Shader: DW8XL light shadows: shader not as expected (%zu counts, %zu dithers), "
+                    "unchanged\n",
+                    counts.size(), dithers.size());
+        return;
+    }
+    {
+        IR::Inst* const count = counts[0];
+        IR::IREmitter ir{*count->GetParent(), IR::Block::InstructionList::s_iterator_to(*count)};
+        const IR::F32 mode{ir.GetAttribute(IR::Attribute::Dw8LightShadowMode)};
+        const IR::F32 on{ir.FPMin(mode, ir.Imm32(1.0f))};
+        const IR::F32 least{ir.FPAdd(ir.Imm32(2.0f), ir.FPMul(ir.Imm32(2.0f), on))};
+        count->SetArg(is_imm(count->Arg(0), 2.0f) ? 0 : 1, least);
+    }
+    for (IR::Inst* const dither : dithers) {
+        // (abs(fract) - 0.25) * scale: both operands are scaled, so the users stay as they are.
+        IR::IREmitter ir{*dither->GetParent(), IR::Block::InstructionList::s_iterator_to(*dither)};
+        const IR::F32 mode{ir.GetAttribute(IR::Attribute::Dw8LightShadowMode)};
+        const IR::F32 off{ir.FPMax(ir.FPSub(mode, ir.Imm32(1.0f)), ir.Imm32(0.0f))};
+        const IR::F32 scale{ir.FPSub(ir.Imm32(1.0f), off)};
+        const IR::F32 a{dither->Arg(0)}, b{dither->Arg(1)};
+        dither->SetArg(0, ir.FPMul(a, scale));
+        dither->SetArg(1, ir.FPMul(b, scale));
+    }
+    std::printf("Shader: DW8XL light shadows: sample count and dither follow the setting, in %016llx\n",
+                static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
 } // namespace Shader::Optimization

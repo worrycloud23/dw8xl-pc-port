@@ -38,6 +38,8 @@ bool Visible();
 
 /// Any thread: a short message in the lower right corner (a saved screenshot).
 void ShowNotice(const std::string& text, int milliseconds = 3000);
+/// The menu text in the UI language (sanctuary_overlay_zh.h); the text itself without an entry.
+const char* Tr(const char* text);
 
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
