@@ -273,6 +273,9 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     if (info.sw_stage == SwStage::Fragment) {
         Shader::Optimization::Dw8LightShadowPass(program);
     }
+    if (info.sw_stage == SwStage::Fragment && profile.dw8_dof_no_halo) {
+        Shader::Optimization::Dw8DofHaloPass(program);
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 

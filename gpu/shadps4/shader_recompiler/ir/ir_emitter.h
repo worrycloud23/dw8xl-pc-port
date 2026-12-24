@@ -247,6 +247,10 @@ public:
     [[nodiscard]] F32F64 FPCeil(const F32F64& value);
     [[nodiscard]] F32F64 FPTrunc(const F32F64& value);
     [[nodiscard]] F32F64 FPFract(const F32F64& value);
+    /// sanctuary: difference to the neighbour in the 2x2 pixel quad (fragment shaders, code that
+    /// every pixel of the quad runs).
+    [[nodiscard]] F32 FPDerivXFine(const F32& value);
+    [[nodiscard]] F32 FPDerivYFine(const F32& value);
     [[nodiscard]] F32F64 FPFrexpSig(const F32F64& value);
     [[nodiscard]] U32 FPFrexpExp(const F32F64& value);
 

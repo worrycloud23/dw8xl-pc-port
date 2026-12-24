@@ -12,9 +12,11 @@
 // UV/texelFetch arithmetic keeps using the scaled coordinate.
 // SANCTUARY_FRAGCOORD_DITHER=0 restores the old behaviour (Profile::fragcoord_dither_raw).
 
+#include <array>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "shader_recompiler/ir/basic_block.h"
@@ -60,6 +62,61 @@ bool IsCoordinateArithmetic(IR::Opcode op) {
 bool IsFragCoord(IR::Inst* inst) {
     return inst->GetOpcode() == IR::Opcode::GetAttribute &&
            inst->Arg(0).Attribute() == IR::Attribute::FragCoord && inst->Arg(1).U32() < 2;
+}
+
+// -1 on even, +1 on odd raster columns (comp 0) or rows (comp 1). Quads start on even pixels.
+IR::F32 PixelParity(IR::IREmitter& ir, u32 comp) {
+    const IR::F32 coord{ir.GetAttribute(IR::Attribute::FragCoordRaw, comp)};
+    const IR::F32 half{ir.FPFract(ir.FPMul(coord, ir.Imm32(0.5f)))}; // 0.25 or 0.75
+    return IR::F32{ir.FPSub(ir.FPMul(half, ir.Imm32(4.0f)), ir.Imm32(2.0f))};
+}
+
+// 1 / (depth + c), proportional to the distance: the reciprocal in the first block whose argument
+// adds a texture sample to a constant.
+IR::Inst* FindDistance(IR::Program& program) {
+    IR::Inst* found = nullptr;
+    for (IR::Inst& inst : program.blocks.front()->Instructions()) {
+        if (inst.GetOpcode() != IR::Opcode::FPRecip32) {
+            continue;
+        }
+        const IR::Inst* const sum = inst.Arg(0).TryInst();
+        if (!sum || sum->GetOpcode() != IR::Opcode::FPAdd32) {
+            continue;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const IR::Inst* const extract = sum->Arg(i).TryInst();
+            if (!extract || extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4) {
+                continue;
+            }
+            const IR::Inst* const sample = extract->Arg(0).TryInst();
+            if (sample && sample->GetOpcode() == IR::Opcode::ImageSampleImplicitLod) {
+                if (found) {
+                    return nullptr;
+                }
+                found = &inst;
+            }
+        }
+    }
+    return found;
+}
+
+// The mean of a value over the 2x2 pixel quad, first across, then down. Neighbours whose distance
+// differs by more than 2-4 % (outlines) are left out. strength 0 keeps the pixel's own value.
+IR::F32 QuadMean(IR::IREmitter& ir, IR::F32 value, const IR::F32& distance,
+                 const IR::F32& strength) {
+    const IR::F32 inverse{ir.FPRecip(distance)};
+    for (u32 comp = 0; comp < 2; ++comp) {
+        const auto deriv = [&](const IR::F32& v) {
+            return comp == 0 ? ir.FPDerivXFine(v) : ir.FPDerivYFine(v);
+        };
+        const IR::F32 change{ir.FPAbs(ir.FPMul(deriv(distance), inverse))};
+        const IR::F32 near{
+            ir.FPSaturate(ir.FPSub(ir.Imm32(2.0f), ir.FPMul(change, ir.Imm32(50.0f))))};
+        const IR::F32 weight{ir.FPMul(ir.FPMul(near, strength), ir.Imm32(0.5f))};
+        const IR::F32 step{ir.FPMul(ir.FPMul(deriv(value), PixelParity(ir, comp)), weight)};
+        value = IR::F32{ir.FPSub(value, step)};
+    }
+    return value;
 }
 
 } // namespace
@@ -172,6 +229,73 @@ void Dw8AoNoisePass(IR::Program& program, u32 mode) {
                     decodes.size());
         return;
     }
+    if (mode == 3) {
+        // One of four fixed directions per pixel of each 2x2 quad, chosen so that the 4 x 16
+        // samples lie evenly around any normal, and the quad's mean AO: no dots, no lean to a side.
+        IR::Inst* scale = nullptr;
+        u32 scales = 0;
+        for (IR::Block* const block : program.blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::FPMul32 &&
+                    (is_imm(inst.Arg(0), 0.0625f) || is_imm(inst.Arg(1), 0.0625f))) {
+                    scale = &inst; // sum of the 16 samples / 16
+                    ++scales;
+                }
+            }
+        }
+        IR::Inst* const distance = FindDistance(program);
+        std::array<IR::Inst*, 3> axes{};
+        for (IR::Inst* const decode : decodes) {
+            const u32 axis = decode->Arg(1).TryInst()->Arg(1).U32();
+            if (axis < 3) {
+                axes[axis] = decode;
+            }
+        }
+        if (scales != 1 || !distance || !axes[0] || !axes[1] || !axes[2]) {
+            std::printf("Shader: DW8XL AO quad: shader not as expected (%u scales, distance %d), "
+                        "unchanged\n",
+                        scales, distance != nullptr);
+            return;
+        }
+        static constexpr float Directions[4][3] = {{0.518f, -0.123f, 0.846f},
+                                                   {0.581f, 0.444f, -0.682f},
+                                                   {-0.046f, 0.771f, -0.635f},
+                                                   {-0.393f, -0.809f, -0.437f}};
+        {
+            IR::IREmitter ir{*axes[0]->GetParent(),
+                             IR::Block::InstructionList::s_iterator_to(*sample)};
+            const IR::U1 odd_x{ir.FPGreaterThan(PixelParity(ir, 0), ir.Imm32(0.0f))};
+            const IR::U1 odd_y{ir.FPGreaterThan(PixelParity(ir, 1), ir.Imm32(0.0f))};
+            for (u32 axis = 0; axis < 3; ++axis) {
+                const auto row = [&](u32 first) {
+                    return ir.Select(odd_x, ir.Imm32(Directions[first + 1][axis]),
+                                     ir.Imm32(Directions[first][axis]));
+                };
+                const IR::Value even_row{row(0)};
+                const IR::Value odd_row{row(2)};
+                axes[axis]->ReplaceUsesWith(ir.Select(odd_y, odd_row, even_row));
+            }
+        }
+        auto next = IR::Block::InstructionList::s_iterator_to(*scale);
+        ++next;
+        std::vector<std::pair<IR::Inst*, size_t>> users;
+        for (IR::Inst& inst : scale->GetParent()->Instructions()) {
+            for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                if (inst.Arg(i).TryInst() == scale) {
+                    users.emplace_back(&inst, i);
+                }
+            }
+        }
+        IR::IREmitter ir{*scale->GetParent(), next};
+        const IR::F32 mean{
+            QuadMean(ir, IR::F32{IR::Value{scale}}, IR::F32{IR::Value{distance}}, ir.Imm32(1.0f))};
+        for (const auto& [user, arg] : users) {
+            user->SetArg(arg, mean);
+        }
+        std::printf("Shader: DW8XL AO averaged over 2x2 pixels, in %016llx\n",
+                    static_cast<unsigned long long>(program.info.pgm_hash));
+        return;
+    }
     // Pixel centres divided by 4 are the texel centres of the 4x4 texture.
     IR::IREmitter ir{*sample->GetParent(), IR::Block::InstructionList::s_iterator_to(*sample)};
     const auto tiled = [&](u32 comp) {
@@ -245,8 +369,10 @@ void Dw8AoEdgePass(IR::Program& program) {
 // sanctuary (GitHub #46): DW8XL's shadowed point lights (fires at night) filter a wide penumbra with
 // as few as 2x2 samples, moved by +/-0.25 of a sample step on alternating pixels: bright characters
 // show a grid of dots and stripes. The mode (dw8xl.ini light_shadows) comes with the push constants,
-// so it switches live: 0 the game's, 1 at least 4x4 samples (the game's own maximum), 2 also without
-// the per-pixel offset. The sites: samples = max(2, min(limit, x)) and the two "abs(fract) - 0.25".
+// so it switches live: 0 the game's, 1 at least 4x4 samples (the game's own maximum), 2 also the mean
+// over each 2x2 pixel quad, which holds all offsets: no dots and the brightness of the game's shadow
+// (without the offsets the shadow turned into dark patches). The sites: samples = max(2, min(limit,
+// x)) and the shadow term, the only float read from a phi with the integer constant 1.0f.
 void Dw8LightShadowPass(IR::Program& program) {
     if (program.info.pgm_hash != Dw8LightShadowPs) {
         return;
@@ -263,26 +389,7 @@ void Dw8LightShadowPass(IR::Program& program) {
         }
         return nullptr;
     };
-    const auto from_fract = [](IR::Inst* inst) {
-        for (u32 depth = 0; inst && depth < 6; ++depth) {
-            switch (inst->GetOpcode()) {
-            case IR::Opcode::FPFract32:
-                return true;
-            case IR::Opcode::FPAbs32:
-            case IR::Opcode::BitCastF32U32:
-            case IR::Opcode::BitCastU32F32:
-                inst = inst->Arg(0).TryInst();
-                break;
-            case IR::Opcode::BitwiseAnd32:
-                inst = inst->Arg(inst->Arg(0).IsImmediate() ? 1 : 0).TryInst();
-                break;
-            default:
-                return false;
-            }
-        }
-        return false;
-    };
-    std::vector<IR::Inst*> counts, dithers;
+    std::vector<IR::Inst*> counts, shadows;
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (inst.GetOpcode() == IR::Opcode::FPMax32) {
@@ -290,17 +397,27 @@ void Dw8LightShadowPass(IR::Program& program) {
                 if (source && source->GetOpcode() == IR::Opcode::FPMin32) {
                     counts.push_back(&inst);
                 }
-            } else if (inst.GetOpcode() == IR::Opcode::FPAdd32) {
-                if (from_fract(other(inst, -0.25f))) {
-                    dithers.push_back(&inst);
+            } else if (inst.GetOpcode() == IR::Opcode::BitCastF32U32) {
+                IR::Inst* const phi = inst.Arg(0).TryInst();
+                if (!phi || phi->GetOpcode() != IR::Opcode::Phi) {
+                    continue;
+                }
+                for (size_t i = 0; i < phi->NumArgs(); ++i) {
+                    const IR::Value value{phi->Arg(i)};
+                    if (value.IsImmediate() && value.Type() == IR::Type::U32 &&
+                        value.U32() == 0x3f800000u) {
+                        shadows.push_back(&inst);
+                        break;
+                    }
                 }
             }
         }
     }
-    if (counts.size() != 1 || dithers.size() != 2) {
-        std::printf("Shader: DW8XL light shadows: shader not as expected (%zu counts, %zu dithers), "
-                    "unchanged\n",
-                    counts.size(), dithers.size());
+    IR::Inst* const distance = FindDistance(program);
+    if (counts.size() != 1 || shadows.size() != 1 || !distance) {
+        std::printf("Shader: DW8XL light shadows: shader not as expected (%zu counts, %zu shadows, "
+                    "distance %d), unchanged\n",
+                    counts.size(), shadows.size(), distance != nullptr);
         return;
     }
     {
@@ -311,18 +428,217 @@ void Dw8LightShadowPass(IR::Program& program) {
         const IR::F32 least{ir.FPAdd(ir.Imm32(2.0f), ir.FPMul(ir.Imm32(2.0f), on))};
         count->SetArg(is_imm(count->Arg(0), 2.0f) ? 0 : 1, least);
     }
-    for (IR::Inst* const dither : dithers) {
-        // (abs(fract) - 0.25) * scale: both operands are scaled, so the users stay as they are.
-        IR::IREmitter ir{*dither->GetParent(), IR::Block::InstructionList::s_iterator_to(*dither)};
+    {
+        // Where the branches meet again, so every pixel of the quad gets here.
+        IR::Inst* const phi = shadows[0]->Arg(0).TryInst();
+        IR::Block* const block = phi->GetParent();
+        auto first = block->begin();
+        while (first != block->end() && first->GetOpcode() == IR::Opcode::Phi) {
+            ++first;
+        }
+        IR::IREmitter ir{*block, first};
         const IR::F32 mode{ir.GetAttribute(IR::Attribute::Dw8LightShadowMode)};
-        const IR::F32 off{ir.FPMax(ir.FPSub(mode, ir.Imm32(1.0f)), ir.Imm32(0.0f))};
-        const IR::F32 scale{ir.FPSub(ir.Imm32(1.0f), off)};
-        const IR::F32 a{dither->Arg(0)}, b{dither->Arg(1)};
-        dither->SetArg(0, ir.FPMul(a, scale));
-        dither->SetArg(1, ir.FPMul(b, scale));
+        const IR::F32 on{ir.FPMax(ir.FPSub(mode, ir.Imm32(1.0f)), ir.Imm32(0.0f))};
+        const IR::F32 own{ir.BitCast<IR::F32>(IR::U32{IR::Value{phi}})};
+        shadows[0]->ReplaceUsesWith(QuadMean(ir, own, IR::F32{IR::Value{distance}}, on));
     }
-    std::printf("Shader: DW8XL light shadows: sample count and dither follow the setting, in %016llx\n",
+    std::printf("Shader: DW8XL light shadows: sample count and 2x2 mean follow the setting, in %016llx\n",
                 static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
+// sanctuary (GitHub #46): DW8XL's depth of field blurs a quarter-size copy of the scene with every
+// pixel counted alike and blends it over the background by the mean blur amount, so sharp bright
+// characters and weapons leave a glow on the blurred background around them. The blur now weights
+// each colour with its own blur amount (alpha: |2a - 1|), so sharp pixels add nothing, and the
+// composite adds that weighted colour: scene * (1 - amount) + blur. The passes between the two are
+// plain weighted means and the exposure and bloom read the copy before the blur. Both shaders have
+// to change together.
+static void Dw8DofGather(IR::Program& program) {
+    struct Sum {
+        IR::Inst* phi;
+        IR::Inst* add;     // the value of the next round: term + phi
+        IR::Inst* term;    // the sample's share
+        IR::Inst* amount;  // |2a - 1| in the alpha sum, else null
+        size_t entry;      // the phi operand from before the loop
+    };
+    // |2a - 1| as a factor of a product.
+    const auto find_abs = [](IR::Inst* inst, const auto& self, u32 depth) -> IR::Inst* {
+        if (!inst || depth > 3) {
+            return nullptr;
+        }
+        if (inst->GetOpcode() == IR::Opcode::FPAbs32) {
+            return inst;
+        }
+        if (inst->GetOpcode() != IR::Opcode::FPMul32) {
+            return nullptr;
+        }
+        IR::Inst* const a = self(inst->Arg(0).TryInst(), self, depth + 1);
+        return a ? a : self(inst->Arg(1).TryInst(), self, depth + 1);
+    };
+    // Per loop, the sums over the samples: three colours and alpha.
+    std::vector<std::vector<Sum>> loops;
+    for (IR::Block* const block : program.blocks) {
+        std::vector<Sum> sums;
+        for (IR::Inst& phi : block->Instructions()) {
+            if (phi.GetOpcode() != IR::Opcode::Phi) {
+                break;
+            }
+            if (phi.Type() != IR::Type::F32 || phi.NumArgs() != 2) {
+                continue;
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                IR::Inst* const add = phi.Arg(i).TryInst();
+                if (!add || add->GetOpcode() != IR::Opcode::FPAdd32) {
+                    continue;
+                }
+                for (size_t j = 0; j < 2; ++j) {
+                    IR::Inst* const term = add->Arg(1 - j).TryInst();
+                    if (add->Arg(j).TryInst() == &phi && term &&
+                        term->GetOpcode() == IR::Opcode::FPMul32) {
+                        sums.push_back({&phi, add, term, find_abs(term, find_abs, 0), 1 - i});
+                    }
+                }
+            }
+        }
+        if (!sums.empty()) {
+            loops.push_back(std::move(sums));
+        }
+    }
+    bool expected = loops.size() == 2;
+    u32 first_loops = 0;
+    std::vector<const Sum*> alphas;
+    for (const auto& sums : loops) {
+        const Sum* alpha = nullptr;
+        u32 count = 0;
+        for (const Sum& sum : sums) {
+            if (sum.amount) {
+                alpha = &sum;
+                ++count;
+            }
+        }
+        expected &= sums.size() == 4 && count == 1;
+        for (const Sum& sum : sums) {
+            expected &= sum.add->GetParent() == sums[0].add->GetParent() &&
+                        !sum.phi->Arg(sum.entry).IsImmediate();
+        }
+        alphas.push_back(alpha);
+        if (expected) {
+            const IR::Inst* const start = alpha->phi->Arg(alpha->entry).TryInst();
+            first_loops += start && start->GetOpcode() != IR::Opcode::Phi;
+        }
+    }
+    if (!expected || first_loops != 1) {
+        std::printf("Shader: DW8XL depth of field blur: shader not as expected (%zu loops, %u "
+                    "starts), unchanged\n",
+                    loops.size(), first_loops);
+        return;
+    }
+    for (size_t loop = 0; loop < loops.size(); ++loop) {
+        const Sum& alpha = *alphas[loop];
+        const IR::F32 amount{IR::Value{alpha.amount}};
+        const IR::Value start{alpha.phi->Arg(alpha.entry)};
+        const bool first = start.TryInst()->GetOpcode() != IR::Opcode::Phi;
+        for (const Sum& sum : loops[loop]) {
+            if (sum.amount) {
+                continue;
+            }
+            if (first) {
+                // The centre pixel, before the first ring.
+                IR::IREmitter ir{*sum.phi->PhiBlock(sum.entry)};
+                sum.phi->SetArg(sum.entry,
+                                ir.FPMul(IR::F32{sum.phi->Arg(sum.entry)}, IR::F32{start}));
+            }
+            auto next = IR::Block::InstructionList::s_iterator_to(*alpha.add);
+            ++next;
+            IR::IREmitter ir{*alpha.add->GetParent(), next};
+            const IR::F32 term{ir.FPMul(IR::F32{IR::Value{sum.term}}, amount)};
+            sum.add->ReplaceUsesWith(ir.FPAdd(term, IR::F32{IR::Value{sum.phi}}));
+        }
+    }
+    std::printf("Shader: DW8XL depth of field blur leaves sharp pixels out, in %016llx\n",
+                static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
+static void Dw8DofComposite(IR::Program& program) {
+    // amount * (blur - scene), three colours, amount = saturate(blur alpha).
+    struct Blend {
+        IR::Inst* mul;
+        size_t amount;
+        IR::Value minus_scene;
+        IR::Value blur;
+    };
+    const auto extract_of = [](const IR::Value& value, bool alpha) -> IR::Inst* {
+        IR::Inst* const extract = value.TryInst();
+        if (!extract || extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
+            (extract->Arg(1).U32() == 3) != alpha) {
+            return nullptr;
+        }
+        IR::Inst* const sample = extract->Arg(0).TryInst();
+        return sample && sample->GetOpcode() == IR::Opcode::ImageSampleImplicitLod ? sample
+                                                                                  : nullptr;
+    };
+    const auto amount_of = [&](const IR::Value& value) -> IR::Inst* {
+        IR::Inst* inst = value.TryInst();
+        if (!inst || (inst->GetOpcode() != IR::Opcode::FPSaturate32 &&
+                      inst->GetOpcode() != IR::Opcode::FPClamp32)) {
+            return nullptr;
+        }
+        const IR::Value source{inst->Arg(0)};
+        if (IR::Inst* const sample = extract_of(source, true)) {
+            return sample;
+        }
+        IR::Inst* const max = source.TryInst();
+        return max && max->GetOpcode() == IR::Opcode::FPMax32 ? extract_of(max->Arg(0), true)
+                                                              : nullptr;
+    };
+    std::vector<Blend> blends;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::FPMul32) {
+                continue;
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                IR::Inst* const sample = amount_of(inst.Arg(i));
+                IR::Inst* const difference = inst.Arg(1 - i).TryInst();
+                if (!sample || !difference || difference->GetOpcode() != IR::Opcode::FPAdd32) {
+                    continue;
+                }
+                for (size_t j = 0; j < 2; ++j) {
+                    const IR::Inst* const scene = difference->Arg(1 - j).TryInst();
+                    if (extract_of(difference->Arg(j), false) == sample && scene &&
+                        scene->GetOpcode() == IR::Opcode::FPMul32) {
+                        blends.push_back({&inst, i, difference->Arg(1 - j), difference->Arg(j)});
+                    }
+                }
+            }
+        }
+    }
+    if (blends.size() != 3) {
+        std::printf("Shader: DW8XL depth of field composite: shader not as expected (%zu blends), "
+                    "unchanged\n",
+                    blends.size());
+        return;
+    }
+    for (const Blend& blend : blends) {
+        auto next = IR::Block::InstructionList::s_iterator_to(*blend.mul);
+        ++next;
+        IR::IREmitter ir{*blend.mul->GetParent(), next};
+        const IR::F32 amount{blend.mul->Arg(blend.amount)};
+        blend.mul->ReplaceUsesWith(
+            ir.FPAdd(ir.FPMul(amount, IR::F32{blend.minus_scene}), IR::F32{blend.blur}));
+    }
+    std::printf("Shader: DW8XL depth of field composite adds the weighted blur, in %016llx\n",
+                static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
+void Dw8DofHaloPass(IR::Program& program) {
+    constexpr u64 Dw8DofGatherPs = 0x973e17d4605ec771ULL;
+    constexpr u64 Dw8DofCompositePs = 0x479d972ec0dcacc6ULL;
+    if (program.info.pgm_hash == Dw8DofGatherPs) {
+        Dw8DofGather(program);
+    } else if (program.info.pgm_hash == Dw8DofCompositePs) {
+        Dw8DofComposite(program);
+    }
 }
 
 } // namespace Shader::Optimization

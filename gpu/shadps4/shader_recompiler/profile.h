@@ -70,15 +70,20 @@ struct Profile {
     /// uses ran on the guest-scaled coordinate and beat against the raster grid at non-integer
     /// scales (vertical stripes). Part of the profile: a change rebuilds the cache.
     bool fragcoord_dither_raw{true};
-    /// sanctuary (GitHub #41): 1 (default): DW8XL's AO repeats its 4x4 rotation texture every 4
-    /// pixels; stretched over the screen it left a faint shifted copy of each character.
-    /// SANCTUARY_AO_NOISE=0 restores the stretched one; 2 (testing) also decodes it as 2n-1
-    /// instead of 0.5n-1. Part of the profile: a change rebuilds the cache.
-    u8 dw8_ao_noise{1};
+    /// sanctuary (GitHub #41): 3 (default): DW8XL's AO uses four fixed rotations in each 2x2 pixel
+    /// quad and their mean. SANCTUARY_AO_NOISE=1 repeats the game's 4x4 rotation texture every 4
+    /// pixels instead (a fine grid of dots); 2 also decodes it as 2n-1 instead of 0.5n-1; 0 is the
+    /// game's stretched texture, which left a faint shifted copy of each character. Part of the
+    /// profile: a change rebuilds the cache.
+    u8 dw8_ao_noise{3};
     /// sanctuary (GitHub #41): DW8XL's AO counts samples past the screen edge as open instead of
     /// reading the edge row (a dark band along the bottom). SANCTUARY_AO_EDGE=0 restores the game's
     /// behaviour. Part of the profile: a change rebuilds the cache.
     bool dw8_ao_edge{true};
+    /// sanctuary (GitHub #46): DW8XL's depth of field keeps sharp characters out of the blurred
+    /// background (no glow around them). SANCTUARY_DOF_HALO=1 restores the game's behaviour. Part of
+    /// the profile: a change rebuilds the cache.
+    bool dw8_dof_no_halo{true};
 
     bool operator==(const Profile&) const = default;
 };

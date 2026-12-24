@@ -454,9 +454,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             return on;
         }(),
     };
-    // sanctuary (GitHub #41): SANCTUARY_AO_NOISE=0|1|2 (Shader::Profile::dw8_ao_noise).
+    // sanctuary (GitHub #41): SANCTUARY_AO_NOISE=0|1|2|3 (Shader::Profile::dw8_ao_noise).
     if (const char* noise = std::getenv("SANCTUARY_AO_NOISE");
-        noise && *noise >= '0' && *noise <= '2') {
+        noise && *noise >= '0' && *noise <= '3') {
         profile.dw8_ao_noise = static_cast<u8>(*noise - '0');
         std::printf("GPU: DW8XL AO noise mode %u (SANCTUARY_AO_NOISE)\n", u32(profile.dw8_ao_noise));
     }
@@ -464,6 +464,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     if (const char* edge = std::getenv("SANCTUARY_AO_EDGE"); edge && *edge == '0') {
         profile.dw8_ao_edge = false;
         std::printf("GPU: DW8XL AO edge fix off (SANCTUARY_AO_EDGE=0)\n");
+    }
+    // sanctuary (GitHub #46): SANCTUARY_DOF_HALO=1 (Shader::Profile::dw8_dof_no_halo).
+    if (const char* halo = std::getenv("SANCTUARY_DOF_HALO"); halo && *halo == '1') {
+        profile.dw8_dof_no_halo = false;
+        std::printf("GPU: DW8XL depth of field glow as in the game (SANCTUARY_DOF_HALO=1)\n");
     }
     // sanctuary (GitHub #15): SANCTUARY_CLAMP_PS=<hex hash>, SANCTUARY_CLAMP_PS_MODE=1|2 (see
     // Shader::Profile::clamp_ps_hash).

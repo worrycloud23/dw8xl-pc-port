@@ -280,6 +280,8 @@ Id EmitFPTrunc32(EmitContext& ctx, Id value);
 Id EmitFPTrunc64(EmitContext& ctx, Id value);
 Id EmitFPFract32(EmitContext& ctx, Id value);
 Id EmitFPFract64(EmitContext& ctx, Id value);
+Id EmitFPDerivXFine32(EmitContext& ctx, Id value);
+Id EmitFPDerivYFine32(EmitContext& ctx, Id value);
 Id EmitFPFrexpSig32(EmitContext& ctx, Id value);
 Id EmitFPFrexpSig64(EmitContext& ctx, Id value);
 Id EmitFPFrexpExp32(EmitContext& ctx, Id value);

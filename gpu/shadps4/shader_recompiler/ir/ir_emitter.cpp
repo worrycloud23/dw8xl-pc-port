@@ -1236,6 +1236,14 @@ F32F64 IREmitter::FPTrunc(const F32F64& value) {
     }
 }
 
+F32 IREmitter::FPDerivXFine(const F32& value) {
+    return Inst<F32>(Opcode::FPDerivXFine32, value);
+}
+
+F32 IREmitter::FPDerivYFine(const F32& value) {
+    return Inst<F32>(Opcode::FPDerivYFine32, value);
+}
+
 F32F64 IREmitter::FPFract(const F32F64& value) {
     switch (value.Type()) {
     case Type::F32:

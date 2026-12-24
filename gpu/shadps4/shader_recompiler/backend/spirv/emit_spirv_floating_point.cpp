@@ -227,6 +227,16 @@ Id EmitFPFract64(EmitContext& ctx, Id value) {
     return ctx.OpFract(ctx.F64[1], value);
 }
 
+Id EmitFPDerivXFine32(EmitContext& ctx, Id value) {
+    ctx.AddCapability(spv::Capability::DerivativeControl);
+    return ctx.OpDPdxFine(ctx.F32[1], value);
+}
+
+Id EmitFPDerivYFine32(EmitContext& ctx, Id value) {
+    ctx.AddCapability(spv::Capability::DerivativeControl);
+    return ctx.OpDPdyFine(ctx.F32[1], value);
+}
+
 Id EmitFPFrexpSig32(EmitContext& ctx, Id value) {
     const auto frexp = ctx.OpFrexpStruct(ctx.frexp_result_f32, value);
     return ctx.OpCompositeExtract(ctx.F32[1], frexp, 0);

@@ -279,6 +279,8 @@ OPCODE(FPTrunc32,                                           F32,            F32,
 OPCODE(FPTrunc64,                                           F64,            F64,                                                                            )
 OPCODE(FPFract32,                                           F32,            F32,                                                                            )
 OPCODE(FPFract64,                                           F64,            F64,                                                                            )
+OPCODE(FPDerivXFine32,                                      F32,            F32,                                                                            )
+OPCODE(FPDerivYFine32,                                      F32,            F32,                                                                            )
 OPCODE(FPFrexpSig32,                                        F32,            F32,                                                                            )
 OPCODE(FPFrexpSig64,                                        F64,            F64,                                                                            )
 OPCODE(FPFrexpExp32,                                        U32,            F32,                                                                            )

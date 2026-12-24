@@ -31,9 +31,12 @@ void FragCoordDitherPass(IR::Program& program);
 void Dw8AoNoisePass(IR::Program& program, u32 mode);
 /// sanctuary (GitHub #41): DW8XL's AO without the dark band at the bottom (Profile::dw8_ao_edge).
 void Dw8AoEdgePass(IR::Program& program);
-/// sanctuary (GitHub #46): DW8XL's point light shadows with more samples / no dither, live.
+/// sanctuary (GitHub #46): DW8XL's point light shadows with more samples / averaged over 2x2 pixels, live.
 constexpr u64 Dw8LightShadowPs = 0xe191a2c1a113173eULL;
 void Dw8LightShadowPass(IR::Program& program);
+/// sanctuary (GitHub #46): DW8XL's depth of field without the glow around sharp characters
+/// (Profile::dw8_dof_no_halo).
+void Dw8DofHaloPass(IR::Program& program);
 void ConstantPropagationPass(IR::BlockList& program);
 void FlattenExtendedUserdataPass(IR::Program& program);
 void ReadLaneEliminationPass(IR::Program& program);
