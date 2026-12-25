@@ -428,6 +428,7 @@ void Swapchain::SetupImages() {
                vk::to_string(images_result));
     images = std::move(imgs);
     image_count = static_cast<u32>(images.size());
+    std::printf("Swapchain: %u images, %ux%u\n", image_count, extent.width, extent.height);
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {
         if (images_view[i]) {

@@ -144,6 +144,7 @@ private:
     std::chrono::steady_clock::time_point last_ready{}, last_slot{};
     double real_interval_ms = 16.7;
     bool presenting_generated = false;
+    u64 last_present_tick = 0; ///< present_scheduler tick of the last blit to the swapchain
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

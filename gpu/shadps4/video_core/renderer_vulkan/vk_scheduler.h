@@ -669,7 +669,9 @@ private:
 class Scheduler {
 public:
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
-    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    /// `on_present_queue`: submits to Instance::GetPresentQueue() instead of the graphics queue.
+    explicit Scheduler(const Instance& instance, bool threaded_recording = false,
+                       bool on_present_queue = false);
     ~Scheduler();
 
     /// Sends the current execution context to the GPU
@@ -912,6 +914,9 @@ public:
 
     static std::mutex submit_mutex;
 
+    /// sanctuary: guards the queue presents go to: submit_mutex unless they have their own queue.
+    static std::mutex& PresentQueueMutex(const Instance& instance);
+
 private:
     void AllocateWorkerCommandBuffers();
 
@@ -928,6 +933,7 @@ private:
 
 private:
     const Instance& instance;
+    const bool on_present_queue;
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;

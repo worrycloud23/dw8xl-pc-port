@@ -11,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "sanctuary_overlay.h"
 #include "sanctuary_settings.h"
@@ -63,6 +64,10 @@ struct PresentStats {
     bool on = std::getenv("SANCTUARY_FRAME_STATS") != nullptr;
     std::atomic<u64> frame_wait_ns{0}, ahead_wait_ns{0};
     u64 shown = 0, acquire_ns = 0, acquire_max_ns = 0, present_ns = 0, present_max_ns = 0;
+    u64 generated_acquire_ns = 0; ///< all generated frames of the window
+    // Acquires that took over 1 ms, by whether the GPU had finished the previous blit at the start.
+    std::array<u32, 2> slow_acquires{};
+    std::array<u64, 2> slow_acquire_ns{};
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 
     static u64 Since(std::chrono::steady_clock::time_point t) {
@@ -80,9 +85,16 @@ struct PresentStats {
             return;
         }
         std::printf("Present stats: %.1f FPS shown; acquire %.2f ms avg %.1f max, present %.2f ms avg "
-                    "%.1f max; GPU thread waited %.0f ms for a free frame, %.0f ms for frames queued\n",
+                    "%.1f max; GPU thread waited %.0f ms for a free frame, %.0f ms for frames queued; "
+                    "generated frames waited %.0f ms for the display; slow acquires: %u (%.0f ms) with the "
+                    "last blit still on the GPU, %u (%.0f ms) with it done\n",
                     shown / s, acquire_ns / 1e6 / shown, acquire_max_ns / 1e6, present_ns / 1e6 / shown,
-                    present_max_ns / 1e6, frame_wait_ns.exchange(0) / 1e6, ahead_wait_ns.exchange(0) / 1e6);
+                    present_max_ns / 1e6, frame_wait_ns.exchange(0) / 1e6, ahead_wait_ns.exchange(0) / 1e6,
+                    generated_acquire_ns / 1e6, slow_acquires[1], slow_acquire_ns[1] / 1e6,
+                    slow_acquires[0], slow_acquire_ns[0] / 1e6);
+        generated_acquire_ns = 0;
+        slow_acquires = {};
+        slow_acquire_ns = {};
         shown = acquire_ns = acquire_max_ns = present_ns = present_max_ns = 0;
         start = std::chrono::steady_clock::now();
     }
@@ -153,8 +165,7 @@ void SleepUntil(std::chrono::steady_clock::time_point until) {
 /// not hold up the game's submissions. Without a second queue, presents share the graphics queue
 /// and its submission lock (GitHub #103).
 std::mutex& PresentQueueMutex(const Instance& instance) {
-    static std::mutex present_mutex;
-    return instance.HasSeparatePresentQueue() ? present_mutex : Scheduler::submit_mutex;
+    return Scheduler::PresentQueueMutex(instance);
 }
 } // namespace
 
@@ -409,7 +420,11 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     : window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance, true}, present_scheduler{instance}, flip_scheduler{instance},
+      draw_scheduler{instance, true},
+      // The blit to the window goes to the present queue too. On the graphics queue it waited
+      // behind the game's next frame, already submitted: the window's image came back late, and
+      // the game then waited for the presenter while the GPU had nothing to do.
+      present_scheduler{instance, false, true}, flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
@@ -976,6 +991,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     // sanctuary: the frame between the previous real frame and this one.
     if (hudless_frame) {
+        // Its own label: it used to count as "GPU idle" (what follows the frame's last pass).
+        auto* const profiler = GpuProfiler::Get();
+        if (profiler) {
+            profiler->Mark(0xF6E4ull, [] { return std::string{"frame generation"}; });
+            draw_scheduler.SyncRecording();
+        }
         frame->generated = frame_gen.Generate(cmdbuf, *frame, cpu_address);
         if (frame_dump) {
             // With "output" of the same number: the real frame, shown after "generated".
@@ -1203,14 +1224,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     using Clock = std::chrono::steady_clock;
     if (Frame* generated = std::exchange(frame->generated, nullptr); generated) {
         const auto slot = NextGeneratedSlot(*frame);
+        // From the slot, not from now: a late generated frame does not push the real one back.
+        const auto half = std::chrono::duration<double, std::milli>(
+            std::clamp(real_interval_ms * 0.5, 2.0, 25.0));
         SleepUntil(slot);
         presenting_generated = true;
         Present(generated, true, false);
         presenting_generated = false;
-        rasterizer->GetFrameGeneration().OnPresented(generated);
-        // From the slot, not from now: a late generated frame does not push the real one back.
-        const auto half = std::chrono::duration<double, std::milli>(
-            std::clamp(real_interval_ms * 0.5, 2.0, 25.0));
+        rasterizer->GetFrameGeneration().OnPresented(generated, true);
         SleepUntil(slot + std::chrono::duration_cast<Clock::duration>(half));
     }
     // Free the frame for reuse
@@ -1236,6 +1257,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
 
+    const bool blit_pending = g_present_stats.on && !present_scheduler.IsFree(last_present_tick);
     const auto acquire_start = std::chrono::steady_clock::now();
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
@@ -1248,6 +1270,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
 
     const auto acquire_end = std::chrono::steady_clock::now();
+    if (g_present_stats.on && acquire_end - acquire_start > std::chrono::milliseconds(1)) {
+        ++g_present_stats.slow_acquires[blit_pending];
+        g_present_stats.slow_acquire_ns[blit_pending] += u64(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(acquire_end - acquire_start).count());
+    }
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
@@ -1269,14 +1296,23 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     {
         const vk::Extent2D extent = swapchain.GetExtent();
-        // sanctuary: frame generation needs frames at least the game's image size (FSR 3
-        // interpolates at the frame size from image-size depth and vectors). A smaller window
-        // keeps frames at the image size; the blit below scales them into the window.
+        // sanctuary: frame generation needs frames at least the scene's render size (FSR 3
+        // interpolates at the frame size from render-size depth and vectors). A smaller window
+        // keeps frames at the image size; the blit below scales them into the window. A window
+        // between the two gets frames of its own size: interpolating a 2560x1440 image for a
+        // 1920x1080 window cost 1.8 times the pixels, and none of them were shown.
         s32 frame_w = s32(extent.width), frame_h = s32(extent.height);
         if (rasterizer->GetFrameGeneration().Enabled()) {
             const s32 image_w = SanctuarySettings::Get().image_width;
             const s32 image_h = SanctuarySettings::Get().image_height;
-            if (image_w > 0 && image_h > 0 && (frame_w < image_w || frame_h < image_h)) {
+            const auto [scene_w, scene_h] = rasterizer->GetFrameGeneration().MinimumFrameSize();
+            // The frame inside the window has the picture's shape: compare its fitted size.
+            const double fit = image_w > 0 && image_h > 0
+                                   ? std::min(double(frame_w) / image_w, double(frame_h) / image_h)
+                                   : 1.0;
+            const bool too_small = !scene_w || image_w * fit < scene_w + 1.0 ||
+                                   image_h * fit < scene_h + 1.0;
+            if (image_w > 0 && image_h > 0 && fit < 1.0 && too_small) {
                 frame_w = image_w;
                 frame_h = image_h;
             }
@@ -1390,6 +1426,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
+    last_present_tick = scheduler.CurrentTick();
     scheduler.Flush(info);
 
     // Present to swapchain.
@@ -1402,6 +1439,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
     if (g_present_stats.on && (presenting_generated || (is_game_frame && !is_reusing_frame))) {
         g_pair_stats.Shown(presenting_generated);
+    }
+    if (g_present_stats.on && presenting_generated) {
+        g_present_stats.generated_acquire_ns += u64(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(acquire_end - acquire_start).count());
     }
     if (g_present_stats.on && is_game_frame) {
         g_present_stats.Shown(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(

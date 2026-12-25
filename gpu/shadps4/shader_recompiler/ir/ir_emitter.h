@@ -40,6 +40,8 @@ public:
     void Epilogue();
     void Discard();
     void Discard(const U1& cond);
+    /// sanctuary: ends the invocation; the condition has to be the same for the whole 2x2 quad.
+    void Kill(const U1& cond);
     void DebugPrint(const char* fmt, boost::container::small_vector<Value, 5> args);
 
     void Barrier();

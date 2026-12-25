@@ -12,9 +12,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -62,11 +64,18 @@ public:
     /// and returns it, or null (e.g. the first frame of a history). `real` and the HUD-less
     /// frame are in layout General.
     Frame* Generate(vk::CommandBuffer cmdbuf, const Frame& real, VAddr address);
+    /// Presenter thread: the smallest frames Generate accepts (the scene's render size), 0 before
+    /// the first scene.
+    [[nodiscard]] std::pair<u32, u32> MinimumFrameSize() const noexcept {
+        const u64 size = minimum_size.load(std::memory_order_relaxed);
+        return {u32(size >> 32), u32(size)};
+    }
     /// Presenter: no generated frame for this flip (its data is dropped).
     void Skip(VAddr address);
 
-    /// Presenter thread: the generated frame was submitted for presentation.
-    void OnPresented(Frame* frame);
+    /// Presenter thread: the generated frame was submitted for presentation, or dropped because
+    /// the presenter was late (`shown` false).
+    void OnPresented(Frame* frame, bool shown);
 
 private:
     struct Slot {
@@ -94,6 +103,7 @@ private:
     bool enabled = false;
     bool failed = false;
 
+    std::atomic<u64> minimum_size{0}; ///< width << 32 | height
     std::mutex slot_mutex;
     std::array<Slot, 4> slots;
     u64 slot_stamp = 0;
@@ -105,6 +115,7 @@ private:
     size_t next_generated = 0;
     std::mutex pending_mutex;
     std::condition_variable pending_cv;
+    std::atomic<u64> generate_wait_ns{0}; ///< SANCTUARY_FRAME_STATS: Generate waited for a frame
 
     FfxVkPortableFrameGenerationContext* context = nullptr;
     std::array<u32, 4> context_size{}; ///< render w/h, display w/h

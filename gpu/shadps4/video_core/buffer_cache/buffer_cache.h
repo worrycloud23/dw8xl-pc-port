@@ -229,8 +229,18 @@ private:
     /// game's own (its fences), as on the PS4.
     struct SharedRegion {
         VAddr end{};
-        std::unique_ptr<Buffer> buffer;
+        std::shared_ptr<Buffer> buffer; ///< starts at its own cpu_addr, at or before the region
     };
+    /// Guest memory imported around the shared regions, once per 32 MB window. A region that
+    /// grows in small steps used to be imported again at each step, over 40 times in a few
+    /// seconds (GitHub #42). Only the regions' blocks are bound through an import; the rest of the
+    /// window stays in the arena.
+    struct SharedImport {
+        std::shared_ptr<Buffer> buffer;
+        u8* host;
+    };
+    std::vector<SharedImport> shared_imports; ///< under shared_mutex
+    std::shared_ptr<Buffer> ImportShared(VAddr start, VAddr end, u8* host);
     bool shared_buffers{};
     std::mutex shared_mutex;
     std::map<VAddr, SharedRegion> shared_regions;      ///< by start, block-aligned

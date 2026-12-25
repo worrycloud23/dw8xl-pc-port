@@ -366,6 +366,130 @@ void Dw8AoEdgePass(IR::Program& program) {
                 static_cast<unsigned long long>(program.info.pgm_hash));
 }
 
+// sanctuary (GitHub #42): DW8XL's shadowed point lights take 9 to 25 shadow samples per pixel and
+// only then test whether the light reaches the pixel at all. Everything that decides it is known
+// after the position: the range test and the angle to the light (a factor of every colour) move up
+// there, and 2x2 quads without a single lit pixel end. They added 0, so the picture is the same;
+// whole quads only, as the mean over the quad and the texture derivatives read the neighbours.
+static void Dw8LightEarlyOut(IR::Program& program) {
+    IR::Block* const front = program.blocks.front();
+    // radius^2 > distance^2, the distance^2 also normalises the direction to the light.
+    std::vector<IR::Inst*> ranges, angles;
+    std::unordered_map<IR::Inst*, IR::Inst*> normalise; // distance^2 -> 1 / distance
+    std::unordered_map<IR::Inst*, u32> products;        // factor of this many products
+    std::unordered_map<IR::Inst*, u32> uses;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::FPRecipSqrt32) {
+                normalise.emplace(inst.Arg(0).TryInst(), &inst);
+            }
+            for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                if (IR::Inst* const arg = inst.Arg(i).TryInst()) {
+                    ++uses[arg];
+                    products[arg] += inst.GetOpcode() == IR::Opcode::FPMul32;
+                }
+            }
+        }
+    }
+    IR::Inst* inverse = nullptr;
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::FPOrdGreaterThan32) {
+                continue;
+            }
+            const auto it = normalise.find(inst.Arg(1).TryInst());
+            if (it != normalise.end() && it->first) {
+                ranges.push_back(&inst);
+                inverse = it->second;
+            }
+        }
+    }
+    // What a value needs from outside the first block, operands first; false if it can't move.
+    const auto collect = [&](IR::Inst* inst, std::vector<IR::Inst*>& order,
+                             std::unordered_set<IR::Inst*>& seen, const auto& self) -> bool {
+        if (!seen.insert(inst).second || inst->GetParent() == front) {
+            return true;
+        }
+        if (inst->GetOpcode() == IR::Opcode::Phi || inst->MayHaveSideEffects()) {
+            return false;
+        }
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            IR::Inst* const arg = inst->Arg(i).TryInst();
+            if (arg && !self(arg, order, seen, self)) {
+                return false;
+            }
+        }
+        order.push_back(inst);
+        return true;
+    };
+    // Limited to [0, 1]: which instruction depends on the shader's dx10_clamp.
+    const auto is_saturate = [](const IR::Inst& inst) {
+        const auto is = [&](size_t arg, float expected) {
+            const IR::Value value{inst.Arg(arg)};
+            return value.IsImmediate() && value.Type() == IR::Type::F32 && value.F32() == expected;
+        };
+        return inst.GetOpcode() == IR::Opcode::FPSaturate32 ||
+               (inst.GetOpcode() == IR::Opcode::FPClamp32 && is(1, 0.0f) && is(2, 1.0f));
+    };
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            // N.L: a factor of the three colours and nothing else.
+            if (!inverse || !is_saturate(inst) || uses[&inst] != 3 || products[&inst] != 3) {
+                continue;
+            }
+            std::vector<IR::Inst*> order;
+            std::unordered_set<IR::Inst*> seen;
+            if (collect(&inst, order, seen, collect) && seen.contains(inverse)) {
+                angles.push_back(&inst);
+            }
+        }
+    }
+    std::vector<IR::Inst*> order;
+    std::unordered_set<IR::Inst*> seen;
+    if (ranges.size() != 1 || angles.size() != 1 || ranges[0]->GetParent() == front ||
+        !collect(ranges[0], order, seen, collect) || !collect(angles[0], order, seen, collect)) {
+        std::printf("Shader: DW8XL light range: shader not as expected (%zu ranges, %zu angles), "
+                    "unchanged\n",
+                    ranges.size(), angles.size());
+        return;
+    }
+    auto point = front->begin();
+    for (auto it = front->begin(); it != front->end(); ++it) {
+        if (seen.contains(&*it)) {
+            point = it;
+            ++point;
+        }
+    }
+    std::unordered_map<IR::Inst*, IR::Inst*> moved;
+    for (IR::Inst* const inst : order) {
+        IR::Inst& copy = *front->PrependNewInst(point, *inst);
+        for (size_t i = 0; i < copy.NumArgs(); ++i) {
+            const auto it = moved.find(copy.Arg(i).TryInst());
+            if (it != moved.end()) {
+                copy.SetArg(i, IR::Value{it->second});
+            }
+        }
+        moved.emplace(inst, &copy);
+    }
+    IR::IREmitter ir{*front, point};
+    const IR::U1 in_range{IR::Value{moved.at(ranges[0])}};
+    const IR::F32 angle{IR::Value{moved.at(angles[0])}};
+    const IR::U1 lit{ir.LogicalAnd(in_range, ir.FPGreaterThan(angle, ir.Imm32(0.0f)))};
+    // 1 or more if any pixel of the quad is lit: first across, then down.
+    IR::F32 any{ir.Select(lit, ir.Imm32(1.0f), ir.Imm32(0.0f))};
+    any = IR::F32{ir.FPAdd(any, ir.FPAbs(ir.FPDerivXFine(any)))};
+    any = IR::F32{ir.FPSaturate(any)};
+    any = IR::F32{ir.FPAdd(any, ir.FPAbs(ir.FPDerivYFine(any)))};
+    ir.Kill(ir.FPLessThan(any, ir.Imm32(0.5f)));
+    // The first block comes before all others, so the rest of the shader reads the moved values.
+    for (IR::Inst* const inst : order) {
+        inst->ReplaceUsesWith(IR::Value{moved.at(inst)});
+    }
+    std::printf("Shader: DW8XL light range tested before the shadows (%zu instructions moved), in "
+                "%016llx\n",
+                order.size(), static_cast<unsigned long long>(program.info.pgm_hash));
+}
+
 // sanctuary (GitHub #46): DW8XL's shadowed point lights (fires at night) filter a wide penumbra with
 // as few as 2x2 samples, moved by +/-0.25 of a sample step on alternating pixels: bright characters
 // show a grid of dots and stripes. The mode (dw8xl.ini light_shadows) comes with the push constants,
@@ -445,6 +569,7 @@ void Dw8LightShadowPass(IR::Program& program) {
     }
     std::printf("Shader: DW8XL light shadows: sample count and 2x2 mean follow the setting, in %016llx\n",
                 static_cast<unsigned long long>(program.info.pgm_hash));
+    Dw8LightEarlyOut(program);
 }
 
 // sanctuary (GitHub #46): DW8XL's depth of field blurs a quarter-size copy of the scene with every
@@ -454,6 +579,9 @@ void Dw8LightShadowPass(IR::Program& program) {
 // composite adds that weighted colour: scene * (1 - amount) + blur. The passes between the two are
 // plain weighted means and the exposure and bloom read the copy before the blur. Both shaders have
 // to change together.
+// The scene's alpha is not limited to [0, 1]: additive highlights on weapons leave 2 to 5 there, an
+// "amount" of 3 to 9. As a weight that multiplied the highlight's colour (far weapons turned solid
+// white), so an amount counts as 1 at most.
 static void Dw8DofGather(IR::Program& program) {
     struct Sum {
         IR::Inst* phi;
@@ -536,9 +664,19 @@ static void Dw8DofGather(IR::Program& program) {
     }
     for (size_t loop = 0; loop < loops.size(); ++loop) {
         const Sum& alpha = *alphas[loop];
-        const IR::F32 amount{IR::Value{alpha.amount}};
+        IR::IREmitter limit{*alpha.amount->GetParent(),
+                            IR::Block::InstructionList::s_iterator_to(*alpha.amount)};
+        const IR::F32 amount{limit.FPMin(limit.FPAbs(IR::F32{alpha.amount->Arg(0)}),
+                                         limit.Imm32(1.0f))};
+        alpha.amount->ReplaceUsesWith(amount);
+        const bool first =
+            alpha.phi->Arg(alpha.entry).TryInst()->GetOpcode() != IR::Opcode::Phi;
+        if (first) {
+            IR::IREmitter ir{*alpha.phi->PhiBlock(alpha.entry)};
+            alpha.phi->SetArg(alpha.entry, ir.FPMin(IR::F32{alpha.phi->Arg(alpha.entry)},
+                                                    ir.Imm32(1.0f)));
+        }
         const IR::Value start{alpha.phi->Arg(alpha.entry)};
-        const bool first = start.TryInst()->GetOpcode() != IR::Opcode::Phi;
         for (const Sum& sum : loops[loop]) {
             if (sum.amount) {
                 continue;

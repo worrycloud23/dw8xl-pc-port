@@ -791,8 +791,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::SharedBinding(VAddr de
                 const auto prev = std::prev(it);
                 if (device_addr < prev->second.end) {
                     if (device_addr + size <= prev->second.end) {
-                        return std::pair<const Buffer*, u64>{prev->second.buffer.get(),
-                                                             device_addr - prev->first};
+                        const Buffer* buffer = prev->second.buffer.get();
+                        return std::pair<const Buffer*, u64>{buffer,
+                                                             device_addr - buffer->cpu_addr};
                     }
                     partial = true;
                 }
@@ -810,6 +811,40 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::SharedBinding(VAddr de
         return std::nullopt;
     }
     return std::nullopt;
+}
+
+// A buffer over [start, end) of guest memory, which `host` maps: a window imported before, a new
+// one, or (across a window's edge, or where the window is not one mapping) just the range.
+std::shared_ptr<Buffer> BufferCache::ImportShared(VAddr start, VAddr end, u8* host) {
+    static constexpr u64 Window = 32_MB;
+    const VAddr base = Common::AlignDown(start, Window);
+    // Looked up before the lock: it takes the guest memory table's own lock.
+    u8* const window_host =
+        end <= base + Window ? memory->BackingPointer(base, Window) : nullptr;
+    std::scoped_lock lock{shared_mutex};
+    std::erase_if(shared_imports, [&](const SharedImport& import) {
+        const VAddr first = import.buffer->cpu_addr;
+        // The guest mapped other memory there since: not this range's memory any more.
+        return first <= start && end <= first + import.buffer->SizeBytes() &&
+               import.host + (start - first) != host;
+    });
+    for (const auto& import : shared_imports) {
+        const VAddr first = import.buffer->cpu_addr;
+        if (first <= start && end <= first + import.buffer->SizeBytes()) {
+            return import.buffer;
+        }
+    }
+    if (window_host) {
+        auto buffer = std::make_shared<Buffer>(instance, base, Window, window_host);
+        if (buffer->Handle()) {
+            std::printf("GPU: guest memory %#llx +%#llx imported for sharing\n",
+                        static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(Window));
+            shared_imports.push_back({buffer, window_host});
+            return buffer;
+        }
+    }
+    return std::make_shared<Buffer>(instance, start, end - start, host);
 }
 
 bool BufferCache::MakeShared(VAddr device_addr, u64 size) {
@@ -853,7 +888,7 @@ bool BufferCache::MakeShared(VAddr device_addr, u64 size) {
     if (memory_tracker->IsRegionGpuModified(start, end - start)) {
         DownloadMemory(arena, start, end - start);
     }
-    auto buffer = std::make_unique<Buffer>(instance, start, end - start, host);
+    auto buffer = ImportShared(start, end, host);
     if (!buffer->Handle()) {
         return refuse("import failed");
     }
@@ -938,7 +973,7 @@ void BufferCache::WriteBdaEntries(VAddr start, VAddr end, const Buffer* shared) 
     for (u64 i = 0; i < count; ++i) {
         const VAddr block_addr = (first + i) << block_shift;
         if (shared) {
-            addresses[i] = shared->BufferDeviceAddress() + (block_addr - start);
+            addresses[i] = shared->BufferDeviceAddress() + (block_addr - shared->cpu_addr);
         } else {
             const auto* arena = address_space[(first + i) >> blocks_per_arena_page_shift];
             addresses[i] = arena->BufferDeviceAddress() + (block_addr - arena->cpu_addr);

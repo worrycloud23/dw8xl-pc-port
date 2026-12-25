@@ -31,8 +31,13 @@ namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
 
-Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
-    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+std::mutex& Scheduler::PresentQueueMutex(const Instance& instance) {
+    static std::mutex present_mutex;
+    return instance.HasSeparatePresentQueue() ? present_mutex : submit_mutex;
+}
+
+Scheduler::Scheduler(const Instance& instance, bool threaded_recording, bool on_present_queue_)
+    : instance{instance}, on_present_queue{on_present_queue_}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     // sanctuary: SANCTUARY_VK_RECORD_THREAD=0 records on the calling thread.
     const char* env = std::getenv("SANCTUARY_VK_RECORD_THREAD");
     if (threaded_recording && !(env && env[0] == '0')) {
@@ -525,7 +530,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         }
     };
     step();
-    std::scoped_lock lk{submit_mutex};
+    std::scoped_lock lk{on_present_queue ? PresentQueueMutex(instance) : submit_mutex};
     step(); // 1: submit mutex (shared by the game's schedulers; the presenter's queue use too,
             //    unless presents have a queue of their own)
     const u64 signal_value = work_semaphore.NextTick();
@@ -586,7 +591,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    const vk::Queue queue =
+        on_present_queue ? instance.GetPresentQueue() : instance.GetGraphicsQueue();
+    auto submit_result = queue.submit(submit_info, info.fence);
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     step(); // 6: vkQueueSubmit
 

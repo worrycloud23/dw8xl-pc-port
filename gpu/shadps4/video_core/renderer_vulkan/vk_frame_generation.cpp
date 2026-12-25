@@ -245,6 +245,7 @@ void FrameGeneration::BeginFrame(VAddr address, const TemporalUpscaler::FrameGen
     if (!w || !h || inputs.width > w || inputs.height > h) {
         return;
     }
+    minimum_size.store(u64(w) << 32 | h, std::memory_order_relaxed);
     if (!inputs.depth_proxy && (depth.info.size.width < w || depth.info.size.height < h)) {
         return;
     }
@@ -570,12 +571,15 @@ Frame* FrameGeneration::Generate(vk::CommandBuffer cmdbuf, const Frame& real, VA
     // A generated frame is written again only once the presenter showed it.
     const size_t index = next_generated;
     next_generated = (next_generated + 1) % GeneratedFrames;
+    const auto waited = std::chrono::steady_clock::now();
     {
         std::unique_lock lock{pending_mutex};
         pending_cv.wait(lock, [&] { return !pending[index]; });
     }
     Frame& out = *generated[index];
     (void)instance.GetDevice().waitForFences(out.present_done, VK_TRUE, UINT64_MAX);
+    generate_wait_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - waited).count());
 
     const bool reset = inputs.reset || !history;
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
@@ -682,23 +686,25 @@ Frame* FrameGeneration::Generate(vk::CommandBuffer cmdbuf, const Frame& real, VA
     return &out;
 }
 
-void FrameGeneration::OnPresented(Frame* frame) {
+void FrameGeneration::OnPresented(Frame* frame, bool shown) {
     // SANCTUARY_FRAME_STATS=1: generated frames shown per second, every 5 seconds.
     static const bool stats = std::getenv("SANCTUARY_FRAME_STATS") != nullptr;
     if (stats) {
         using Clock = std::chrono::steady_clock;
         static auto start = Clock::now();
-        static u32 count = 0;
-        ++count;
+        static u32 count = 0, dropped = 0;
+        ++(shown ? count : dropped);
         const double s = std::chrono::duration<double>(Clock::now() - start).count();
         if (s >= 5.0) {
             std::printf("Frame generation: %.1f generated frames/s; not generated: %u no HUD-less, "
                         "%u no FSR, %u other, %u FSR reset, %u new history; at the flip: %u no slot, "
-                        "%u no inputs, %u no HUD-less\n",
+                        "%u no inputs, %u no HUD-less; %u dropped (late); GPU thread waited "
+                        "%.0f ms for a generated frame\n",
                         count / s, skipped[0], skipped[1], skipped[2], skipped[3], skipped[4],
-                        skipped[5], skipped[6], skipped[7]);
+                        skipped[5], skipped[6], skipped[7], dropped,
+                        generate_wait_ns.exchange(0) / 1e6);
             skipped = {};
-            count = 0;
+            count = dropped = 0;
             start = Clock::now();
         }
     }

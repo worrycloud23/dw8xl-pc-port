@@ -467,7 +467,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
     // sanctuary (GitHub #46): SANCTUARY_DOF_HALO=1 (Shader::Profile::dw8_dof_no_halo).
     if (const char* halo = std::getenv("SANCTUARY_DOF_HALO"); halo && *halo == '1') {
-        profile.dw8_dof_no_halo = false;
+        profile.dw8_dof_no_halo = 0;
         std::printf("GPU: DW8XL depth of field glow as in the game (SANCTUARY_DOF_HALO=1)\n");
     }
     // sanctuary (GitHub #15): SANCTUARY_CLAMP_PS=<hex hash>, SANCTUARY_CLAMP_PS_MODE=1|2 (see

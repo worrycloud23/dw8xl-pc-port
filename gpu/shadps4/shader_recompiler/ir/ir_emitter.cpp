@@ -102,6 +102,10 @@ void IREmitter::Discard(const U1& cond) {
     Inst(Opcode::DiscardCond, cond);
 }
 
+void IREmitter::Kill(const U1& cond) {
+    Inst(Opcode::KillCond, cond);
+}
+
 void IREmitter::Barrier() {
     Inst(Opcode::Barrier);
 }
