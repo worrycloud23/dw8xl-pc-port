@@ -268,6 +268,10 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
     Vulkan::SetObjectName(device, Handle(), "Shared guest memory {:#x}:{:#x}", cpu_addr, size_bytes);
 }
 
+bool Buffer::StreamReadsAreCached() {
+    return StreamMemory() == StreamPlacement::Cached;
+}
+
 void Buffer::Flush(u64 offset, u64 size) {
     if (mapped_data.empty() || is_coherent) {
         return;

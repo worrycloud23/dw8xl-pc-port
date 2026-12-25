@@ -508,11 +508,11 @@ void ImageTab() {
             ChoiceRow("Shadow detail", s.shadow_detail, shadow_labels, shadow_values, 3,
                       "Medium and Low leave small objects (distant soldiers, small props) out of the "
                       "shadows: less CPU and GPU work in big battles. Low drops more.");
-            static const char* const light_labels[] = {"Original", "More samples", "Smooth"};
-            static const int light_values[] = {0, 1, 2};
-            ChoiceRow("Fire light shadows", s.light_shadows, light_labels, light_values, 3,
+            static const char* const light_labels[] = {"Original", "Smooth"};
+            static const int light_values[] = {0, 2};
+            ChoiceRow("Fire light shadows", s.light_shadows, light_labels, light_values, 2,
                       "Shadows from fires and lamps. The game's show a grid of dots on bright "
-                      "characters; the others filter them more, for some GPU time.");
+                      "characters; Smooth removes it, for some GPU time.");
         } else {
             static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
             static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,

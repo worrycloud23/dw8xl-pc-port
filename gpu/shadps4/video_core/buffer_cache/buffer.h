@@ -127,6 +127,10 @@ struct Buffer {
         return buffer.bda_addr;
     }
 
+    /// sanctuary: whether the CPU reads MemoryType::Stream memory at normal speed. Video memory and
+    /// uncached system memory are only fit for writing: each read goes over PCIe or past the caches.
+    [[nodiscard]] static bool StreamReadsAreCached();
+
     /// Makes host writes in provided range visible to the device.
     void Flush(u64 offset, u64 size);
 

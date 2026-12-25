@@ -369,7 +369,8 @@ void Dw8AoEdgePass(IR::Program& program) {
 // sanctuary (GitHub #46): DW8XL's shadowed point lights (fires at night) filter a wide penumbra with
 // as few as 2x2 samples, moved by +/-0.25 of a sample step on alternating pixels: bright characters
 // show a grid of dots and stripes. The mode (dw8xl.ini light_shadows) comes with the push constants,
-// so it switches live: 0 the game's, 1 at least 4x4 samples (the game's own maximum), 2 also the mean
+// so it switches live: 0 the game's, 1 at least 4x4 samples (the game's own maximum; no longer offered,
+// it kept the dots), 2 also the mean
 // over each 2x2 pixel quad, which holds all offsets: no dots and the brightness of the game's shadow
 // (without the offsets the shadow turned into dark patches). The sites: samples = max(2, min(limit,
 // x)) and the shadow term, the only float read from a phi with the integer constant 1.0f.

@@ -128,7 +128,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "shadow_detail") {
         v.shadow_detail = std::clamp(i, 0, 2);
     } else if (key == "light_shadows") {
-        v.light_shadows = value.empty() ? 2 : std::clamp(i, 0, 2);
+        v.light_shadows = value.empty() || i != 0 ? 2 : 0; // 1 was "More samples" (v0.2.10-test1 to -test3)
     } else if (key == "game_ao") {
         v.game_ao = value.empty() || i != 0;
     } else if (key == "depth_of_field") {

@@ -9,6 +9,9 @@
 
 #include <array>
 #include <atomic>
+#include <cstring>
+#include <optional>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/types.h"
@@ -25,6 +28,9 @@ public:
         : scheduler{scheduler_},
           buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "sanctuary constant ring"} {
         ASSERT(!buffer.mapped_data.empty());
+        if (!VideoCore::Buffer::StreamReadsAreCached()) {
+            shadow.resize(Capacity);
+        }
     }
 
     [[nodiscard]] vk::Buffer Handle() const noexcept {
@@ -49,12 +55,18 @@ public:
         return at % Capacity;
     }
 
+    /// Where the CPU writes and reads the bytes. GitHub #42: with the ring in video memory
+    /// (SANCTUARY_STREAM_MEMORY=device) this is a copy in system memory: the recording thread reads
+    /// each draw's constants, and it spent 16 us per draw on buffers there.
     [[nodiscard]] u8* Data(u64 offset) noexcept {
-        return buffer.mapped_data.data() + offset;
+        return (shadow.empty() ? buffer.mapped_data.data() : shadow.data()) + offset;
     }
 
     /// Stage A, after writing: makes the bytes visible to the GPU.
     void Flush(u64 offset, u64 size) {
+        if (!shadow.empty()) {
+            std::memcpy(buffer.mapped_data.data() + offset, shadow.data() + offset, size);
+        }
         buffer.Flush(offset, size);
     }
 
@@ -106,6 +118,7 @@ private:
     };
     Scheduler& scheduler;
     VideoCore::Buffer buffer;
+    std::vector<u8> shadow; ///< empty when the CPU reads the buffer itself at normal speed
     u64 position = 0;     ///< stage A
     u64 retired = 0;      ///< stage A: the GPU is done with everything before this
     u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B
