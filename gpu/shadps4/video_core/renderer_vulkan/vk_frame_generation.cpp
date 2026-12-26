@@ -138,6 +138,10 @@ void FrameGeneration::DestroyContext() {
 void FrameGeneration::MakeFrame(Frame& frame, u32 width, u32 height, vk::Format format,
                                 vk::ImageUsageFlags usage) {
     const auto device = instance.GetDevice();
+    // Shown from the compute queue where there is one.
+    const std::array families{instance.GetGraphicsQueueFamilyIndex(),
+                              instance.GetComputePresentFamilyIndex()};
+    const bool shared = families[0] != families[1];
     const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
@@ -147,6 +151,9 @@ void FrameGeneration::MakeFrame(Frame& frame, u32 width, u32 height, vk::Format 
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
         .usage = usage,
+        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = shared ? u32(families.size()) : 0u,
+        .pQueueFamilyIndices = shared ? families.data() : nullptr,
     });
     const VmaAllocationCreateInfo alloc_info{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkImage image{};

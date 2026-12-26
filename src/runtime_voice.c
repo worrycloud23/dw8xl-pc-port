@@ -10,6 +10,9 @@
  * same entry count in both (the first word). Many wave banks have the same size in the English and
  * the Asian release (GitHub #36: 128 of LINKDATA2's 155), so equal sizes are taken too; a bank
  * without voices is the same in both. SANCTUARY_VOICE_SLOTS=differ: only entries of another size.
+ * Compressed entries (flags 1) can be a single wave bank too (GitHub #50: about 300 of them, short
+ * battle sounds): taken when the sizes differ and the bank's header is of the same size and has the
+ * same number of sounds in both. SANCTUARY_VOICE_SLOTS=raw: without these.
  * The story cutscenes are movies with their own sound (/app0/movie/NNN.mp4): a movie of the same
  * name under SANCTUARY_VOICE_DIR/movie is played instead (runtime_voice_movie). */
 #define _GNU_SOURCE
@@ -22,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <miniz.h>
 #ifdef _WIN32
 #include <io.h>
 #define O_BINARY_FLAG O_BINARY
@@ -75,8 +79,40 @@ static int has_sound(int fd,uint64_t offset,uint64_t size) {
         if (!memcmp(head+i,"RIFF",4) || !memcmp(head+i,"_HBW",4)) return 1;
     return 0;
 }
+/* The start of a compressed entry, unpacked: u32 chunk size, chunk count, unpacked size and the
+ * stored size of each chunk; the chunks start at multiples of 0x80, each a u32 and a zlib stream.
+ * Returns the bytes written to `out` (part of the first chunk). */
+static size_t unpack_head(int fd,const Record *r,unsigned char *out,size_t size) {
+    static unsigned char head[65536];
+    static tinfl_decompressor inflator;
+    uint32_t count;
+    const uint64_t n=r->stored<sizeof(head) ? r->stored : sizeof(head);
+    if (n<16 || !read_at(fd,head,n,r->offset)) return 0;
+    memcpy(&count,head+4,4);
+    if (!count || count>4096) return 0;
+    const uint64_t at=((12+4*(uint64_t)count+127)&~(uint64_t)127)+4;
+    if (at>=n) return 0;
+    size_t in=(size_t)(n-at), done=size;
+    tinfl_init(&inflator);
+    const tinfl_status status=tinfl_decompress(&inflator,head+at,&in,out,out,&done,
+        TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_HAS_MORE_INPUT|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    return status<TINFL_STATUS_DONE ? 0 : done;
+}
+/* A single wave bank (u32 16, header size, data offset, data size, "_HBW" header): its header size
+ * and number of sounds (the "PPVA" table). 0 when the entry is something else. */
+static int bank_shape(int fd,const Record *r,uint32_t shape[2]) {
+    static unsigned char data[16384];
+    const size_t n=unpack_head(fd,r,data,sizeof(data));
+    uint32_t start;
+    if (n<32 || memcmp(data+16,"_HBW",4)) return 0;
+    memcpy(&start,data,4); memcpy(&shape[0],data+4,4);
+    if (start!=16 || shape[0]>n-16) return 0;
+    for (size_t i=16;i+24<=16+(size_t)shape[0];i+=4)
+        if (!memcmp(data+i,"PPVA",4)) { memcpy(&shape[1],data+i+20,4); return 1; }
+    return 0;
+}
 /* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
-static int init_pack(unsigned p,const char *dir,int all,uint64_t *bytes_out,unsigned *skipped_out) {
+static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *bytes_out,unsigned *skipped_out) {
     Pack *pk=&packs[p];
     if (!pk->game_index[0]) return 0;
     char donor_index[1100], donor_bin[1100];
@@ -98,9 +134,20 @@ static int init_pack(unsigned p,const char *dir,int all,uint64_t *bytes_out,unsi
         return 0;
     }
     uint64_t end=align((uint64_t)base_size), bytes=0;
-    unsigned count=0, skipped=0;
+    unsigned count=0, skipped=0, banks=0, other=0;
     for (unsigned i=0;i<ours_size/RECORD && count<MAX_SEGMENTS;++i) {
         Record a=record(ours,i), b=record(theirs,i);
+        if (packed && a.flags==1 && b.flags==1 && a.size && b.size && a.size!=b.size) {
+            uint32_t mine[2], voices[2];
+            if (!bank_shape(donor,&b,voices)) continue;
+            if (!bank_shape(own,&a,mine) || mine[0]!=voices[0] || mine[1]!=voices[1]) { ++other; continue; }
+            segments[count++]=(Segment){end,b.offset,b.stored};
+            b.offset=end;
+            memcpy(ours+(size_t)i*RECORD,&b,RECORD);
+            end=align(end+b.stored);
+            bytes+=b.stored; ++banks;
+            continue;
+        }
         if (!a.size || !b.size || a.flags || b.flags || a.stored!=a.size || b.stored!=b.size || b.size<4) continue;
         if (a.size==b.size && !all) continue;
         if (!has_sound(donor,b.offset,b.size) || !has_sound(own,a.offset,a.size)) continue;
@@ -116,6 +163,7 @@ static int init_pack(unsigned p,const char *dir,int all,uint64_t *bytes_out,unsi
     close(own);
     free(theirs);
     *skipped_out+=skipped;
+    if (other) printf("Voice: %s: %u compressed banks left to the game (another layout)\n",pack_names[p],other);
     if (!count) { free(ours); free(segments); close(donor); return 0; }
     pk->index=ours; pk->index_size=ours_size;
     pk->base_size=(uint64_t)base_size;
@@ -124,6 +172,7 @@ static int init_pack(unsigned p,const char *dir,int all,uint64_t *bytes_out,unsi
     pk->active=1;
     *bytes_out+=bytes;
     printf("Voice: %s: %u entries (%.0f MB)",pack_names[p],count,(double)bytes/(1<<20));
+    if (banks) printf(", %u of them compressed banks",banks);
     if (skipped) printf("; %u left to the game (another entry count)",skipped);
     printf("\n");
     return 1;
@@ -133,9 +182,10 @@ static void init(void) {
     if (!dir || !*dir) return;
     const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
     const int all=!(slots && !strcmp(slots,"differ"));
+    const int packed=!(slots && !strcmp(slots,"raw"));
     uint64_t bytes=0;
     unsigned skipped=0, used=0, entries=0;
-    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
+    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
     if (!used) printf("Voice: %s: no voice entries to take (%u with another entry count); the game's "
                       "own voices are used\n",dir,skipped);
     else printf("Voice: %u voice entries (%.0f MB) from %u pack(s) read from %s\n",entries,

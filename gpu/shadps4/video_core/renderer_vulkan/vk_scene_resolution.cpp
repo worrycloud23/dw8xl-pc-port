@@ -230,11 +230,12 @@ void SceneTargets::SetStage(bool post) {
 }
 void SceneTargets::TransitionImage(vk::Image image, vk::ImageLayout& current,
                                    vk::ImageAspectFlags aspect, vk::ImageLayout layout,
-                                   vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
+                                   vk::PipelineStageFlags2 stages, vk::AccessFlags2 access,
+                                   vk::PipelineStageFlags2 src_stages,
+                                   vk::AccessFlags2 src_access) {
     scheduler.EndRendering();
     const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .srcStageMask = src_stages, .srcAccessMask = src_access,
         .dstStageMask = stages, .dstAccessMask = access,
         .oldLayout = current, .newLayout = layout,
         .image = image, .subresourceRange = {aspect, 0, 1, 0, 1},
@@ -775,9 +776,14 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     auto& original = *lookup(id, 0);
     auto& e = GetAt(id, info.range.base.level, Index(), fill);
     const bool depth = original.info.props.is_depth;
+    // DW8XL's heat haze samples the target it draws to, one draw at a time between the other
+    // particles of a fire. The draws after it stay in the feedback layout and in its render pass:
+    // going back to the attachment layout was a second barrier and pass per haze draw.
+    const bool keep_feedback = !depth && instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                               e.layout == FeedbackLayout();
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                        : feedback ? FeedbackLayout()
-                                   : vk::ImageLayout::eColorAttachmentOptimal;
+                        : feedback || keep_feedback ? FeedbackLayout()
+                                                    : vk::ImageLayout::eColorAttachmentOptimal;
     // Consecutive draws can stay in the same render pass.
     if (e.layout != layout) {
         Transition(e, original.aspect_mask, layout,
@@ -842,18 +848,32 @@ vk::ImageView SceneTargets::CopyView(Entry& e, const VideoCore::ImageViewInfo& i
     return result;
 }
 std::optional<SceneTargets::Target> SceneTargets::FeedbackProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, u64 copy_epoch) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, u64 copy_epoch,
+    vk::PipelineStageFlags2 reader) {
     const u32 level = info.range.base.level;
     if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
     }
     auto& e = *entries.find(Key(image.image_uid, level, Index()))->second;
-    Transition(e, image.aspect_mask, FeedbackLayout(),
-               vk::PipelineStageFlagBits2::eVertexShader |
-                   vk::PipelineStageFlagBits2::eFragmentShader |
-                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-               vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eColorAttachmentRead |
-                   vk::AccessFlagBits2::eColorAttachmentWrite);
+    constexpr auto access = vk::AccessFlagBits2::eShaderSampledRead |
+                            vk::AccessFlagBits2::eColorAttachmentRead |
+                            vk::AccessFlagBits2::eColorAttachmentWrite;
+    if (e.layout == vk::ImageLayout::eColorAttachmentOptimal ||
+        e.layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT) {
+        // Only draws wrote the proxy in these layouts. Waiting for them from the reading stage on
+        // lets the vertex work of the next draws run meanwhile.
+        constexpr auto raster = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eLateFragmentTests |
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        TransitionImage(e.image, e.layout, image.aspect_mask, FeedbackLayout(), raster | reader,
+                        access, raster, vk::AccessFlagBits2::eColorAttachmentWrite);
+    } else {
+        Transition(e, image.aspect_mask, FeedbackLayout(),
+                   reader | vk::PipelineStageFlagBits2::eFragmentShader |
+                       vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                   access);
+    }
     if (copy_epoch == ~u64(0)) {
         return MakeTarget(e, image, info);
     }

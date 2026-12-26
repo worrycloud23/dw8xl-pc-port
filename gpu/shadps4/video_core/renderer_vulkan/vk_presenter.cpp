@@ -164,8 +164,9 @@ void SleepUntil(std::chrono::steady_clock::time_point until) {
 /// 30-60 ms vkQueuePresentKHR shows up as "Slow submit: ... submit lock" in the game's log) does
 /// not hold up the game's submissions. Without a second queue, presents share the graphics queue
 /// and its submission lock (GitHub #103).
-std::mutex& PresentQueueMutex(const Instance& instance) {
-    return Scheduler::PresentQueueMutex(instance);
+std::mutex& PresentQueueMutex(const Instance& instance, const Swapchain& swapchain) {
+    return swapchain.ComputePresent() ? Scheduler::compute_present_mutex
+                                      : Scheduler::PresentQueueMutex(instance);
 }
 } // namespace
 
@@ -424,7 +425,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       // The blit to the window goes to the present queue too. On the graphics queue it waited
       // behind the game's next frame, already submitted: the window's image came back late, and
       // the game then waited for the presenter while the GPU had nothing to do.
-      present_scheduler{instance, false, true}, flip_scheduler{instance},
+      present_scheduler{instance, false, Scheduler::Target::Present},
+      compute_scheduler{instance, false, Scheduler::Target::ComputePresent},
+      flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
@@ -447,6 +450,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
+    trace = PresentTrace::Create(instance);
+    if (swapchain.ComputePresent()) {
+        present_pass.Create(instance, swapchain.GetSurfaceFormat().format);
+    }
     SanctuaryOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
 
     const bool binary_cache = EmulatorSettingsImpl::Flag("SANCTUARY_PIPELINE_BINARIES", true) &&
@@ -487,9 +494,11 @@ Presenter::~Presenter() {
 
     draw_scheduler.Finish();
     present_scheduler.Finish();
+    compute_scheduler.Finish();
     flip_scheduler.Finish();
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
+    Check(compute_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
@@ -514,6 +523,10 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     }
 
     const vk::Format format = swapchain.GetSurfaceFormat().format;
+    // Shown from the compute queue where there is one.
+    const std::array families{instance.GetGraphicsQueueFamilyIndex(),
+                              instance.GetComputePresentFamilyIndex()};
+    const bool shared = families[0] != families[1];
     const vk::ImageCreateInfo image_info = {
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
@@ -524,6 +537,9 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         .samples = vk::SampleCountFlagBits::e1,
         .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
                  vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled,
+        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = shared ? u32(families.size()) : 0u,
+        .pQueueFamilyIndices = shared ? families.data() : nullptr,
     };
 
     const VmaAllocationCreateInfo alloc_info = {
@@ -1020,7 +1036,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Flush frame creation commands.
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
+    if (trace) {
+        frame->trace = trace->FrameEnd(draw_scheduler.CommandBuffer());
+    }
     if (frame->generated) {
+        frame->generated->trace = frame->trace;
         frame->generated->ready_semaphore = frame->ready_semaphore;
         frame->generated->ready_tick = frame->ready_tick;
     }
@@ -1056,6 +1076,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     // Request a free presentation frame.
     Frame* frame = GetRenderFrame();
+    frame->trace = 0;
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
     scheduler.EndRendering();
@@ -1131,8 +1152,10 @@ void Presenter::PresentLoadingFrame() {
         return;
     }
     swapchain.UpdateVsync();
-    if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    if ((swapchain.NeedsRecreation() || window.GetWidth() != swapchain.GetWidth() ||
+         window.GetHeight() != swapchain.GetHeight()) &&
+        !swapchain.Recreate(window.GetWidth(), window.GetHeight())) {
+        return;
     }
     if (!swapchain.AcquireNextImage()) {
         return;
@@ -1175,7 +1198,7 @@ void Presenter::PresentLoadingFrame() {
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     {
-        std::scoped_lock present_lock{PresentQueueMutex(instance)};
+        std::scoped_lock present_lock{PresentQueueMutex(instance, swapchain)};
         swapchain.Present();
     }
     // A few frames a second during start-up: waiting keeps semaphores and the swapchain simple.
@@ -1222,17 +1245,23 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // sanctuary: frame generation: the interpolated frame first, the real one half a real
     // frame interval later (the display needs twice the game's frame rate for this to help).
     using Clock = std::chrono::steady_clock;
+    if (!presenting_generated) {
+        present_due = Clock::now();
+        present_queued = frame->queued_at;
+    }
     if (Frame* generated = std::exchange(frame->generated, nullptr); generated) {
         const auto slot = NextGeneratedSlot(*frame);
         // From the slot, not from now: a late generated frame does not push the real one back.
         const auto half = std::chrono::duration<double, std::milli>(
             std::clamp(real_interval_ms * 0.5, 2.0, 25.0));
         SleepUntil(slot);
+        present_due = slot;
         presenting_generated = true;
         Present(generated, true, false);
         presenting_generated = false;
         rasterizer->GetFrameGeneration().OnPresented(generated, true);
-        SleepUntil(slot + std::chrono::duration_cast<Clock::duration>(half));
+        present_due = slot + std::chrono::duration_cast<Clock::duration>(half);
+        SleepUntil(present_due);
     }
     // Free the frame for reuse
     const auto free_frame = [&] {
@@ -1253,15 +1282,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // Recreate the swapchain if the window was resized.
     swapchain.UpdateVsync();
-    if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    if ((swapchain.NeedsRecreation() || window.GetWidth() != swapchain.GetWidth() ||
+         window.GetHeight() != swapchain.GetHeight()) &&
+        !swapchain.Recreate(window.GetWidth(), window.GetHeight())) {
+        free_frame();
+        return;
     }
 
-    const bool blit_pending = g_present_stats.on && !present_scheduler.IsFree(last_present_tick);
+    const bool blit_pending = g_present_stats.on && !(swapchain.ComputePresent() ? compute_scheduler : present_scheduler)
+                                                         .IsFree(last_present_tick);
     const auto acquire_start = std::chrono::steady_clock::now();
     if (!swapchain.AcquireNextImage()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.Recreate(window.GetWidth(), window.GetHeight()) ||
+            !swapchain.AcquireNextImage()) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             free_frame();
@@ -1285,8 +1318,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // sanctuary: the game frame is blitted (letterboxed) straight into the swapchain image.
     const vk::Image swapchain_image = swapchain.Image();
-    auto& scheduler = present_scheduler;
+    const bool compute = swapchain.ComputePresent();
+    auto& scheduler = compute ? compute_scheduler : present_scheduler;
+    const auto* overlay_layer =
+        compute ? present_pass.UpdateOverlay(present_scheduler, compute_scheduler,
+                                             swapchain.GetExtent())
+                : nullptr;
     const auto cmdbuf = scheduler.CommandBuffer();
+    if (trace && (presenting_generated || (is_game_frame && !is_reusing_frame))) {
+        trace->BlitBegin(cmdbuf);
+    }
 
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
@@ -1318,6 +1359,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             }
         }
         SetExpectedGameSize(frame_w, frame_h);
+        // SANCTUARY_FG_SHOT_GENERATED=1 (debugging): screenshots show the generated frames.
+        static const bool shot_generated = std::getenv("SANCTUARY_FG_SHOT_GENERATED") != nullptr;
+        const bool screenshot = presenting_generated == shot_generated &&
+                                VideoCore::ConsumeGameOnlyScreenshotRequests() != 0;
         const vk::ImageSubresourceRange color_range{
             .aspectMask = vk::ImageAspectFlagBits::eColor,
             .baseMipLevel = 0,
@@ -1325,6 +1370,37 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             .baseArrayLayer = 0,
             .layerCount = VK_REMAINING_ARRAY_LAYERS,
         };
+        if (compute) {
+            const auto barrier = [&](vk::Image image, vk::ImageLayout from, vk::ImageLayout to,
+                                     vk::AccessFlags src, vk::AccessFlags dst) {
+                const auto all = vk::PipelineStageFlagBits::eAllCommands;
+                cmdbuf.pipelineBarrier(all, all, {}, {}, {},
+                                       vk::ImageMemoryBarrier{
+                                           .srcAccessMask = src,
+                                           .dstAccessMask = dst,
+                                           .oldLayout = from,
+                                           .newLayout = to,
+                                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .image = image,
+                                           .subresourceRange = color_range,
+                                       });
+            };
+            const auto general = vk::ImageLayout::eGeneral;
+            const auto transfer = vk::ImageLayout::eTransferSrcOptimal;
+            if (screenshot) {
+                barrier(frame->image, general, transfer, {}, vk::AccessFlagBits::eTransferRead);
+                CaptureScreenshot(instance, scheduler, cmdbuf, *frame);
+                barrier(frame->image, transfer, general, {}, vk::AccessFlagBits::eShaderRead);
+            }
+            barrier(swapchain_image, vk::ImageLayout::eUndefined, general, {},
+                    vk::AccessFlagBits::eShaderWrite);
+            present_pass.Render(cmdbuf, frame->image_view,
+                                FitImage(frame->width, frame->height, extent.width, extent.height),
+                                overlay_layer, swapchain.ImageView(), extent);
+            barrier(swapchain_image, general, vk::ImageLayout::ePresentSrcKHR,
+                    vk::AccessFlagBits::eShaderWrite, {});
+        } else {
         const std::array pre_barriers{
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eNone,
@@ -1362,10 +1438,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                          vk::ImageLayout::eTransferDstOptimal,
                          MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
                          vk::Filter::eLinear);
-        // SANCTUARY_FG_SHOT_GENERATED=1 (debugging): screenshots show the generated frames.
-        static const bool shot_generated = std::getenv("SANCTUARY_FG_SHOT_GENERATED") != nullptr;
-        if (presenting_generated == shot_generated &&
-            VideoCore::ConsumeGameOnlyScreenshotRequests() != 0) {
+        if (screenshot) {
             CaptureScreenshot(instance, scheduler, cmdbuf, *frame);
         }
         // sanctuary: the settings menu / FPS counter over the frame, at display resolution.
@@ -1414,6 +1487,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                    vk::PipelineStageFlagBits::eBottomOfPipe,
                                    vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
         }
+        } // !compute
     }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
@@ -1427,15 +1501,39 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
     last_present_tick = scheduler.CurrentTick();
+    const bool traced = trace && (presenting_generated || (is_game_frame && !is_reusing_frame));
+    PresentTrace::Row row{};
+    if (traced) {
+        trace->BlitEnd(cmdbuf);
+        row = {
+            .frame = frame->trace,
+            .generated = presenting_generated,
+            .early = swapchain.LastAcquire().early,
+            .image = swapchain.GetImageIndex(),
+            .queued = present_queued,
+            .due = present_due,
+            .acquire = acquire_start,
+            .called = swapchain.LastAcquire().called,
+            .got = acquire_end,
+            .submit = std::chrono::steady_clock::now(),
+        };
+    }
+    if (overlay_layer) {
+        present_pass.OverlayRead(last_present_tick);
+    }
     scheduler.Flush(info);
 
     // Present to swapchain.
     const auto present_start = std::chrono::steady_clock::now();
     {
-        std::scoped_lock present_lock{PresentQueueMutex(instance)};
+        std::scoped_lock present_lock{PresentQueueMutex(instance, swapchain)};
         if (!swapchain.Present() && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
+    }
+    if (traced) {
+        row.presented = std::chrono::steady_clock::now();
+        trace->Add(row);
     }
     if (g_present_stats.on && (presenting_generated || (is_game_frame && !is_reusing_frame))) {
         g_pair_stats.Shown(presenting_generated);

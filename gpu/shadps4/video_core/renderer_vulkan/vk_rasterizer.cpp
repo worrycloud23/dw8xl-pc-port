@@ -3965,7 +3965,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 !SanctuaryToggle::Disabled(SanctuaryToggle::SceneFeedbackProxy) && !redirected()) {
                 const bool copy = feedback_copy && proxy_copy;
                 if (const auto proxy = scene_targets->FeedbackProxy(
-                        image, desc.view_info, copy ? FeedbackEpoch() : ~u64(0))) {
+                        image, desc.view_info, copy ? FeedbackEpoch() : ~u64(0),
+                        stage.sw_stage == Shader::SwStage::Fragment
+                            ? vk::PipelineStageFlagBits2::eFragmentShader
+                            : vk::PipelineStageFlagBits2::eVertexShader)) {
                     if (copy) {
                         static const bool logged = [] {
                             std::printf("Scene feedback: proxy copy for sampled targets "

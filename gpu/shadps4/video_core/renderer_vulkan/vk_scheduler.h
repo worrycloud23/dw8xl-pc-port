@@ -669,9 +669,10 @@ private:
 class Scheduler {
 public:
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
-    /// `on_present_queue`: submits to Instance::GetPresentQueue() instead of the graphics queue.
+    /// `target`: the queue submissions go to. ComputePresent is the present queue without one.
+    enum class Target { Graphics, Present, ComputePresent };
     explicit Scheduler(const Instance& instance, bool threaded_recording = false,
-                       bool on_present_queue = false);
+                       Target target = Target::Graphics);
     ~Scheduler();
 
     /// Sends the current execution context to the GPU
@@ -916,6 +917,8 @@ public:
 
     /// sanctuary: guards the queue presents go to: submit_mutex unless they have their own queue.
     static std::mutex& PresentQueueMutex(const Instance& instance);
+    /// The same for Instance::GetComputePresentQueue().
+    static std::mutex compute_present_mutex;
 
 private:
     void AllocateWorkerCommandBuffers();
@@ -933,7 +936,7 @@ private:
 
 private:
     const Instance& instance;
-    const bool on_present_queue;
+    const Target target;
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;

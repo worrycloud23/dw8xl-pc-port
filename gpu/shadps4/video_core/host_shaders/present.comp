@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// sanctuary: the finished frame, scaled into the window's image, with the menu / FPS counter over
+// it. A compute shader so that it runs on the compute queue, beside the game's own GPU work.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D frame_img;
+layout(binding = 1) uniform sampler2D overlay_img; // premultiplied alpha, window size
+layout(binding = 2) uniform writeonly image2D window_img;
+layout(push_constant) uniform Params {
+    ivec2 offset; // the frame's place in the window; black around it
+    ivec2 size;
+    ivec2 extent;
+    int overlay;
+};
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, extent))) return;
+    vec3 color = vec3(0.0);
+    const ivec2 q = p - offset;
+    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size))) {
+        color = textureLod(frame_img, (vec2(q) + 0.5) / vec2(size), 0.0).rgb;
+    }
+    if (overlay != 0) {
+        const vec4 ui = texelFetch(overlay_img, p, 0);
+        color = color * (1.0 - ui.a) + ui.rgb;
+    }
+    imageStore(window_img, p, vec4(color, 1.0));
+}

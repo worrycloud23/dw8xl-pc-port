@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "core/emulator_settings.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/types.h"
@@ -513,7 +514,9 @@ bool Instance::CreateDevice() {
         amd_shader_info = add_extension(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     }
     const bool calibrated_timestamps =
-        TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+        (TRACY_GPU_ENABLED || std::getenv("SANCTUARY_FRAME_STATS")) && // PresentTrace
+        add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    has_calibrated_timestamps = calibrated_timestamps;
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -578,6 +581,28 @@ bool Instance::CreateDevice() {
     std::array queue_infos = {queue_info, queue_info};
     queue_infos[1].queueFamilyIndex = sparse_queue_family_index;
     queue_infos[1].queueCount = 1;
+    // sanctuary: frames are shown from a compute-only family where there is one. The graphics
+    // family's second queue takes turns with the first: on an RTX 3060 a blit there took 4-7 ms
+    // (up to 16) while the game's work ran, on the compute family 0.8 ms (up to 1.6).
+    // That was a synthetic load: in crowded battles the waits for the window's image stayed and
+    // the frame rate was no better, so it is off unless SANCTUARY_COMPUTE_PRESENT=1 (A/B).
+    // HDR keeps the blit.
+    bool compute_present = false;
+    const char* compute_env = std::getenv("SANCTUARY_COMPUTE_PRESENT");
+    const bool compute_wanted = compute_env && compute_env[0] == '1';
+    if (compute_wanted && separate_present_queue && !EmulatorSettings.IsHdrAllowed() &&
+        sparse_queue_family_index == queue_family_index) {
+        for (u32 i = 0; i < family_properties.size(); ++i) {
+            const auto flags = family_properties[i].queueFlags;
+            if (family_properties[i].queueCount && (flags & vk::QueueFlagBits::eCompute) &&
+                !(flags & vk::QueueFlagBits::eGraphics)) {
+                compute_present = true;
+                compute_present_family = i;
+                queue_infos[1].queueFamilyIndex = i;
+                break;
+            }
+        }
+    }
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
@@ -615,7 +640,8 @@ bool Instance::CreateDevice() {
     }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = queue_family_index == sparse_queue_family_index ? 1u : 2u,
+            .queueCreateInfoCount =
+                queue_family_index == sparse_queue_family_index && !compute_present ? 1u : 2u,
             .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
@@ -870,6 +896,9 @@ bool Instance::CreateDevice() {
     sparse_queue = device->getQueue(sparse_queue_family_index, 0);
     present_queue =
         device->getQueue(queue_family_index, separate_present_queue ? present_queue_index : 0);
+    if (compute_present) {
+        compute_present_queue = device->getQueue(compute_present_family, 0);
+    }
     if (separate_present_queue) {
         std::printf("GPU: presents on a separate queue (family %u, index %u)\n", queue_family_index,
                     present_queue_index);
@@ -881,7 +910,7 @@ bool Instance::CreateDevice() {
                            : "SANCTUARY_SHARED_PRESENT_QUEUE=1");
     }
 
-    if (calibrated_timestamps) {
+    if (TRACY_GPU_ENABLED && calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =
             physical_device.getCalibrateableTimeDomainsEXT();
         if (time_domains_result == vk::Result::eSuccess) {

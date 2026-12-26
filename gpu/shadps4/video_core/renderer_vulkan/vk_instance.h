@@ -110,6 +110,22 @@ public:
         return present_queue != graphics_queue;
     }
 
+    /// sanctuary: a queue of a compute-only family, which the GPU runs beside the game's graphics
+    /// work: frames are shown from it (HostPasses::PresentPass). Null when not used.
+    vk::Queue GetComputePresentQueue() const {
+        return compute_present_queue;
+    }
+
+    /// The family of GetComputePresentQueue(); the graphics family without one.
+    u32 GetComputePresentFamilyIndex() const {
+        return compute_present_queue ? compute_present_family : queue_family_index;
+    }
+
+    /// VK_EXT_calibrated_timestamps (statistics only).
+    bool HasCalibratedTimestamps() const {
+        return has_calibrated_timestamps;
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -590,6 +606,9 @@ private:
     std::string vendor_name;
     VmaAllocator allocator{};
     vk::Queue present_queue;
+    vk::Queue compute_present_queue{};
+    u32 compute_present_family{0};
+    bool has_calibrated_timestamps{false};
     vk::Queue graphics_queue;
     vk::Queue sparse_queue;
     std::vector<vk::PhysicalDevice> physical_devices;

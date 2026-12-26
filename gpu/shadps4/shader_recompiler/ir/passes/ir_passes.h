@@ -33,6 +33,8 @@ void Dw8AoNoisePass(IR::Program& program, u32 mode);
 void Dw8AoEdgePass(IR::Program& program);
 /// sanctuary (GitHub #46): DW8XL's point light shadows with more samples / averaged over 2x2 pixels, live.
 constexpr u64 Dw8LightShadowPs = 0xe191a2c1a113173eULL;
+/// The same light with another shadow filter: only ends early where it adds nothing (GitHub #42).
+constexpr u64 Dw8LightShadowPs2 = 0xf7e773b567c225f1ULL;
 void Dw8LightShadowPass(IR::Program& program);
 /// sanctuary (GitHub #46): DW8XL's depth of field without the glow around sharp characters
 /// (Profile::dw8_dof_no_halo).

@@ -499,6 +499,10 @@ static void Dw8LightEarlyOut(IR::Program& program) {
 // (without the offsets the shadow turned into dark patches). The sites: samples = max(2, min(limit,
 // x)) and the shadow term, the only float read from a phi with the integer constant 1.0f.
 void Dw8LightShadowPass(IR::Program& program) {
+    if (program.info.pgm_hash == Dw8LightShadowPs2) {
+        Dw8LightEarlyOut(program);
+        return;
+    }
     if (program.info.pgm_hash != Dw8LightShadowPs) {
         return;
     }
@@ -582,6 +586,10 @@ void Dw8LightShadowPass(IR::Program& program) {
 // The scene's alpha is not limited to [0, 1]: additive highlights on weapons leave 2 to 5 there, an
 // "amount" of 3 to 9. As a weight that multiplied the highlight's colour (far weapons turned solid
 // white), so an amount counts as 1 at most.
+// The game also doubles samples brighter than 4.2 and spreads them, so a glint on a far blade became
+// a solid white blob several times its size. A sample counts with at most Dw8DofHighlight (after
+// the exposure), so the blur alone never turns anything white; sharp pixels keep their highlights.
+constexpr float Dw8DofHighlight = 1.5f;
 static void Dw8DofGather(IR::Program& program) {
     struct Sum {
         IR::Inst* phi;
@@ -677,21 +685,54 @@ static void Dw8DofGather(IR::Program& program) {
                                                     ir.Imm32(1.0f)));
         }
         const IR::Value start{alpha.phi->Arg(alpha.entry)};
+        std::vector<const Sum*> colors;
         for (const Sum& sum : loops[loop]) {
-            if (sum.amount) {
-                continue;
+            if (!sum.amount) {
+                colors.push_back(&sum);
             }
-            if (first) {
-                // The centre pixel, before the first ring.
-                IR::IREmitter ir{*sum.phi->PhiBlock(sum.entry)};
-                sum.phi->SetArg(sum.entry,
-                                ir.FPMul(IR::F32{sum.phi->Arg(sum.entry)}, IR::F32{start}));
+        }
+        // The factor that limits a colour of this weight. The brightest channel, so the order of the
+        // sums doesn't matter and the hue stays.
+        const auto limit_of = [&](IR::IREmitter& ir, const std::array<IR::F32, 3>& color,
+                                  const IR::F32& weight) {
+            const IR::F32 brightest{
+                ir.FPMax(ir.FPMax(color[0], color[1]), ir.FPMax(color[2], ir.Imm32(1e-6f)))};
+            const IR::F32 most{ir.FPMul(weight, ir.Imm32(Dw8DofHighlight))};
+            return IR::F32{ir.FPMin(ir.FPMul(most, ir.FPRecip(brightest)), ir.Imm32(1.0f))};
+        };
+        if (first) {
+            // The centre pixel, before the first ring.
+            IR::IREmitter ir{*alpha.phi->PhiBlock(alpha.entry)};
+            std::array<IR::F32, 3> color;
+            for (size_t i = 0; i < 3; ++i) {
+                color[i] = IR::F32{
+                    ir.FPMul(IR::F32{colors[i]->phi->Arg(colors[i]->entry)}, IR::F32{start})};
             }
-            auto next = IR::Block::InstructionList::s_iterator_to(*alpha.add);
-            ++next;
-            IR::IREmitter ir{*alpha.add->GetParent(), next};
-            const IR::F32 term{ir.FPMul(IR::F32{IR::Value{sum.term}}, amount)};
-            sum.add->ReplaceUsesWith(ir.FPAdd(term, IR::F32{IR::Value{sum.phi}}));
+            const IR::F32 factor{limit_of(ir, color, IR::F32{start})};
+            for (size_t i = 0; i < 3; ++i) {
+                colors[i]->phi->SetArg(colors[i]->entry, ir.FPMul(color[i], factor));
+            }
+        }
+        // After the last of the four sums, where all terms are known.
+        IR::Block* const block = alpha.add->GetParent();
+        auto next = block->begin();
+        for (auto it = block->begin(); it != block->end(); ++it) {
+            for (const Sum& sum : loops[loop]) {
+                if (&*it == sum.add) {
+                    next = it;
+                    ++next;
+                }
+            }
+        }
+        IR::IREmitter ir{*block, next};
+        std::array<IR::F32, 3> color;
+        for (size_t i = 0; i < 3; ++i) {
+            color[i] = IR::F32{ir.FPMul(IR::F32{IR::Value{colors[i]->term}}, amount)};
+        }
+        const IR::F32 factor{limit_of(ir, color, IR::F32{IR::Value{alpha.term}})};
+        for (size_t i = 0; i < 3; ++i) {
+            colors[i]->add->ReplaceUsesWith(ir.FPAdd(ir.FPMul(color[i], factor),
+                                                     IR::F32{IR::Value{colors[i]->phi}}));
         }
     }
     std::printf("Shader: DW8XL depth of field blur leaves sharp pixels out, in %016llx\n",

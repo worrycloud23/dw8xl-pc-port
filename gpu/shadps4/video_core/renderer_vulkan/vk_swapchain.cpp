@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <SDL3/SDL_video.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +46,7 @@ static bool AcquireEarly() {
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
     FindPresentFormat();
+    FindComputePresent();
     FindPresentMode();
 
     Create(window.GetWidth(), window.GetHeight());
@@ -62,12 +64,14 @@ void Swapchain::Create(u32 width_, u32 height_) {
     needs_recreation = false;
 
     Destroy();
+    frame_index = 0; // the new swapchain can have fewer images
 
     SetSurfaceProperties();
 
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),
-        instance.GetPresentQueueFamilyIndex(),
+        compute_present ? instance.GetComputePresentFamilyIndex()
+                        : instance.GetPresentQueueFamilyIndex(),
     };
 
     const bool exclusive = queue_family_indices[0] == queue_family_indices[1];
@@ -89,7 +93,8 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .imageExtent = extent,
         .imageArrayLayers = 1,
         .imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
-                      vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+                      vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+                      (compute_present ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags{}),
         .imageSharingMode = sharing_mode,
         .queueFamilyIndexCount = queue_family_indices_count,
         .pQueueFamilyIndices = queue_family_indices.data(),
@@ -109,10 +114,25 @@ void Swapchain::Create(u32 width_, u32 height_) {
     RefreshSemaphores();
 }
 
-void Swapchain::Recreate(u32 width_, u32 height_) {
+bool Swapchain::Recreate(u32 width_, u32 height_) {
+    // sanctuary: the surface is 0x0 before the window's own size says so. A swapchain of that
+    // size is not valid, and a blit into its images could lose the device.
+    const auto [caps_result, caps] =
+        instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    if (caps_result == vk::Result::eSuccess &&
+        (caps.currentExtent.width == 0 || caps.currentExtent.height == 0)) {
+        if (!needs_recreation || !no_pixels) {
+            std::printf("Swapchain: the window has no pixels, nothing shown until it has\n");
+        }
+        no_pixels = true;
+        needs_recreation = true;
+        return false;
+    }
+    no_pixels = false;
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
     Create(width_, height_);
+    return true;
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -143,6 +163,7 @@ bool Swapchain::AcquireNextImage() {
     // usually acquired already right after the previous present (TryAcquireEarly).
     const vk::Fence fence = UseAcquireFence() ? image_acquired_fences[frame_index] : vk::Fence{};
     vk::Result result;
+    last_acquire.early = acquired_early;
     if (acquired_early) {
         acquired_early = false;
         result = early_result;
@@ -150,6 +171,7 @@ bool Swapchain::AcquireNextImage() {
         result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
                                             image_acquired[frame_index], fence, &image_index);
     }
+    last_acquire.called = std::chrono::steady_clock::now();
     if (fence && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
         const auto wait_result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
         if (wait_result != vk::Result::eSuccess) {
@@ -187,7 +209,9 @@ bool Swapchain::Present() {
         .pImageIndices = &image_index,
     };
 
-    auto result = instance.GetPresentQueue().presentKHR(present_info);
+    const vk::Queue queue =
+        compute_present ? instance.GetComputePresentQueue() : instance.GetPresentQueue();
+    auto result = queue.presentKHR(present_info);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
@@ -285,6 +309,39 @@ void Swapchain::FindPresentFormat() {
     UNREACHABLE_MSG("Unable to find required swapchain format!");
 }
 
+void Swapchain::FindComputePresent() {
+    if (!instance.GetComputePresentQueue()) {
+        return;
+    }
+    const auto gpu = instance.GetPhysicalDevice();
+    const auto [support_result, support] =
+        gpu.getSurfaceSupportKHR(instance.GetComputePresentFamilyIndex(), surface);
+    const auto [caps_result, caps] = gpu.getSurfaceCapabilitiesKHR(surface);
+    const auto [formats_result, formats] = gpu.getSurfaceFormatsKHR(surface);
+    const auto storage = [&](vk::Format format) {
+        return bool(gpu.getFormatProperties(format).optimalTilingFeatures &
+                    vk::FormatFeatureFlagBits::eStorageImage);
+    };
+    if (support_result == vk::Result::eSuccess && support &&
+        caps_result == vk::Result::eSuccess &&
+        (caps.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage) &&
+        instance.IsStorageImageWriteWithoutFormatEnabled() &&
+        formats_result == vk::Result::eSuccess) {
+        compute_present = storage(surface_format.format);
+        // Not every GPU writes BGRA from a shader: the RGBA twin, if the surface has it.
+        for (const auto& other : formats) {
+            if (!compute_present && other.format == vk::Format::eR8G8B8A8Unorm &&
+                other.colorSpace == surface_format.colorSpace && storage(other.format)) {
+                surface_format = other;
+                compute_present = true;
+            }
+        }
+    }
+    std::printf("Swapchain: frames shown %s\n",
+                compute_present ? "from the compute queue"
+                                : "by a blit (the compute queue cannot write this surface)");
+}
+
 void Swapchain::FindPresentMode() {
     const auto [modes_result, modes] =
         instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
@@ -299,7 +356,19 @@ void Swapchain::FindPresentMode() {
     // driver has it, else Immediate (tearing allowed), else Fifo.
     vsync = SanctuarySettings::Get().vsync;
     const auto has = [&](vk::PresentModeKHR mode) { return std::ranges::find(modes, mode) != modes.cend(); };
-    present_mode = vsync ? vk::PresentModeKHR::eFifo
+    // With frame generation on a display that is fast enough for both pictures (120 Hz and up),
+    // VSync on is Mailbox too: no tearing either, and the presenter times the pictures itself.
+    // With Fifo a busy GPU left them queued for the display, and the game waited for them.
+    // SANCTUARY_FG_MAILBOX=0: Fifo as before.
+    static const bool fg_mailbox = [] {
+        const char* v = std::getenv("SANCTUARY_FG_MAILBOX");
+        return !v || *v != '0';
+    }();
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.GetSDLWindow()));
+    const bool paced = vsync && fg_mailbox && SanctuarySettings::Get().frame_generation &&
+                       has(vk::PresentModeKHR::eMailbox) && mode && mode->refresh_rate >= 119.0f;
+    present_mode = paced   ? vk::PresentModeKHR::eMailbox
+                   : vsync ? vk::PresentModeKHR::eFifo
                    : has(vk::PresentModeKHR::eMailbox) ? vk::PresentModeKHR::eMailbox
                    : has(vk::PresentModeKHR::eImmediate) ? vk::PresentModeKHR::eImmediate
                                                          : vk::PresentModeKHR::eFifo;
@@ -336,6 +405,7 @@ void Swapchain::SetSurfaceProperties() {
     }
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
+    // sanctuary: two more for frame generation made a busy GPU worse, with Fifo and with Mailbox.
     image_count = capabilities.minImageCount + 1;
     if (capabilities.maxImageCount > 0) {
         image_count = std::min(image_count, capabilities.maxImageCount);

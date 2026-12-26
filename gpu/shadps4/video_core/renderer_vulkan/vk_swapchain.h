@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 #include "common/types.h"
@@ -26,7 +27,13 @@ public:
     void Create(u32 width, u32 height);
 
     /// Recreates the swapchain with a given size and current surface.
-    void Recreate(u32 width, u32 height);
+    /// sanctuary: false while the window has no pixels (being minimized): the old swapchain stays
+    /// and must not be used until a later call succeeds (NeedsRecreation).
+    bool Recreate(u32 width, u32 height);
+
+    bool NeedsRecreation() const {
+        return needs_recreation;
+    }
 
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
@@ -82,6 +89,24 @@ public:
         return present_ready[image_index];
     }
 
+    /// sanctuary: frames are written and presented on Instance::GetComputePresentQueue().
+    bool ComputePresent() const {
+        return compute_present;
+    }
+
+    /// sanctuary: PresentTrace: how the last AcquireNextImage went.
+    struct AcquireInfo {
+        bool early = false;
+        std::chrono::steady_clock::time_point called{}; ///< the acquire returned; then the fence
+    };
+    const AcquireInfo& LastAcquire() const {
+        return last_acquire;
+    }
+
+    u32 GetImageIndex() const {
+        return image_index;
+    }
+
     bool HasHDR() const {
         return supports_hdr;
     }
@@ -99,6 +124,9 @@ public:
 private:
     /// Selects the best available swapchain image format
     void FindPresentFormat();
+
+    /// sanctuary: whether the compute queue can write this surface's images and present them.
+    void FindComputePresent();
 
     /// Selects the best available present mode
     void FindPresentMode();
@@ -148,10 +176,13 @@ private:
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
+    bool no_pixels = false; ///< sanctuary: the last Recreate found a 0x0 surface
+    bool compute_present = false;
     bool exclusive_off = false; ///< sanctuary: the swapchain was made refusing exclusive fullscreen
     /// sanctuary: an image was already acquired after the last present: image_index, the fence and the
     /// semaphore of frame_index belong to it, early_result is what the acquire returned.
     bool acquired_early = false;
+    AcquireInfo last_acquire;
     vk::Result early_result = vk::Result::eSuccess;
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output

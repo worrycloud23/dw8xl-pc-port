@@ -11,6 +11,8 @@
 #include "core/libraries/videoout/buffer.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+#include "video_core/renderer_vulkan/host_passes/present_pass.h"
+#include "video_core/renderer_vulkan/vk_present_trace.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -41,6 +43,7 @@ struct Frame {
     vk::Format format{}; ///< sanctuary: of `image` (screenshots)
     /// sanctuary: frame generation: the interpolated frame shown before this one, or null.
     Frame* generated = nullptr;
+    u64 trace = 0; ///< PresentTrace::FrameEnd, 0 without one
     std::chrono::steady_clock::time_point queued_at{}; ///< handed to the swap thread
 };
 
@@ -125,10 +128,12 @@ private:
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
+    HostPasses::PresentPass present_pass;
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
     std::deque<u64> recent_frame_ticks; ///< sanctuary: SANCTUARY_FRAMES_AHEAD bound (PrepareFrame)
     Scheduler present_scheduler;
+    Scheduler compute_scheduler; ///< Swapchain::ComputePresent: shows the frames
     Scheduler flip_scheduler;
     Swapchain swapchain;
     Runtime runtime;
@@ -144,7 +149,9 @@ private:
     std::chrono::steady_clock::time_point last_ready{}, last_slot{};
     double real_interval_ms = 16.7;
     bool presenting_generated = false;
-    u64 last_present_tick = 0; ///< present_scheduler tick of the last blit to the swapchain
+    std::unique_ptr<PresentTrace> trace; ///< SANCTUARY_FRAME_STATS
+    std::chrono::steady_clock::time_point present_due{}, present_queued{};
+    u64 last_present_tick = 0; ///< tick of the last blit to the swapchain
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

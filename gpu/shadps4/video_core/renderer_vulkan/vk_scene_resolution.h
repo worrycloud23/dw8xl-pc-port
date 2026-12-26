@@ -72,7 +72,8 @@ public:
     /// proxy). AMD without the feedback loop layout cannot sample the proxy it draws (#37).
     std::optional<Target> FeedbackProxy(const VideoCore::Image& image,
                                         const VideoCore::ImageViewInfo& info,
-                                        u64 copy_epoch = ~u64(0));
+                                        u64 copy_epoch,
+                                        vk::PipelineStageFlags2 reader);
     /// After FeedbackProxy, when the draw went native after all: the proxy (still holding the
     /// content before the draw) is put back in the layout its descriptor was written with.
     void KeepFeedback(const VideoCore::Image& image, u32 level);
@@ -184,7 +185,11 @@ private:
     void Transition(Entry&, vk::ImageAspectFlags, vk::ImageLayout,
                     vk::PipelineStageFlags2, vk::AccessFlags2);
     void TransitionImage(vk::Image, vk::ImageLayout&, vk::ImageAspectFlags, vk::ImageLayout,
-                         vk::PipelineStageFlags2, vk::AccessFlags2);
+                         vk::PipelineStageFlags2, vk::AccessFlags2,
+                         vk::PipelineStageFlags2 src_stages =
+                             vk::PipelineStageFlagBits2::eAllCommands,
+                         vk::AccessFlags2 src_access = vk::AccessFlagBits2::eMemoryRead |
+                                                       vk::AccessFlagBits2::eMemoryWrite);
     vk::ImageView CopyView(Entry&, const VideoCore::ImageViewInfo&);
     const Instance& instance;
     Scheduler& scheduler;

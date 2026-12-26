@@ -42,7 +42,11 @@ void ShowNotice(const std::string& text, int milliseconds = 3000);
 const char* Tr(const char* text);
 
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
+/// `count`: also counts the frame for the FPS readout (CountShownFrame).
+void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, bool count = true);
+
+/// Present thread, once per frame shown when Render does not draw into every one of them.
+void CountShownFrame();
 
 /// The menu is open or a text entry is shown: the game's input is held neutral.
 bool CapturesInput();
