@@ -734,6 +734,13 @@ static void Dw8DofGather(IR::Program& program) {
             colors[i]->add->ReplaceUsesWith(ir.FPAdd(ir.FPMul(color[i], factor),
                                                      IR::F32{IR::Value{colors[i]->phi}}));
         }
+        // The game leaves out the colour of a sample that is much brighter than the centre (4.2),
+        // but counted its amount: the composite then took that share of the scene away and added
+        // nothing, a dark area around bright things. Without a colour there is no amount either.
+        const IR::F32 most{ir.FPMax(ir.FPMax(color[0], color[1]), color[2])};
+        const IR::F32 share{ir.Select(ir.FPGreaterThan(most, ir.Imm32(0.0f)),
+                                      IR::F32{IR::Value{alpha.term}}, ir.Imm32(0.0f))};
+        alpha.add->ReplaceUsesWith(ir.FPAdd(share, IR::F32{IR::Value{alpha.phi}}));
     }
     std::printf("Shader: DW8XL depth of field blur leaves sharp pixels out, in %016llx\n",
                 static_cast<unsigned long long>(program.info.pgm_hash));

@@ -16,6 +16,7 @@
 #include "sdl_window.h"
 #include "video_core/amdgpu/sanctuary_msaa.h"
 #include "video_core/amdgpu/sanctuary_msaa_default.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_amd_paths.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
@@ -517,6 +518,12 @@ bool Instance::CreateDevice() {
         (TRACY_GPU_ENABLED || std::getenv("SANCTUARY_FRAME_STATS")) && // PresentTrace
         add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
     has_calibrated_timestamps = calibrated_timestamps;
+    // sanctuary: SANCTUARY_GPU_CHECKPOINTS=1 (vk_checkpoints.h).
+    const bool nv_checkpoints =
+        Checkpoints::Wanted() &&
+        add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    const bool amd_buffer_marker = Checkpoints::Wanted() && !nv_checkpoints &&
+                                   add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -942,6 +949,7 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
+    Checkpoints::Init(*this, nv_checkpoints, amd_buffer_marker);
     return true;
 }
 

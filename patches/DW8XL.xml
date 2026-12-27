@@ -216,4 +216,15 @@
             <Preset Name="Camera Distance - 150%" camera_near="675" camera_far="750"/>
         </Presets>
     </Metadata>
+    <!-- Steady camera (GitHub #51). The same table holds how far the pitch may be off its -14 degrees
+         before the game corrects it: 1 degree (blocking 0.5). Past that, eboot 0x96ed60 turns the camera
+         1/30 of the way back in one frame, which is within the limit again, so it stops. While the camera
+         eases into place after the character stops, this repeats every few frames: jumps of 0.033 degrees
+         for some seconds. With a limit of 0.0001 radians the pitch follows smoothly and rests at 14 degrees. -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Steady Camera" Note="The battle camera no longer shakes for some seconds after the character stops (dw8xl.ini camera_steady, run.py)." Author="DW8XL Port" PatchVer="0.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x00d73a19" Value="17b7d138" Pattern="c7 42 10 dd 35 7a be c7 42 14 35 fa 8e 3c" At="10"/>
+            <Line Type="bytes" Address="0x00d73a58" Value="17b7d138" Pattern="c7 42 2c 00 00 00 00 c7 42 30 35 fa 0e 3c" At="10"/>
+        </PatchList>
+    </Metadata>
 </Patch>

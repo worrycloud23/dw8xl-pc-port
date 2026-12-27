@@ -289,6 +289,13 @@ class FreeValuesTest(unittest.TestCase):
         self.assertEqual(g.camera_distance_names([], {'camera_distance': '100'}), [])
         self.assertEqual(g.camera_distance_names([], {'camera_distance': '125'}), ['Camera Distance - 125%'])
 
+    def test_steady_camera(self):
+        name = g.STEADY_CAMERA_PATCH
+        self.assertIn(name, patches.available_patches(self.XML, '01.00'))
+        self.assertEqual(g.steady_camera_names(['A'], {}), ['A', name])
+        self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '1'}), ['A', name])
+        self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '0'}), ['A'])
+
 
 class WindowSizeTest(unittest.TestCase):
     def test_the_game_knows_the_launcher_sizes(self):

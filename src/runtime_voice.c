@@ -13,6 +13,10 @@
  * Compressed entries (flags 1) can be a single wave bank too (GitHub #50: about 300 of them, short
  * battle sounds): taken when the sizes differ and the bank's header is of the same size and has the
  * same number of sounds in both. SANCTUARY_VOICE_SLOTS=raw: without these.
+ * SANCTUARY_VOICE_SLOTS=test3: the choice of v0.2.7-test3, uncompressed entries of another size only.
+ * run.log describes each compressed bank left to the game in both copies ("Voice bank ...") and
+ * names each sound entry when the game first reads it ("Voice read ..."), which tells where the
+ * voices of a scene are.
  * The story cutscenes are movies with their own sound (/app0/movie/NNN.mp4): a movie of the same
  * name under SANCTUARY_VOICE_DIR/movie is played instead (runtime_voice_movie). */
 #define _GNU_SOURCE
@@ -41,6 +45,10 @@
 #define PACKS 4
 typedef struct { uint64_t offset, size, stored, flags; } Record;
 typedef struct { uint64_t virt, donor, stored; } Segment;
+/* A sound entry at `at` of the BIN the game sees, for the "Voice read" lines. */
+typedef struct { uint64_t at, size; unsigned slot; int source, seen; } Watch;
+enum { WATCH_TAKEN, WATCH_LEFT, WATCH_SAME };
+static const char *const watch_names[]={"from the voice folder","the game's own, another layout","the game's own, equal size"};
 static const char *const pack_names[PACKS]={"LINKDATA","LINKDATA1","LINKDATA2","LINKDATA3"};
 typedef struct {
     int active, donor;
@@ -48,6 +56,8 @@ typedef struct {
     uint64_t index_size, base_size, size;
     Segment *segments;          /* sorted by `virt` */
     unsigned count;
+    Watch *watch;               /* in the order of the slots */
+    unsigned watches;
     char game_index[1024], game_bin[1024];
 } Pack;
 static Pack packs[PACKS];
@@ -111,6 +121,45 @@ static int bank_shape(int fd,const Record *r,uint32_t shape[2]) {
         if (!memcmp(data+i,"PPVA",4)) { memcpy(&shape[1],data+i+20,4); return 1; }
     return 0;
 }
+/* What a compressed entry holds, for run.log: sizes, the bank's header size, number of sounds and
+ * the first ones' sample rate, stored size and format; else its first words. */
+static void describe_bank(int fd,const Record *r,char *out,size_t size) {
+    static unsigned char data[16384];
+    const size_t n=unpack_head(fd,r,data,sizeof(data));
+    int at=snprintf(out,size,"%llu/%llu bytes",(unsigned long long)r->size,(unsigned long long)r->stored);
+    uint32_t w[8]={0};
+    memcpy(w,data,n<sizeof(w) ? n : sizeof(w));
+    if (n<32 || memcmp(data+16,"_HBW",4)) {
+        snprintf(out+at,size-(size_t)at,", no bank (%u read): %08x %08x %08x %08x %08x",(unsigned)n,w[0],w[1],w[2],w[3],w[4]);
+        return;
+    }
+    at+=snprintf(out+at,size-(size_t)at,", header %u, data %u",w[1],w[3]);
+    for (size_t i=16;i+32<=n;i+=4) {
+        if (memcmp(data+i,"PPVA",4)) continue;
+        uint32_t last; memcpy(&last,data+i+20,4);
+        at+=snprintf(out+at,size-(size_t)at,", %llu sounds:",(unsigned long long)last+1);
+        for (uint32_t k=0;k<3 && k<=last && i+32+28*(size_t)(k+1)<=n;++k) {
+            uint32_t v[7]; memcpy(v,data+i+32+28*(size_t)k,sizeof(v));
+            at+=snprintf(out+at,size-(size_t)at," %u Hz %u b type %u",v[1],v[2],v[4]);
+        }
+        return;
+    }
+    snprintf(out+at,size-(size_t)at,", no sound table in the first %u bytes",(unsigned)n);
+}
+/* Whether two entries of equal stored size hold the same bytes, by 16 samples of 4 KiB. */
+static int same_samples(int a,const Record *ra,int b,const Record *rb) {
+    static unsigned char x[4096], y[4096];
+    if (ra->stored!=rb->stored) return 0;
+    const uint64_t n=ra->stored<sizeof(x) ? ra->stored : sizeof(x);
+    for (unsigned i=0;i<16;++i) {
+        const uint64_t at=(ra->stored-n)/15*i;
+        if (!read_at(a,x,n,ra->offset+at) || !read_at(b,y,n,rb->offset+at) || memcmp(x,y,n)) return 0;
+    }
+    return 1;
+}
+static void watch(Pack *pk,uint64_t at,uint64_t size,unsigned slot,int source) {
+    if (pk->watch && pk->watches<MAX_SEGMENTS) pk->watch[pk->watches++]=(Watch){at,size,slot,source,0};
+}
 /* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
 static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *bytes_out,unsigned *skipped_out) {
     Pack *pk=&packs[p];
@@ -134,13 +183,24 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
         return 0;
     }
     uint64_t end=align((uint64_t)base_size), bytes=0;
-    unsigned count=0, skipped=0, banks=0, other=0;
+    unsigned count=0, skipped=0, banks=0, other=0, equal=0, equal_same=0;
+    pk->watch=calloc(MAX_SEGMENTS,sizeof(Watch));
+    pk->watches=0;
     for (unsigned i=0;i<ours_size/RECORD && count<MAX_SEGMENTS;++i) {
         Record a=record(ours,i), b=record(theirs,i);
         if (packed && a.flags==1 && b.flags==1 && a.size && b.size && a.size!=b.size) {
             uint32_t mine[2], voices[2];
             if (!bank_shape(donor,&b,voices)) continue;
-            if (!bank_shape(own,&a,mine) || mine[0]!=voices[0] || mine[1]!=voices[1]) { ++other; continue; }
+            if (!bank_shape(own,&a,mine) || mine[0]!=voices[0] || mine[1]!=voices[1]) {
+                char ours_text[240], theirs_text[240];
+                describe_bank(own,&a,ours_text,sizeof(ours_text));
+                describe_bank(donor,&b,theirs_text,sizeof(theirs_text));
+                printf("Voice bank %s %u: game %s | voices %s\n",pack_names[p],i,ours_text,theirs_text);
+                watch(pk,a.offset,a.stored,i,WATCH_LEFT);
+                ++other;
+                continue;
+            }
+            watch(pk,end,b.stored,i,WATCH_TAKEN);
             segments[count++]=(Segment){end,b.offset,b.stored};
             b.offset=end;
             memcpy(ours+(size_t)i*RECORD,&b,RECORD);
@@ -149,11 +209,15 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
             continue;
         }
         if (!a.size || !b.size || a.flags || b.flags || a.stored!=a.size || b.stored!=b.size || b.size<4) continue;
-        if (a.size==b.size && !all) continue;
         if (!has_sound(donor,b.offset,b.size) || !has_sound(own,a.offset,a.size)) continue;
+        if (a.size==b.size) {
+            ++equal; equal_same+=(unsigned)same_samples(own,&a,donor,&b);
+            if (!all) { watch(pk,a.offset,a.stored,i,WATCH_SAME); continue; }
+        }
         uint32_t entries_a, entries_b;
         if (!read_at(own,&entries_a,4,a.offset) || !read_at(donor,&entries_b,4,b.offset)) continue;
-        if (entries_a!=entries_b) { ++skipped; continue; }
+        if (entries_a!=entries_b) { ++skipped; watch(pk,a.offset,a.stored,i,WATCH_LEFT); continue; }
+        watch(pk,end,b.stored,i,WATCH_TAKEN);
         segments[count++]=(Segment){end,b.offset,b.stored};
         b.offset=end;
         memcpy(ours+(size_t)i*RECORD,&b,RECORD);
@@ -164,7 +228,9 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
     free(theirs);
     *skipped_out+=skipped;
     if (other) printf("Voice: %s: %u compressed banks left to the game (another layout)\n",pack_names[p],other);
-    if (!count) { free(ours); free(segments); close(donor); return 0; }
+    if (equal) printf("Voice: %s: %u uncompressed entries of equal size, %u of them with the same sound in both\n",
+                      pack_names[p],equal,equal_same);
+    if (!count) { free(ours); free(segments); free(pk->watch); pk->watch=NULL; pk->watches=0; close(donor); return 0; }
     pk->index=ours; pk->index_size=ours_size;
     pk->base_size=(uint64_t)base_size;
     pk->segments=segments; pk->count=count;
@@ -181,8 +247,10 @@ static void init(void) {
     const char *dir=getenv("SANCTUARY_VOICE_DIR");
     if (!dir || !*dir) return;
     const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
-    const int all=!(slots && !strcmp(slots,"differ"));
-    const int packed=!(slots && !strcmp(slots,"raw"));
+    const int test3=slots && !strcmp(slots,"test3");
+    const int all=!(slots && !strcmp(slots,"differ")) && !test3;
+    const int packed=!(slots && !strcmp(slots,"raw")) && !test3;
+    if (slots && *slots) printf("Voice: SANCTUARY_VOICE_SLOTS=%s\n",slots);
     uint64_t bytes=0;
     unsigned skipped=0, used=0, entries=0;
     for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
@@ -233,12 +301,22 @@ static unsigned segment_at(const Pack *pk,uint64_t at) {
     }
     return lo;
 }
+/* One line in run.log for each sound entry the game reads, the first time. */
+static void note_read(Pack *pk,uint64_t offset,uint64_t size) {
+    for (unsigned i=0;i<pk->watches;++i) {
+        Watch *w=&pk->watch[i];
+        if (offset>=w->at+w->size || offset+size<=w->at || __atomic_load_n(&w->seen,__ATOMIC_RELAXED)) continue;
+        if (!__atomic_exchange_n(&w->seen,1,__ATOMIC_RELAXED))
+            printf("Voice read %s %u: %s\n",pack_names[pk-packs],w->slot,watch_names[w->source]);
+    }
+}
 int64_t runtime_voice_pread(int kind,int host,void *buffer,uint64_t size,uint64_t offset) {
-    const Pack *pk=&packs[(kind-1)/2];
+    Pack *pk=&packs[(kind-1)/2];
     uint64_t total=runtime_voice_size(kind);
     if (offset>=total) return 0;
     if (size>total-offset) size=total-offset;
     if (is_index(kind)) { memcpy(buffer,pk->index+offset,size); return (int64_t)size; }
+    note_read(pk,offset,size);
     unsigned char *out=buffer;
     uint64_t done=0;
     while (done<size) {

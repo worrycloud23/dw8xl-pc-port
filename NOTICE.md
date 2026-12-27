@@ -12,6 +12,11 @@ The GPU core in `gpu/shadps4` is from **shadPS4** (<https://github.com/shadps4-e
 `b4e7ae776071ceb1dd35004577a8719481e1d258`, GPL-2.0-or-later); see `gpu/VENDOR.txt` for the vendored
 directories and backported commits. Local changes in that tree are marked with `sanctuary:` comments.
 
+`gpu/shadps4/video_core/renderer_vulkan/vk_checkpoints.{h,cpp}` (GPU crash details) is adapted from
+**bloodborne_pc** / bbport (<https://github.com/Supermedo/bloodborne_pc>, commit `17b8264`,
+Copyright 2026 bbport contributors, GPL-2.0-or-later). The merging of pending image barriers in
+`vk_runtime.cpp` is from shadPS4 pull request #5652.
+
 This program is distributed WITHOUT ANY WARRANTY; see `LICENSE` (GNU GPL v2).
 It contains no game data. Dynasty Warriors and Xtreme Legends are trademarks of KOEI TECMO GAMES;
 PlayStation and PS4 are trademarks of Sony Interactive Entertainment. This project is not affiliated

@@ -33,6 +33,8 @@ void ApplyBandExtension(Block* block)
 static void ApplyBandExtensionChannel(Channel* channel)
 {
 	const int groupAUnit = channel->Block->QuantizationUnitCount;
+	// DW8XL PC Port: a damaged stream can hold a unit count without a BexGroupInfo entry
+	if (groupAUnit < 13 || groupAUnit > 20) return;
 	int* scaleFactors = channel->ScaleFactors;
 	double* spectra = channel->Spectra;
 	double scales[6];

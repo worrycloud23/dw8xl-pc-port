@@ -248,7 +248,11 @@ static At9Status ReadExtensionParams(Block* block, BitReaderCxt* br)
 	int bexBand = 0;
 	if (block->BandExtensionEnabled)
 	{
-		bexBand = BexGroupInfo[block->QuantizationUnitCount - 13].BandCount;
+		// DW8XL PC Port: a damaged stream can hold a unit count without an entry
+		if (block->QuantizationUnitCount >= 13 && block->QuantizationUnitCount <= 20)
+		{
+			bexBand = BexGroupInfo[block->QuantizationUnitCount - 13].BandCount;
+		}
 		if (block->BlockType == Stereo)
 		{
 			BexReadHeader(&block->Channels[1], br, bexBand);

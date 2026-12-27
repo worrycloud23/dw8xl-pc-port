@@ -39,6 +39,8 @@ MIN_ASPECT, MAX_ASPECT = 1.0, 4.0
 CAMERA_DISTANCE_PATCH = 'Camera Distance'
 CAMERA_DISTANCE_RANGE = (50, 300)
 GAME_CAMERA_DISTANCE = (450.0, 500.0)
+# dw8xl.ini camera_steady (default 1): the battle camera settles without shaking (GitHub #51).
+STEADY_CAMERA_PATCH = 'Steady Camera'
 
 # Parameterised patches (patches/DW8XL.xml, Params=): one patch per setting whose values come from the
 # choice. Their Presets carry the names the lists here use ("Resolution Patch - 1440p"); with_values
@@ -264,6 +266,13 @@ def camera_distance_names(names, ini):
     names = [n for n in names if not n.startswith(CAMERA_DISTANCE_PATCH)]
     percent = camera_distance(ini)
     return names if percent == 100 else names + [f'{CAMERA_DISTANCE_PATCH} - {percent}%']
+
+
+
+def steady_camera_names(names, ini):
+    """The patch list with the Steady Camera patch, unless dw8xl.ini has camera_steady=0."""
+    names = [n for n in names if n != STEADY_CAMERA_PATCH]
+    return names if ini.get('camera_steady', '1').strip() == '0' else names + [STEADY_CAMERA_PATCH]
 
 
 VALUE_FORMULAS = ((f'{RESOLUTION_PREFIX} - ', RESOLUTION_PATCH, lambda name: resolution_values(name.split(' - ', 1)[1])),

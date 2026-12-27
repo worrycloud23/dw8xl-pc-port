@@ -11,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "sanctuary_overlay.h"
@@ -601,6 +602,7 @@ Frame* Presenter::PrepareLastFrame() {
         if (result == vk::Result::eTimeout) {
             continue;
         }
+        Checkpoints::Check(result, "wait for a frame");
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
     }
@@ -1219,7 +1221,8 @@ std::chrono::steady_clock::time_point Presenter::NextGeneratedSlot(const Frame& 
         .pValues = &frame.ready_tick,
     };
     if (device.waitSemaphores(wait, 0) != vk::Result::eSuccess) {
-        (void)device.waitSemaphores(wait, std::numeric_limits<u64>::max());
+        Checkpoints::Check(device.waitSemaphores(wait, std::numeric_limits<u64>::max()),
+                           "wait for a generated frame");
         ready = Clock::now();
     }
     const double ms = Ms(ready - last_ready).count();
@@ -1578,6 +1581,7 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
+        Checkpoints::Check(result, "wait for a frame");
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
         // Retry if the waiting times out

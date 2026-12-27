@@ -4,6 +4,8 @@
 
 int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned)
 {
+	// DW8XL PC Port: a damaged stream can select a codebook that does not exist
+	if (!huff->Lookup) return 0;
 	const int code = PeekInt(br, huff->MaxBitSize);
 	const unsigned char value = huff->Lookup[code];
 	const int bits = huff->Bits[value];

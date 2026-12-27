@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -62,7 +63,15 @@ void Semaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
+    for (;;) {
+        const vk::Result result = instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT);
+        if (result == vk::Result::eSuccess) {
+            break;
+        }
+        // sanctuary: a lost device never signals: this loop spun forever (a frozen game without
+        // an error) instead of ending with a message.
+        Checkpoints::Check(result, "wait for the GPU");
+        ASSERT_MSG(result != vk::Result::eErrorDeviceLost, "Device lost during a wait");
     }
     Refresh();
 }

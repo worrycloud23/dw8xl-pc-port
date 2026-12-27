@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <boost/container/small_vector.hpp>
 #include "sanctuary_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -203,7 +204,26 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     if (scene_targets) scene_targets->NativeAccess(*image, contents_may_change ? dst_access : vk::AccessFlags2{});
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
-    return image_barriers.size() != prev_num_barriers;
+    const bool transitioned = image_barriers.size() != prev_num_barriers;
+    // sanctuary: from shadPS4 PR #5652. The barriers of one vkCmdPipelineBarrier2 have no order
+    // among themselves, so a second transition of the same subresources joins the pending one.
+    for (size_t index = prev_num_barriers; index < image_barriers.size();) {
+        const vk::ImageMemoryBarrier2 next = image_barriers[index];
+        const auto end = image_barriers.begin() + index;
+        const auto pending = std::find_if(image_barriers.begin(), end, [&](const auto& barrier) {
+            return barrier.image == next.image &&
+                   barrier.subresourceRange == next.subresourceRange;
+        });
+        if (pending == end) {
+            ++index;
+            continue;
+        }
+        pending->newLayout = next.newLayout;
+        pending->dstStageMask |= next.dstStageMask;
+        pending->dstAccessMask |= next.dstAccessMask;
+        image_barriers.erase(end);
+    }
+    return transitioned;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,

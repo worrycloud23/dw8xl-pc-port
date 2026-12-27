@@ -14,6 +14,7 @@
 #include <functional>
 
 #include "sanctuary_copy.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_cpu_profile.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "sanctuary_toggles.h"
@@ -608,6 +609,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         : target == Target::Present      ? instance.GetPresentQueue()
                                          : instance.GetGraphicsQueue();
     auto submit_result = queue.submit(submit_info, info.fence);
+    Checkpoints::Check(submit_result, "submit");
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     step(); // 6: vkQueueSubmit
 

@@ -13,6 +13,7 @@
 #include "sanctuary_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -174,6 +175,7 @@ bool Swapchain::AcquireNextImage() {
     last_acquire.called = std::chrono::steady_clock::now();
     if (fence && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
         const auto wait_result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
+        Checkpoints::Check(wait_result, "wait for a window image");
         if (wait_result != vk::Result::eSuccess) {
             LOG_WARNING(Render_Vulkan, "Failed to wait for an acquired swapchain image: {}",
                         vk::to_string(wait_result));
@@ -191,6 +193,7 @@ bool Swapchain::AcquireNextImage() {
         needs_recreation = true;
         break;
     default:
+        Checkpoints::Check(result, "window image");
         LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
                      vk::to_string(result));
         UNREACHABLE();
@@ -215,6 +218,7 @@ bool Swapchain::Present() {
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
+        Checkpoints::Check(result, "present");
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
     }

@@ -11,11 +11,13 @@
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "video_core/renderer_vulkan/vk_amd_paths.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "sanctuary_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_lighting_test.h"
 #include "video_core/renderer_vulkan/vk_pass_census.h"
 #include "common/debug.h"
+#include "common/scope_exit.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -484,6 +486,33 @@ bool Rasterizer::Dw8ShadowSkip() const {
     }
     const auto& db = regs.depth_buffer;
     return db.DepthValid() && db.Pitch() == 2048 && db.Height() >= 4096;
+}
+
+// sanctuary (GitHub #51): SANCTUARY_CAMERA_LOG=<file> writes the camera the game gives its sun light
+// pass (ps 19e86724f4b34677: right/up/back axes and the position, floats 84..98), one line per
+// frame with the flip number and the time, to tell a moving game camera from uneven frames.
+static const char* const camera_log_path = std::getenv("SANCTUARY_CAMERA_LOG");
+
+static void LogDw8Camera(const float* data) {
+    static std::FILE* const file = std::fopen(camera_log_path, "w");
+    static u64 last_flip = ~u64(0);
+    const u64 flip = FrameCapture::Flips();
+    if (!file || flip == last_flip) {
+        return;
+    }
+    last_flip = flip;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+    std::fprintf(file, "%llu,%.3f", static_cast<unsigned long long>(flip), ms);
+    for (int i = 84; i < 99; ++i) {
+        std::fprintf(file, ",%.9g", data[i]);
+    }
+    std::fputc('\n', file);
+    static u32 lines = 0;
+    if (++lines % 60 == 0) {
+        std::fflush(file);
+    }
 }
 
 bool Rasterizer::Dw8Jittered(const GraphicsPipeline* pipeline) {
@@ -1896,6 +1925,13 @@ void Rasterizer::MaybeStartPost() {
     }
 }
 
+/// sanctuary: a GPU checkpoint for a draw (vk_checkpoints.h); 0 when they are off.
+static u32 NoteDraw(const char* what, const GraphicsPipeline* pipeline, u64 count) {
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    return Checkpoints::Note(what, pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                             ps ? ps->pgm_hash : 0, count);
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
@@ -2181,7 +2217,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
+    const u32 checkpoint = NoteDraw("draw", pipeline, num_indices);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        Checkpoints::Start(cmdbuf, checkpoint);
+        SCOPE_EXIT {
+            Checkpoints::Finish(cmdbuf, checkpoint);
+        };
         const auto draw = [&] {
             if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
@@ -2477,7 +2518,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
+    const u32 checkpoint = NoteDraw("indirect draw", pipeline, max_count);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        Checkpoints::Start(cmdbuf, checkpoint);
+        SCOPE_EXIT {
+            Checkpoints::Finish(cmdbuf, checkpoint);
+        };
         for (const vk::Pipeline bound : {handle, square}) {
             if (!bound) {
                 break;
@@ -2570,12 +2616,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
+    const u32 checkpoint =
+        Checkpoints::Note("dispatch", cs.pgm_hash, 0, u64(dim_x) * dim_y * dim_z);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        Checkpoints::Start(cmdbuf, checkpoint);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
+        Checkpoints::Finish(cmdbuf, checkpoint);
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
@@ -2697,12 +2747,16 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
+    const u32 checkpoint = Checkpoints::Note(
+        "indirect dispatch", pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0, 0);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        Checkpoints::Start(cmdbuf, checkpoint);
         cmdbuf.dispatchIndirect(args, args_offset);
+        Checkpoints::Finish(cmdbuf, checkpoint);
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
@@ -3511,6 +3565,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 FrameCapture::Buffer(stage.pgm_hash, buffer_index, ring->address,
                                      constant_ring->Data(ring->offset), ring->size);
             }
+            if (camera_log_path && stage.pgm_hash == 0x19e86724f4b34677ULL && ring->size == 448) {
+                LogDw8Camera(reinterpret_cast<const float*>(constant_ring->Data(ring->offset)));
+            }
             if (!desc.IsSpecial()) {
                 // Diablo III: the per-draw block with the object-to-clip matrix.
                 if (ring->size == CameraMotion::ObjectBlockSize &&
@@ -3601,6 +3658,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else {
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
+            if (camera_log_path && stage.pgm_hash == 0x19e86724f4b34677ULL &&
+                vsharp.GetSize() == 448 && memory->IsValidGpuMapping(vsharp.base_address, 448)) {
+                LogDw8Camera(reinterpret_cast<const float*>(vsharp.base_address));
+            }
             if (vsharp.GetSize() == CameraMotion::ObjectBlockSize &&
                 stage.sw_stage == Shader::SwStage::Vertex && camera_motion->Enabled() &&
                 memory->IsValidGpuMapping(vsharp.base_address, CameraMotion::ObjectBlockSize)) {

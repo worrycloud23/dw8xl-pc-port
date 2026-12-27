@@ -82,9 +82,10 @@ struct Profile {
     bool dw8_ao_edge{true};
     /// sanctuary (GitHub #46): DW8XL's depth of field keeps sharp characters out of the blurred
     /// background (no glow around them). SANCTUARY_DOF_HALO=1 restores the game's behaviour (0 here).
-    /// The value is the version of the change: 2 limits the blur amount to 1, 3 also the highlights.
+    /// The value is the version of the change: 2 limits the blur amount to 1, 3 also the highlights,
+    /// 4 counts no amount for the samples whose colour the game leaves out.
     /// Part of the profile: a change rebuilds the cache.
-    u8 dw8_dof_no_halo{3};
+    u8 dw8_dof_no_halo{4};
 
     bool operator==(const Profile&) const = default;
 };

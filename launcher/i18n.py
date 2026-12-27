@@ -338,6 +338,10 @@ EN = {
     '每 10 秒把帧率、帧时间和 GPU 耗时写入日志': 'Write FPS, frame times and GPU times to the log every 10 seconds',
     '诊断模式': 'Diagnostics',
     'F11 抓帧（很慢）': 'F11 frame capture (very slow)',
+    '显卡崩溃定位': 'GPU crash details',
+    '记录显卡崩溃位置': 'Log what the GPU was doing',
+    '显卡驱动出错（device lost）时，在日志里写明显卡当时在画什么；会降低一点帧率，只在排查崩溃时打开':
+        'After a GPU driver error (device lost), the log names what the GPU was drawing; costs a little frame rate, for tracking down crashes only',
     'F11 抓帧到 UserData\\user\\captures，并转储渲染目标（很慢）':
         'F11 captures a frame to UserData\\user\\captures and dumps render targets (very slow)',
     '共享内存': 'Shared memory',

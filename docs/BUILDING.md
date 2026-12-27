@@ -59,6 +59,7 @@ python tools/make_release.py --out dist/DW8XL --no-runtime   # 不含运行时�
 | --- | --- |
 | 性能统计 | 每 10 秒向 `run.log` 输出帧率、帧时间分布、GPU 各 pass 耗时（`SANCTUARY_FRAME_STATS`、`SANCTUARY_PERF_DIAG`、`SANCTUARY_GPU_PROFILE`） |
 | 诊断模式 | F11 抓帧（`user/captures`）、各 pass 渲染目标转储（`SANCTUARY_DIAG_IMAGES`，很慢） |
+| 显卡崩溃定位 | device lost 后在 `run.log` 写出显卡最后开始、完成的绘制和着色器哈希（`SANCTUARY_GPU_CHECKPOINTS=1`；`=2` 另外每 600 帧输出一次，用于检查） |
 
 其他：
 

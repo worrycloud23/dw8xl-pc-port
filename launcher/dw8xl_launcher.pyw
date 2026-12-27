@@ -75,7 +75,7 @@ SOURCE_ZIP = APP / 'Source' / 'dw8xl-source.zip'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'voice_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
-            'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'shared_memory': True,
+            'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'gpu_checkpoints': False, 'shared_memory': True,
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
                 'rcas_strength': '75', 'show_fps': '0', 'vibration': '100', 'pad_speaker': '0', 'mouse_lock': '0',
@@ -525,6 +525,7 @@ class Launcher(tk.Tk):
             'perf_stats': tk.BooleanVar(value=bool(self.cfg['perf_stats'])),
             'shared_memory': tk.BooleanVar(value=bool(self.cfg['shared_memory'])),
             'diagnostics': tk.BooleanVar(value=bool(self.cfg['diagnostics'])),
+            'gpu_checkpoints': tk.BooleanVar(value=bool(self.cfg.get('gpu_checkpoints'))),
             'mirror': tk.StringVar(value=dict(MIRRORS).get(self.cfg['mirror'], MIRRORS[0][1])),
             'dlss_mirror': tk.StringVar(value=dict(dlss_setup.MIRROR_NAMES).get(self.cfg['dlss_mirror'],
                                                                             dlss_setup.MIRROR_NAMES[1][1])),
@@ -1057,18 +1058,21 @@ class Launcher(tk.Tk):
         shared = ttk.Checkbutton(page, variable=self.v['shared_memory'], text=tr('CPU 与 GPU 共用（实验性）'))
         self.tip(shared, tr('CPU 与 GPU 共用特效粒子内存（实验性；解决火计等特效掉帧，画面异常时可关闭）'))
         self.row(page, 2, tr('共享内存'), shared)
+        crash = ttk.Checkbutton(page, variable=self.v['gpu_checkpoints'], text=tr('记录显卡崩溃位置'))
+        self.tip(crash, tr('显卡驱动出错（device lost）时，在日志里写明显卡当时在画什么；会降低一点帧率，只在排查崩溃时打开'))
+        self.row(page, 3, tr('显卡崩溃定位'), crash)
         links = ttk.Frame(page)
-        links.grid(row=3, column=0, columnspan=2, sticky='w', pady=(10, 0))
+        links.grid(row=4, column=0, columnspan=2, sticky='w', pady=(10, 0))
         ttk.Button(links, text=tr('打开数据文件夹'), command=lambda: open_path(DATA)).pack(side='left')
         ttk.Button(links, text=tr('清除着色器缓存'), command=self.clear_shader_cache).pack(side='left', padx=6)
         ttk.Button(links, text=tr('导入 shadPS4 存档…'), command=self.import_shadps4_saves).pack(side='left')
         files = ttk.Frame(page)
-        files.grid(row=4, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        files.grid(row=5, column=0, columnspan=2, sticky='w', pady=(6, 0))
         for name in ('LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md'):
             path = next((p for p in (APP / name, RUNTIME / name) if p.is_file()), None)
             if path:
                 ttk.Button(files, text=name, command=lambda p=path: open_path(p)).pack(side='left', padx=2)
-        self.note(page, 5, tr('{title}：非官方的 PS4 版《真三国无双7 猛将传》PC 运行时，GNU GPL v2。'
+        self.note(page, 6, tr('{title}：非官方的 PS4 版《真三国无双7 猛将传》PC 运行时，GNU GPL v2。'
                               '不包含任何游戏文件。基于 SanctuaryPort 与 shadPS4（见 NOTICE.md）。').format(title=TITLE))
 
     # ---------------------------------------------------------------- helpers
@@ -1528,6 +1532,7 @@ class Launcher(tk.Tk):
                         use_update=self.v['use_update'].get(), gamma=round(self.v['gamma'].get(), 2),
                         vsync=self.v['vsync'].get(), keys={b: v.get() for b, v in self.key_vars.items()},
                         pad=pad, perf_stats=self.v['perf_stats'].get(), diagnostics=self.v['diagnostics'].get(),
+                        gpu_checkpoints=self.v['gpu_checkpoints'].get(),
                         shared_memory=self.v['shared_memory'].get(),
                         mirror={n: c for c, n in MIRRORS}[self.v['mirror'].get()],
                         dlss_mirror={n: c for c, n in dlss_setup.MIRROR_NAMES}.get(self.v['dlss_mirror'].get(), 'ghfast'),
@@ -1593,6 +1598,8 @@ class Launcher(tk.Tk):
         env['SANCTUARY_SHARED_BUFFERS'] = '1' if self.cfg.get('shared_memory', True) else '0'
         if self.cfg['perf_stats']:
             env.update(SANCTUARY_FRAME_STATS='1', SANCTUARY_PERF_DIAG='1', SANCTUARY_GPU_PROFILE='1')
+        if self.cfg.get('gpu_checkpoints'):
+            env['SANCTUARY_GPU_CHECKPOINTS'] = '1'
         if self.cfg['diagnostics']:
             env.update(SANCTUARY_FRAME_CAPTURE_KEY='1', SANCTUARY_CAPTURE_BYTES='1024',
                        SANCTUARY_CAPTURE_DISPLAY_PASSES='4', SANCTUARY_CAPTURE_BY_FLIP='1', SANCTUARY_DIAG_IMAGES='1',
