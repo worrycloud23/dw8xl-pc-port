@@ -236,6 +236,10 @@ EN = {
     '画面比例': 'Aspect ratio',
     '渲染分辨率': 'Render resolution',
     '镜头距离': 'Camera distance',
+    '士兵细节距离': 'Soldier detail distance',
+    '小兵离镜头多远时还显示完整模型（带护甲和头盔）；更远的换成游戏自带的简化模型。调大后人多的战斗更吃 CPU 和显卡。':
+        'How far from the camera common soldiers keep their full model (with armour and helmet); farther ones use '
+        "the game's own simple model. Larger values cost more CPU and GPU time in crowded battles.",
     '景深': 'Depth of field',
     '远景 / 近景模糊': 'Distance / near blur',
     '战斗中远处背景（和贴近镜头的物体）的模糊。强度 0–100：100 为游戏原样，'

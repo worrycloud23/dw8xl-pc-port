@@ -667,13 +667,17 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     spec.Deserialize(ar);
     info.Deserialize(ar);
 
-    // Motion vertex shaders embed session-local buffer device addresses. They must be
-    // recompiled for the current allocation, never loaded from a previous process.
-    if (info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors) {
+    // Motion vertex shaders need this session's buffers (CompileSPV fills in the addresses).
+    // Without them object motion is off and nothing uses these shaders.
+    if (info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors &&
+        Shader::MotionVectors::positions_address == 0) {
         return false;
     }
 
-    fetch_shader_data = spec.fetch_shader_data;
+    // Only the vertex stage has one: a geometry stage, read after it, must not clear it.
+    if (spec.fetch_shader_data) {
+        fetch_shader_data = spec.fetch_shader_data;
+    }
     return true;
 }
 
@@ -698,7 +702,15 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
     return true;
 }
 
+void PipelineCache::ClearLoadedStages() {
+    sel.infos.fill(nullptr);
+    sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
+}
+
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+    // An entry that failed after some of its stages must not lend them to this one.
+    ClearLoadedStages();
     compute_key.Deserialize(ar);
 
     ComputePipeline::SerializationSupport sdata{};
@@ -780,6 +792,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 }
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+    ClearLoadedStages(); // see LoadComputePipeline
     sel.graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};
@@ -1399,7 +1412,9 @@ void PipelineCache::PumpWarmUp() {
                 usable = stage.info != nullptr;
                 infos[i] = stage.info;
                 modules[i] = stage.result;
-                fetch = stage.fetch; // the blocking load keeps the last stage's too
+                if (stage.fetch) {
+                    fetch = stage.fetch; // the vertex stage's
+                }
             }
         }
         if (!usable ||

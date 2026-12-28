@@ -18,6 +18,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/shared_check.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -81,6 +82,14 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         }
         std::printf("GPU: shared buffers on\n");
         return true;
+    }();
+    shared_copies = [] {
+        const char* v = std::getenv("SANCTUARY_SHARED_COPY");
+        const bool on = !v || v[0] != '0';
+        if (!on) {
+            std::printf("GPU: shared memory read in place (SANCTUARY_SHARED_COPY=0)\n");
+        }
+        return on;
     }();
     while (arena_page_bits > MIN_ARENA_PAGE_BITS &&
            (u64{2} << arena_page_bits) > instance.GetMaxBufferSize()) {
@@ -631,6 +640,32 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     texture_cache.ResolveReadbacks(device_addr, size, true, ReadbackSource::BufferObtain);
     if (has_shared.load(std::memory_order_relaxed)) {
         if (const auto shared = SharedBinding(device_addr, size)) {
+            const u64 tick = scheduler.CurrentTick();
+            const bool gpu_pending = SharedWritePending(device_addr, size);
+            // The game's fences are written before the GPU runs the work, so the game may refill
+            // this memory while the GPU still has to read it (4.5% of the reads in a fire battle).
+            // What only the CPU wrote is copied now, as for memory that is not shared.
+            const bool copied = !is_written && !gpu_pending && TakeSharedCopy(size, tick);
+            if (SharedCheck::Enabled()) [[unlikely]] {
+                if (!shared_check) {
+                    shared_check = std::make_unique<SharedCheck>(scheduler);
+                }
+                shared_check->Note(device_addr, memory->BackingPointer(device_addr, size), size,
+                                   is_written ? SharedCheck::Use::Written
+                                   : copied   ? SharedCheck::Use::Copied
+                                              : SharedCheck::Use::Read,
+                                   gpu_pending);
+            }
+            if (copied) {
+                // Any use, texture uploads included (16-byte blocks).
+                return StreamGuestData(device_addr, size,
+                                       std::max<u64>({instance.UniformMinAlignment(),
+                                                      instance.StorageMinAlignment(), 64}));
+            }
+            if (is_written) {
+                shared_writes.Note(device_addr, size, tick,
+                                   scheduler.GetWorkSemaphore()->KnownGpuTick());
+            }
             return *shared;
         }
     }
@@ -646,26 +681,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             ++region.stream_count;
             region.stream_bytes += size;
         }
-        // sanctuary: the guest data is copied on a copy thread, started now; submission and
-        // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
-            !SanctuaryToggle::Disabled(SanctuaryToggle::DeferredStreamCopies)) {
-            if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
-                SmallGuestCopy({
-                    .run = &RunGuestCopy,
-                    .context = this,
-                    .source = device_addr,
-                    .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *offset),
-                    .size = size,
-                    .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
-                });
-                return {&stream_buffer, *offset};
-            }
-        }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return StreamGuestData(device_addr, size, instance.UniformMinAlignment());
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
@@ -692,11 +708,60 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     return {arena, arena->Offset(device_addr)};
 }
 
+std::pair<const Buffer*, u64> BufferCache::StreamGuestData(VAddr device_addr, u32 size,
+                                                           u64 alignment) {
+    // sanctuary: the guest data is copied on a copy thread, started now; submission and
+    // guest-visible fences wait for it (Scheduler::WaitHostCopies).
+    if (!stream_buffer.mapped_data.empty() &&
+        !SanctuaryToggle::Disabled(SanctuaryToggle::DeferredStreamCopies)) {
+        if (const auto offset = stream_buffer.Reserve(size, alignment)) {
+            SmallGuestCopy({
+                .run = &RunGuestCopy,
+                .context = this,
+                .source = device_addr,
+                .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *offset),
+                .size = size,
+                .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
+            });
+            return {&stream_buffer, *offset};
+        }
+    }
+    const auto [data, offset] = stream_buffer.Map(size, alignment);
+    memory->CopySparseMemory(device_addr, data, size);
+    stream_buffer.Commit();
+    return {&stream_buffer, offset};
+}
+
+bool BufferCache::TakeSharedCopy(u64 size, u64 tick) {
+    // The limits keep the copies far below the stream buffer's 128 MB, whatever a game binds;
+    // past them the GPU reads the shared memory itself.
+    static constexpr u64 MaxSize = 256_KB;
+    static constexpr u64 MaxPerSubmission = 8_MB;
+    if (!shared_copies || size > MaxSize) {
+        return false;
+    }
+    if (tick != shared_copy_tick) {
+        shared_copy_tick = tick;
+        shared_copy_bytes = 0;
+    }
+    if (shared_copy_bytes + size > MaxPerSubmission) {
+        return false;
+    }
+    shared_copy_bytes += size;
+    return true;
+}
+
+bool BufferCache::SharedWritePending(VAddr device_addr, u64 size) {
+    return has_shared.load(std::memory_order_relaxed) &&
+           shared_writes.Pending(device_addr, size, scheduler.GetWorkSemaphore()->KnownGpuTick());
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
     texture_cache.ResolveReadbacks(device_addr, size, true, ReadbackSource::BufferForImage);
     // Shared memory may still be written by GPU work not yet run: copied on the GPU, in order.
-    if (IsRegionGpuModified(device_addr, size) ||
-        (has_shared.load(std::memory_order_relaxed) && OverlapsShared(device_addr, size))) {
+    if (IsRegionGpuModified(device_addr, size) || SharedWritePending(device_addr, size) ||
+        (!shared_copies && has_shared.load(std::memory_order_relaxed) &&
+         OverlapsShared(device_addr, size))) {
         return ObtainBuffer(device_addr, size, false);
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,

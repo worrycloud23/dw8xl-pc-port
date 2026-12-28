@@ -296,6 +296,15 @@ class FreeValuesTest(unittest.TestCase):
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '1'}), ['A', name])
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '0'}), ['A'])
 
+    def test_soldier_detail(self):
+        available = patches.available_patches(self.XML, '01.00')
+        for percent in g.SOLDIER_DETAILS:
+            name = f'Soldier Detail - {percent}%'
+            self.assertIn(name, available)
+            self.assertEqual(g.soldier_detail_names(['A', name], {'soldier_detail': percent}), ['A', name])
+        for ini in ({}, {'soldier_detail': '100'}, {'soldier_detail': '400'}, {'soldier_detail': 'x'}):
+            self.assertEqual(g.soldier_detail_names(['A', 'Soldier Detail - 150%'], ini), ['A'])
+
 
 class WindowSizeTest(unittest.TestCase):
     def test_the_game_knows_the_launcher_sizes(self):

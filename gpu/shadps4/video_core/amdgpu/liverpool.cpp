@@ -400,19 +400,30 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
                 (header->type3.count.Value() - 2) * sizeof(u32));
 }
 
-void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
-    const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
-    // Copies deferred to the recording thread precede writes the guest sees.
-    rasterizer.WaitHostCopies();
-    rasterizer.WaitDeferredSignals();
-    rasterizer.ProcessDownloadImages();
-    event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
+void SignalEos(const PM4CmdEventWriteEos& eos) {
+    eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
         auto* memory = Core::Memory::Instance();
         SanctuaryWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, SanctuaryWriteLog::Fence);
         if (!memory->TryWriteBacking(address, &value, num_bytes)) {
             memcpy(address, &value, num_bytes);
         }
     });
+}
+
+void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    const auto event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
+    if (event_eos.command == PM4CmdEventWriteEos::Command::SignalFence &&
+        Vulkan::DrawPipe::OnStageB() && !SanctuaryToggle::Disabled(SanctuaryToggle::RecorderFences)) {
+        // As for end-of-pipe fences: the Vulkan recording thread writes it after the copies.
+        rasterizer.ProcessDownloadImages();
+        rasterizer.SignalAfterHostCopies([event_eos] { SignalEos(event_eos); });
+        return;
+    }
+    // Copies deferred to the recording thread precede writes the guest sees.
+    rasterizer.WaitHostCopies();
+    rasterizer.WaitDeferredSignals();
+    rasterizer.ProcessDownloadImages();
+    SignalEos(event_eos);
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
         rasterizer.Finish();

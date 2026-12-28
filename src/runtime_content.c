@@ -1,7 +1,10 @@
 /* Offline AppContent provider for the configured base-game profile.
- * No package/DLC mounting, downloads, entitlement or license emulation. */
+ * Add-ons are unpacked folders the player chose, mounted read-only; no packages, downloads or
+ * license emulation. */
 #include <dirent.h>
 #include "runtime.h"
+#include <pthread.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +66,7 @@ static ABI int32_t content_init(const unsigned char *init,unsigned char *boot) {
     /* Only the reserved-zero init profile is implemented. */
     for (unsigned i=0;i<32;++i) if (init[i]) return PARAMETER;
     memset(boot,0,40); initialized=1;
-    puts("Runtime: AppContent initialized; offline base-game profile, no mounted add-ons");
+    puts("Runtime: AppContent initialized; offline base-game profile");
     return 0;
 }
 static void require_initialized(void) {
@@ -80,8 +83,10 @@ static ABI int32_t param_int(uint32_t id,int32_t *out) {
 /* Add-ons: SANCTUARY_ADDCONT_DIR holds one folder per entitlement label (16 characters), as the
  * PS4 installs them; run.py may give several such folders (one per title ID, ';' on Windows and
  * ':' elsewhere, as os.pathsep), and their labels are listed once each (GitHub #21: the
- * Necromancer under another region's title ID). Diablo III's packs are entitlement-only (license +
- * config, no data), so listing them is enough; they are reported installed, as shadPS4 does. */
+ * Necromancer under another region's title ID). They are reported installed, as shadPS4 does.
+ * DW8XL mounts each one it lists, reads <mount point>/USRDIR/DLC/INFO (what the add-on holds) and
+ * later its USRDIR/DLC/DATA files; an add-on it cannot mount is ignored (GitHub #54). It keeps
+ * room for 64 of them. */
 typedef struct { char label[17]; uint8_t pad[3]; uint32_t status; } AddcontInfo;
 _Static_assert(sizeof(AddcontInfo)==24,"OrbisAppContentAddcontInfo layout");
 #define ADDCONT_INSTALLED 4
@@ -90,12 +95,17 @@ _Static_assert(sizeof(AddcontInfo)==24,"OrbisAppContentAddcontInfo layout");
 #else
 #define ADDCONT_SEPARATOR ':'
 #endif
-static char addon_labels[32][17];
+#define MAX_ADDONS 64
+static char addon_labels[MAX_ADDONS][17];
+static char *addon_hosts[MAX_ADDONS];
+static unsigned addon_mounts[MAX_ADDONS]; /* times mounted now */
+static pthread_mutex_t addon_lock=PTHREAD_MUTEX_INITIALIZER;
+static uint8_t addon_reported[MAX_ADDONS];
 static uint32_t addon_count, addons_scanned;
 static void scan_addon_dir(const char *dir) {
     DIR *d=*dir ? opendir(dir) : NULL;
     if (!d) { printf("Runtime: AppContent add-on folder not readable: %s\n",dir); return; }
-    for (struct dirent *e; (e=readdir(d)) && addon_count<32;) {
+    for (struct dirent *e; (e=readdir(d)) && addon_count<MAX_ADDONS;) {
         if (e->d_name[0]=='.') continue;
         if (strlen(e->d_name)!=16) {
             printf("Runtime: AppContent skipped %s in %s (an add-on folder is its 16-character label)\n",e->d_name,dir);
@@ -105,12 +115,20 @@ static void scan_addon_dir(const char *dir) {
         for (uint32_t i=0; i<addon_count && !known; ++i) known=!memcmp(addon_labels[i],e->d_name,16);
         if (known) continue;
         memcpy(addon_labels[addon_count],e->d_name,16); addon_labels[addon_count][16]=0;
-        printf("Runtime: AppContent add-on %s\n",addon_labels[addon_count]);
+        char host[4096];
+        struct stat s;
+        snprintf(host,sizeof(host),"%s/%s/USRDIR/DLC/INFO",dir,e->d_name);
+        const int data=!stat(host,&s) && S_ISDIR(s.st_mode);
+        host[strlen(host)-strlen("/USRDIR/DLC/INFO")]=0;
+        addon_hosts[addon_count]=strdup(host);
+        if (!addon_hosts[addon_count]) { fputs("Out of memory listing add-ons\n",stderr); exit(1); }
+        printf("Runtime: AppContent add-on %s%s\n",addon_labels[addon_count],
+               data ? "" : " (no USRDIR/DLC/INFO folder: nothing for the game in it)");
         ++addon_count;
     }
     closedir(d);
 }
-static void scan_addons(void) {
+static void scan_addons_locked(void) {
     if (addons_scanned) return;
     addons_scanned=1;
     const char *list=getenv("SANCTUARY_ADDCONT_DIR");
@@ -123,6 +141,11 @@ static void scan_addons(void) {
         if (!end) break;
         p=end+1;
     }
+}
+static void scan_addons(void) {
+    pthread_mutex_lock(&addon_lock);
+    scan_addons_locked();
+    pthread_mutex_unlock(&addon_lock);
 }
 static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint32_t *hits) {
     require_initialized();
@@ -140,12 +163,50 @@ static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint
     if (hits) *hits=list ? n : addon_count;
     ++lists; return 0;
 }
-/* Entitlement-only packs have nothing to mount. */
-#define ADDCONT_NOT_MOUNTED ((int32_t)0x80D90007)
-static ABI int32_t addon_mount(uint32_t service,const void *label,char *mount_point) {
-    (void)service; (void)label; (void)mount_point; return ADDCONT_NOT_MOUNTED;
+#define ADDCONT_NOT_MOUNTED ((int32_t)0x80D90004)
+#define ADDCONT_NOT_FOUND ((int32_t)0x80D90005)
+#define ADDCONT_MOUNT_FULL ((int32_t)0x80D90006)
+#define MOUNT_POINT_SIZE 16 /* OrbisAppContentMountPoint: the game keeps its own data right after it */
+/* Add-on i is always /addcont<i>. Mounted twice, it stays until it is unmounted twice. */
+static ABI int32_t addon_mount(uint32_t service,const char *label,char *mount_point) {
+    require_initialized();
+    if (!label || !mount_point) return PARAMETER;
+    if (service) return ADDCONT_NOT_FOUND;
+    int32_t result=ADDCONT_NOT_FOUND;
+    pthread_mutex_lock(&addon_lock);
+    scan_addons_locked();
+    for (uint32_t i=0; i<addon_count; ++i) {
+        if (strncmp(addon_labels[i],label,17)) continue;
+        char guest[MOUNT_POINT_SIZE]={0};
+        snprintf(guest,sizeof(guest),"/addcont%u",i);
+        if (!addon_mounts[i] && runtime_file_mount(guest,addon_hosts[i])) {
+            printf("Runtime: AppContent cannot mount %s (path too long or too many mounts): %s\n",label,addon_hosts[i]);
+            result=ADDCONT_MOUNT_FULL; break;
+        }
+        if (!addon_mounts[i]++ && !addon_reported[i]) {
+            addon_reported[i]=1;
+            printf("Runtime: AppContent %s mounted at %s\n",label,guest);
+        }
+        memcpy(mount_point,guest,sizeof(guest));
+        result=0; break;
+    }
+    pthread_mutex_unlock(&addon_lock);
+    return result;
 }
-static ABI int32_t addon_unmount(const char *mount_point) { (void)mount_point; return 0; }
+static ABI int32_t addon_unmount(const char *mount_point) {
+    if (!mount_point) return PARAMETER;
+    int32_t result=ADDCONT_NOT_MOUNTED;
+    pthread_mutex_lock(&addon_lock);
+    for (uint32_t i=0; i<addon_count; ++i) {
+        char guest[MOUNT_POINT_SIZE];
+        snprintf(guest,sizeof(guest),"/addcont%u",i);
+        if (!addon_mounts[i] || strncmp(guest,mount_point,sizeof(guest))) continue;
+        if (!--addon_mounts[i]) runtime_file_unmount(guest);
+        result=0; break;
+    }
+    pthread_mutex_unlock(&addon_lock);
+    return result;
+}
 /* Add-ons the game can list once AppContent is initialized (for the system's entitlement event). */
 unsigned runtime_content_addons_ready(void) {
     if (!initialized) return 0;

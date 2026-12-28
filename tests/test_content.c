@@ -7,6 +7,9 @@ typedef int32_t (ABI *Module)(uint16_t);
 typedef int32_t (ABI *Init)(const void *,void *);
 typedef int32_t (ABI *Param)(uint32_t,int32_t *);
 typedef int32_t (ABI *List)(uint32_t,void *,uint32_t,uint32_t *);
+/* No add-ons here: tests/test_addons.c mounts them. */
+int runtime_file_mount(const char *guest,const char *host) { (void)guest; (void)host; return -1; }
+void runtime_file_unmount(const char *guest) { (void)guest; }
 #define GET(t,n) ((t)runtime_content_resolve(n))
 int main(int argc,char **argv) {
     Module load=GET(Module,"g8cM39EUZ6o#libSceSysmodule");

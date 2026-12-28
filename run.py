@@ -435,6 +435,7 @@ def main():
                 dw8_ini = graphics_options.read_ini(env['SANCTUARY_CONFIG'])
                 names = graphics_options.camera_distance_names(names, dw8_ini)
                 names = graphics_options.steady_camera_names(names, dw8_ini)
+                names = graphics_options.soldier_detail_names(names, dw8_ini)
             available = patches.available_patches(patch_xml, profile[2])
             frame_rates = any(n.startswith(graphics_options.FPS_PREFIX) for n in available)
             # A render size given freely in dw8xl.ini (render_resolution=1700x956) is the

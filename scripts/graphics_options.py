@@ -41,6 +41,10 @@ CAMERA_DISTANCE_RANGE = (50, 300)
 GAME_CAMERA_DISTANCE = (450.0, 500.0)
 # dw8xl.ini camera_steady (default 1): the battle camera settles without shaking (GitHub #51).
 STEADY_CAMERA_PATCH = 'Steady Camera'
+# dw8xl.ini soldier_detail (percent, 100 = the game's own): how far away common soldiers keep their full
+# model with armour and helmet (GitHub #43). The Presets of patches/DW8XL.xml have the values.
+SOLDIER_DETAIL_PATCH = 'Soldier Detail'
+SOLDIER_DETAILS = ('150', '200')
 
 # Parameterised patches (patches/DW8XL.xml, Params=): one patch per setting whose values come from the
 # choice. Their Presets carry the names the lists here use ("Resolution Patch - 1440p"); with_values
@@ -273,6 +277,13 @@ def steady_camera_names(names, ini):
     """The patch list with the Steady Camera patch, unless dw8xl.ini has camera_steady=0."""
     names = [n for n in names if n != STEADY_CAMERA_PATCH]
     return names if ini.get('camera_steady', '1').strip() == '0' else names + [STEADY_CAMERA_PATCH]
+
+
+def soldier_detail_names(names, ini):
+    """The patch list with the Soldier Detail patch of dw8xl.ini soldier_detail (none at 100)."""
+    names = [n for n in names if not n.startswith(SOLDIER_DETAIL_PATCH)]
+    percent = ini.get('soldier_detail', '100').strip().rstrip('%')
+    return names + [f'{SOLDIER_DETAIL_PATCH} - {percent}%'] if percent in SOLDIER_DETAILS else names
 
 
 VALUE_FORMULAS = ((f'{RESOLUTION_PREFIX} - ', RESOLUTION_PATCH, lambda name: resolution_values(name.split(' - ', 1)[1])),

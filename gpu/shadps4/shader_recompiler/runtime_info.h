@@ -93,6 +93,10 @@ struct MotionVectors {
     /// the position array (vec4 per vertex; element 0 is scratch), fixed for the session.
     static inline u64 params_address = 0;
     static inline u64 positions_address = 0;
+    /// What the generated (and cached) code holds instead of the two addresses, which differ
+    /// between sessions; ResolveMotionAddresses (motion_addresses.h) fills them in.
+    static constexpr u64 ParamsPlaceholder = 0x53414e4d4f540000ull;
+    static constexpr u64 PositionsPlaceholder = 0x53414e4d4f550000ull;
     static constexpr u32 FlagStore = 1;
     static constexpr u32 FlagLoad = 2;
 };

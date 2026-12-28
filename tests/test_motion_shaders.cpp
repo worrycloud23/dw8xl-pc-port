@@ -7,14 +7,15 @@
 #include <setjmp.h>
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/motion_addresses.h"
 
 
 int main(int argc, char** argv) {
     using namespace Shader;
     const std::filesystem::path dir = argc > 1 ? argv[1] : ".";
     std::filesystem::create_directories(dir);
-    MotionVectors::params_address = 0x10000;
-    MotionVectors::positions_address = 0x20000;
+    MotionVectors::params_address = 0x11c400000;
+    MotionVectors::positions_address = 0xde8200000;
     for (bool vertex : {true, false}) {
         for (bool motion : {false, true}) {
             Info info{};
@@ -51,7 +52,38 @@ int main(int argc, char** argv) {
             profile.supported_spirv = 0x00010600;
             profile.support_int64 = true;
             Backend::Bindings bindings{};
-            const auto code = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+            auto code = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+            // The cached code must not depend on the session; only the resolved one holds addresses.
+            const auto count = [](const std::vector<u32>& words, u64 value) {
+                size_t found = 0;
+                for (size_t i = 0; i + 1 < words.size(); ++i) {
+                    found += words[i] == u32(value) && words[i + 1] == u32(value >> 32);
+                }
+                return found;
+            };
+            const auto holds = [&](const std::vector<u32>& words, u64 params, u64 positions) {
+                return count(words, params) == 1 && count(words, params + 16) == 1 &&
+                       count(words, positions) == 1;
+            };
+            const auto resolved = ResolveMotionAddresses(code);
+            if (resolved.has_value() != (vertex && motion)) { return 2; }
+            if (resolved) {
+                if (!holds(code, MotionVectors::ParamsPlaceholder,
+                           MotionVectors::PositionsPlaceholder) ||
+                    !holds(*resolved, MotionVectors::params_address,
+                           MotionVectors::positions_address) ||
+                    count(*resolved, MotionVectors::ParamsPlaceholder) ||
+                    count(*resolved, MotionVectors::PositionsPlaceholder) ||
+                    resolved->size() != code.size() || ResolveMotionAddresses(*resolved)) {
+                    return 3;
+                }
+                size_t changed = 0;
+                for (size_t i = 0; i < code.size(); ++i) {
+                    changed += code[i] != (*resolved)[i];
+                }
+                if (changed != 6) { return 4; } // three 64-bit constants
+                code = *resolved;
+            }
             const auto path = dir / (std::string(vertex ? "vertex" : "fragment") +
                                       (motion ? "-motion.spv" : "-plain.spv"));
             std::ofstream out(path, std::ios::binary);

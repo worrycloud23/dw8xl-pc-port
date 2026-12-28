@@ -418,8 +418,10 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
                     // The layout seems to be implied by the type of the abstract domain.
                     switch (runtime_info.sw.tcs.tess_type) {
                     case AmdGpu::TessellationType::Isoline:
+                        // sanctuary (GitHub #32): the hardware takes the segments per line first and
+                        // the number of lines second, Vulkan the other way round.
                         ASSERT(gcn_factor_idx < 2);
-                        return IR::PatchFactor(gcn_factor_idx);
+                        return IR::PatchFactor(1 - gcn_factor_idx);
                     case AmdGpu::TessellationType::Triangle:
                         ASSERT(gcn_factor_idx < 4);
                         if (gcn_factor_idx == 3) {

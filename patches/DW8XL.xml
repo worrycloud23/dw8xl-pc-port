@@ -227,4 +227,20 @@
             <Line Type="bytes" Address="0x00d73a58" Value="17b7d138" Pattern="c7 42 2c 00 00 00 00 c7 42 30 35 fa 0e 3c" At="10"/>
         </PatchList>
     </Metadata>
+    <!-- Soldier detail (GitHub #43). A common soldier's model has two detail levels; the second is one
+         low mesh without the separate armour and helmet parts. Eboot 0x5c0210 (1.04: 0x5c4560) picks the
+         second beyond 2000 units from the camera: a plain constant, or one of a pair (2000, 1000) in some
+         modes. The values after them (4000; 4000, 2000) belong to another check and stay, so 200% is the
+         most offered: the pose memory of a frame is 3 MB and a full model takes more of it. -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Soldier Detail" Params="soldier_detail soldier_detail_low" Note="How far from the camera common soldiers keep their full model: soldier_detail (the game's 2000) and soldier_detail_low (its 1000) (dw8xl.ini soldier_detail, run.py)." Author="DW8XL Port" PatchVer="0.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x01341f48" Value="{param:soldier_detail:f32}" Pattern="00 00 80 3f 00 00 00 3f 00 00 fa 44 00 00 7a 45 db 0f c9 40" At="8"/>
+            <Line Type="bytes" Address="0x01343620" Value="{param:soldier_detail:f32}" Pattern="00 00 e0 40 00 00 40 41 00 00 fa 44 00 00 7a 44 00 00 7a 45 00 00 fa 44 00 00 80 bf 00 00 80 3f" At="8"/>
+            <Line Type="bytes" Address="0x01343624" Value="{param:soldier_detail_low:f32}" Pattern="00 00 e0 40 00 00 40 41 00 00 fa 44 00 00 7a 44 00 00 7a 45 00 00 fa 44 00 00 80 bf 00 00 80 3f" At="12"/>
+        </PatchList>
+        <Presets>
+            <Preset Name="Soldier Detail - 150%" soldier_detail="3000" soldier_detail_low="1500"/>
+            <Preset Name="Soldier Detail - 200%" soldier_detail="4000" soldier_detail_low="2000"/>
+        </Presets>
+    </Metadata>
 </Patch>

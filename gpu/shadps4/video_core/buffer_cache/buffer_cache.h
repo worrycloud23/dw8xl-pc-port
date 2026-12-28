@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/shared_writes.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 namespace AmdGpu {
@@ -50,6 +51,8 @@ bool WriteFaultSitesWanted();
 /// SANCTUARY_PERF_DIAG: who the next GPU-written bindings on this thread are for (shader hash,
 /// or 1 = DMA fill, 2 = DMA copy; 0 = unknown), for the write-hit report.
 void SetGpuWriterTag(u64 tag);
+
+class SharedCheck;
 
 class BufferCache {
     static constexpr u64 ADDRESS_SPACE_BITS = 40;
@@ -126,6 +129,10 @@ public:
 
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+
+    /// sanctuary: the GPU still has to write into the region, in memory shared with it
+    /// (IsRegionGpuModified does not cover that memory). Any thread.
+    [[nodiscard]] bool SharedWritePending(VAddr device_addr, u64 size);
 
     /// knack_pc diagnostic: the GPU's copy of a region (waits for the GPU; outside rendering).
     [[nodiscard]] std::vector<u8> DebugRead(VAddr device_addr, u32 size);
@@ -253,6 +260,14 @@ private:
     bool MakeShared(VAddr device_addr, u64 size);
     void DropShared(VAddr start, VAddr end);
     void WriteBdaEntries(VAddr start, VAddr end, const Buffer* shared);
+    /// A read of shared memory that only the CPU wrote gets a copy (SANCTUARY_SHARED_COPY=0: off).
+    bool shared_copies{};
+    u64 shared_copy_tick{}, shared_copy_bytes{}; ///< bytes copied for this submission
+    bool TakeSharedCopy(u64 size, u64 tick);
+    std::pair<const Buffer*, u64> StreamGuestData(VAddr device_addr, u32 size,
+                                                  u64 alignment);
+    SharedWrites shared_writes;
+    std::unique_ptr<SharedCheck> shared_check; ///< SANCTUARY_SHARED_CHECK=1 (shared_check.h)
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

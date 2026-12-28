@@ -32,7 +32,7 @@ typedef struct stat HostStat;
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
-#define MAX_MOUNTS 16
+#define MAX_MOUNTS 96 /* the game may keep 64 add-ons mounted (runtime_content.c) */
 
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 typedef struct {
@@ -278,6 +278,10 @@ static void voice_paths(void) {
             runtime_voice_paths(p,index,bin);
     }
 }
+/* The player's own files: the game's folders and its add-ons (/addcont<N>, runtime_content.c). */
+static int read_only_path(const char *p) {
+    return game_path(p) || (p && !strncmp(p,"/addcont",8));
+}
 /* What a game file is to runtime_voice.c (VOICE_NONE for most). */
 static int voice_kind(const char *guest) {
     static pthread_once_t once=PTHREAD_ONCE_INIT;
@@ -287,7 +291,7 @@ static int voice_kind(const char *guest) {
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
-    if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
+    if (read_only_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
@@ -513,7 +517,7 @@ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
     return result;
 }
 static int64_t path_op(const char *guest,int op,int mode) {
-    if (game_path(guest)) return -EROFS;
+    if (read_only_path(guest)) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
@@ -521,7 +525,7 @@ static int64_t path_op(const char *guest,int op,int mode) {
     return r ? -errno : 0;
 }
 static int64_t do_rename(const char *from,const char *to) {
-    if (game_path(from) || game_path(to)) return -EROFS;
+    if (read_only_path(from) || read_only_path(to)) return -EROFS;
     char a[1024],b[1024];
     int e=translate(from,a,sizeof(a));
     if (!e) e=translate(to,b,sizeof(b));
@@ -543,7 +547,7 @@ static int64_t do_ftruncate(int fd,int64_t length) {
 #endif
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
-    if (game_path(guest)) return -EROFS;
+    if (read_only_path(guest)) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;

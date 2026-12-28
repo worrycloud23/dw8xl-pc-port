@@ -83,7 +83,8 @@ INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rc
                 'block_title_combo': '0',
                 'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
-                'render_resolution': 'native', 'camera_distance': '100', 'output_res': '1920x1080',
+                'render_resolution': 'native', 'camera_distance': '100', 'soldier_detail': '100',
+                'output_res': '1920x1080',
                 'glyph_style': 'auto', 'glyph_variant': 'drawn', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0', 'shadow_detail': '0',
                 'dlss_preset': 'default'}
 # dw8xl.ini shadow_detail (GitHub #42): small shadow casters left out at medium/low.
@@ -142,6 +143,8 @@ def output_value(aspect, label):
 LANGUAGES = [('auto', '自动 / Auto'), ('zh', '中文'), ('en', 'English')]   # i18n.py; shown as they are
 CAMERA_DISTANCES = [('100', tr('默认')), ('115', '115%'), ('130', '130%'), ('150', '150%'), ('175', '175%'),
                     ('200', '200%')]
+# dw8xl.ini soldier_detail: how far away common soldiers keep their full model (Soldier Detail patch).
+SOLDIER_DETAILS = [('100', tr('默认')), ('150', '150%'), ('200', '200%')]
 
 # Keyboard rows: (PS4 button, action in DW8XL).
 KEY_ROWS = [
@@ -523,6 +526,7 @@ class Launcher(tk.Tk):
             'output_res': tk.StringVar(value=output_label(ini['render_resolution'], ini['output_res'])),
             'camera_distance': tk.StringVar(value=dict(CAMERA_DISTANCES).get(ini['camera_distance'],
                                                                               ini['camera_distance'])),
+            'soldier_detail': tk.StringVar(value=dict(SOLDIER_DETAILS).get(ini['soldier_detail'], tr('默认'))),
             'perf_stats': tk.BooleanVar(value=bool(self.cfg['perf_stats'])),
             'shared_memory': tk.BooleanVar(value=bool(self.cfg['shared_memory'])),
             'diagnostics': tk.BooleanVar(value=bool(self.cfg['diagnostics'])),
@@ -904,8 +908,13 @@ class Launcher(tk.Tk):
         self.tip(shadows, tr('大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」不画这些小物体的影子，'
                              '老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能改。'))
         self.row(page, 14, tr('阴影细节'), shadows)
-        self.note(page, 15, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
-        self.note(page, 16, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
+        soldiers = ttk.Combobox(page, textvariable=self.v['soldier_detail'], state='readonly',
+                                width=8, values=[n for _, n in SOLDIER_DETAILS])
+        self.tip(soldiers, tr('小兵离镜头多远时还显示完整模型（带护甲和头盔）；更远的换成游戏自带的简化模型。'
+                              '调大后人多的战斗更吃 CPU 和显卡。'))
+        self.row(page, 15, tr('士兵细节距离'), soldiers)
+        self.note(page, 16, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
+        self.note(page, 17, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
                               'Alt+F4 直接退出。'))
 
     def page_keys(self, page):
@@ -1569,7 +1578,8 @@ class Launcher(tk.Tk):
                    'render_resolution': aspect,
                    'output_res': output_res,
                    'camera_distance': {n: k for k, n in CAMERA_DISTANCES}.get(self.v['camera_distance'].get(),
-                                                                             self.v['camera_distance'].get())})
+                                                                             self.v['camera_distance'].get()),
+                   'soldier_detail': {n: k for k, n in SOLDIER_DETAILS}.get(self.v['soldier_detail'].get(), '100')})
         self.v['task'].set(tr('设置已保存'))
 
     def environment(self):

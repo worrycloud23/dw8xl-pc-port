@@ -141,6 +141,8 @@ public:
     void Sync();
     void ReportCompilerStats();
 
+    /// Blocking warm-up: forgets the stages of the entry loaded before.
+    void ClearLoadedStages();
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
