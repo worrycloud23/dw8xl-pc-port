@@ -753,6 +753,72 @@ CameraMotion::Camera CameraMotion::Dw8Camera(const Dw8Vote& vote) const {
     return camera;
 }
 
+void CameraMotion::OnDw8SunCamera(const float* data) {
+    if (dw8_sun.valid) {
+        return;
+    }
+    SunCamera sun;
+    for (int r = 0; r < 3; ++r) {
+        double length = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            const double v = data[r * 4 + c];
+            sun.axes[r * 3 + c] = r == 2 ? -v : v; // back to forward, as Dw8Camera
+            length += v * v;
+        }
+        if (!(std::abs(length - 1.0) < 1e-3)) {
+            return;
+        }
+        sun.position[r] = data[12 + r];
+        if (!std::isfinite(sun.position[r])) {
+            return;
+        }
+    }
+    sun.valid = true;
+    dw8_sun = sun;
+}
+
+void CameraMotion::UseSunCamera() {
+    static const bool off = [] {
+        const char* env = std::getenv("SANCTUARY_SUN_CAMERA");
+        return env && env[0] == '0';
+    }();
+    if (off || !dw8_sun.valid || !dw8_previous_sun.valid) {
+        return;
+    }
+    // Both cameras relative to this frame's position: the world positions reach 60000, where the
+    // products of floats are off by hundredths of a unit.
+    const auto place = [&](Camera& camera, const SunCamera& sun) {
+        std::array<double, 3> d;
+        for (int k = 0; k < 3; ++k) {
+            d[k] = sun.position[k] - dw8_sun.position[k];
+        }
+        for (int r = 0; r < 3; ++r) {
+            double t = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                camera.view[r * 4 + c] = camera.inv_view[c * 4 + r] = float(sun.axes[r * 3 + c]);
+                t -= sun.axes[r * 3 + c] * d[c];
+            }
+            camera.view[r * 4 + 3] = float(t);
+            camera.inv_view[r * 4 + 3] = float(d[r]);
+        }
+    };
+    Camera now = current, last = previous;
+    place(now, dw8_sun);
+    place(last, dw8_previous_sun);
+    // The votes are a rough check that this is the camera of the picture.
+    const auto voted = Multiply(previous.view, current.inv_view);
+    const auto exact = Multiply(last.view, now.inv_view);
+    for (int i = 0; i < 12; ++i) {
+        if (std::abs(voted[i] - exact[i]) > (i % 4 == 3 ? 30.0f : 0.03f)) {
+            ++dw8_sun_refused;
+            return;
+        }
+    }
+    current = now;
+    previous = last;
+    ++dw8_sun_used;
+}
+
 void CameraMotion::ResolveDw8Camera() {
     if (camera_resolved || !depth_id) {
         return;
@@ -831,17 +897,21 @@ void CameraMotion::ResolveDw8Camera() {
         return;
     }
     if (from && current.valid) {
-        dw8_switches += from->inv_view != current.inv_view;
+        dw8_switches += from->inv_view != dw8_voted;
         previous = *from;
         current = next;
+        dw8_voted = next.inv_view;
+        UseSunCamera();
     } else if (current.valid) {
         // A cut: nothing to move from. The upscaler starts a new history (TakeCut).
         previous = current = top;
+        dw8_voted = top.inv_view;
         dw8_cut = true;
         ++dw8_cuts;
     } else {
         previous = current;
         current = top;
+        dw8_voted = top.inv_view;
     }
     frame_has_camera = true;
     const auto& size = texture_cache.GetImage(depth_id).info.size;
@@ -863,6 +933,7 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
         if (frame_has_camera) {
             dw8_previous_cameras.swap(dw8_cameras);
         }
+        dw8_previous_sun = std::exchange(dw8_sun, SunCamera{});
     } else if (!camera_resolved) {
         ResolveObjectCamera(false);
     }

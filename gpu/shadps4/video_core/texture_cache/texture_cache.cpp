@@ -838,6 +838,58 @@ void TextureCache::DiagDumpImage(ImageId image_id, const char* tag, u32 pass) {
     }
 }
 
+void TextureCache::DiagDumpCube(ImageId image_id, const char* tag) {
+    Image& image = slot_images[image_id];
+    const auto& info = image.info;
+    const u32 bytes = info.num_bits / 8; // per 4x4 block for block-compressed images
+    if (info.props.is_depth || bytes == 0 || info.num_samples > 1) {
+        return;
+    }
+    const u32 texels = info.props.is_block ? 4u : 1u;
+    std::vector<vk::BufferImageCopy> copies;
+    u32 size = 0;
+    for (u32 level = 0; level < info.resources.levels; ++level) {
+        const u32 width = std::max(info.size.width >> level, 1u);
+        const u32 height = std::max(info.size.height >> level, 1u);
+        const u32 columns = (width + texels - 1) / texels, rows = (height + texels - 1) / texels;
+        for (u32 layer = 0; layer < info.resources.layers; ++layer) {
+            copies.push_back({
+                .bufferOffset = size,
+                .bufferRowLength = columns * texels,
+                .bufferImageHeight = rows * texels,
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, layer, 1},
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {width, height, 1},
+            });
+            size += (columns * rows * bytes + 15) & ~15u;
+        }
+    }
+    const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16);
+    for (auto& copy : copies) {
+        copy.bufferOffset += download.offset;
+    }
+    runtime.DownloadImage(&image, download.buffer, copies);
+    scheduler.Finish();
+    download.Invalidate();
+    static int sequence = 0;
+    const char* dir = std::getenv("SANCTUARY_DIAG_DIR");
+    const char* dir_path = dir && *dir ? dir : "out/diag";
+    std::error_code ec;
+    std::filesystem::create_directories(dir_path, ec);
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/%03d_cube_%s_%llx_%ux%u_l%u_m%u_b%u_f%d.raw", dir_path,
+                  sequence++, tag, static_cast<unsigned long long>(info.guest_address),
+                  info.size.width, info.size.height, info.resources.layers, info.resources.levels,
+                  bytes, static_cast<int>(info.pixel_format));
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(download.mapped, 1, size, f);
+        std::fclose(f);
+        std::printf("Diag: %s\n", path);
+    } else {
+        std::printf("Diag: cannot write %s\n", path);
+    }
+}
+
 // sanctuary: images sharing guest memory (aliases), ported from cuesta4/shadPS4 (eltutz) commit
 // 189ca3b6. A write to one is copied into the others before they are read, as on the PS4,
 // where they are the same memory.

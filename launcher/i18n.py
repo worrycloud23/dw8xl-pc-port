@@ -344,6 +344,15 @@ EN = {
         'After a GPU driver error (device lost), the log names what the GPU was drawing; costs a little frame rate, for tracking down crashes only',
     'F11 抓帧到 UserData\\user\\captures，并转储渲染目标（很慢）':
         'F11 captures a frame to UserData\\user\\captures and dumps render targets (very slow)',
+    '导出诊断包…': 'Export diagnostics…',
+    '反馈问题': 'Report a problem',
+    '反馈问题时用：把日志、设置和电脑配置打包成一个 zip，拖进 GitHub 的评论框即可。用户名和文件夹路径会隐去，不含游戏文件和存档。':
+        'For reporting a problem: packs the logs, the settings and your PC specs into one zip to drag into a GitHub comment. '
+        'Your user name and folder paths are hidden; no game files or saves are included.',
+    '诊断包没有做成：{error}': 'The diagnostics package could not be made: {error}',
+    '诊断包已保存：\n{path}\n\n把这个 zip 拖进 GitHub 的评论框即可。用户名和文件夹路径已隐去；发送前可以打开看看里面的内容。':
+        'Diagnostics saved:\n{path}\n\nDrag this zip into a GitHub comment. Your user name and folder paths are hidden; '
+        'you can open it and check the contents before sending.',
     '共享内存': 'Shared memory',
     'CPU 与 GPU 共用（实验性）': 'Shared with the GPU (experimental)',
     'CPU 与 GPU 共用特效粒子内存（实验性；解决火计等特效掉帧，画面异常时可关闭）':

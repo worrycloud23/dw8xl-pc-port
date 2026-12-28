@@ -448,6 +448,8 @@ private:
     void DiagDrawCheck(const GraphicsPipeline* pipeline);
     std::array<VAddr, 8> diag_addresses{};
     boost::container::static_vector<VideoCore::ImageId, 8> diag_targets;
+    /// Cube maps the draws of this pass sample, each address once per capture (GitHub #52).
+    std::vector<std::pair<VideoCore::ImageId, u64>> diag_cubes;
     u32 diag_pass{};
     /// GitHub #15: the pass these targets belong to, in the capture's pass list (so a
     /// SANCTUARY_DIAG_STATS line names the pass instead of counting it by hand).

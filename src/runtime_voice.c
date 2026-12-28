@@ -13,6 +13,8 @@
  * Compressed entries (flags 1) can be a single wave bank too (GitHub #50: about 300 of them, short
  * battle sounds): taken when the sizes differ and the bank's header is of the same size and has the
  * same number of sounds in both. SANCTUARY_VOICE_SLOTS=raw: without these.
+ * SANCTUARY_VOICE_SLOTS=force: these too when the bank's header differs (an experiment for GitHub #50:
+ * in the English release they are less than half the size).
  * SANCTUARY_VOICE_SLOTS=test3: the choice of v0.2.7-test3, uncompressed entries of another size only.
  * run.log describes each compressed bank left to the game in both copies ("Voice bank ...") and
  * names each sound entry when the game first reads it ("Voice read ..."), which tells where the
@@ -161,7 +163,7 @@ static void watch(Pack *pk,uint64_t at,uint64_t size,unsigned slot,int source) {
     if (pk->watch && pk->watches<MAX_SEGMENTS) pk->watch[pk->watches++]=(Watch){at,size,slot,source,0};
 }
 /* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
-static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *bytes_out,unsigned *skipped_out) {
+static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uint64_t *bytes_out,unsigned *skipped_out) {
     Pack *pk=&packs[p];
     if (!pk->game_index[0]) return 0;
     char donor_index[1100], donor_bin[1100];
@@ -183,7 +185,7 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
         return 0;
     }
     uint64_t end=align((uint64_t)base_size), bytes=0;
-    unsigned count=0, skipped=0, banks=0, other=0, equal=0, equal_same=0;
+    unsigned count=0, skipped=0, banks=0, other=0, forced=0, equal=0, equal_same=0;
     pk->watch=calloc(MAX_SEGMENTS,sizeof(Watch));
     pk->watches=0;
     for (unsigned i=0;i<ours_size/RECORD && count<MAX_SEGMENTS;++i) {
@@ -191,14 +193,18 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
         if (packed && a.flags==1 && b.flags==1 && a.size && b.size && a.size!=b.size) {
             uint32_t mine[2], voices[2];
             if (!bank_shape(donor,&b,voices)) continue;
-            if (!bank_shape(own,&a,mine) || mine[0]!=voices[0] || mine[1]!=voices[1]) {
+            const int differs=!bank_shape(own,&a,mine) || mine[0]!=voices[0] || mine[1]!=voices[1];
+            if (differs) {
                 char ours_text[240], theirs_text[240];
                 describe_bank(own,&a,ours_text,sizeof(ours_text));
                 describe_bank(donor,&b,theirs_text,sizeof(theirs_text));
                 printf("Voice bank %s %u: game %s | voices %s\n",pack_names[p],i,ours_text,theirs_text);
-                watch(pk,a.offset,a.stored,i,WATCH_LEFT);
-                ++other;
-                continue;
+                if (!force) {
+                    watch(pk,a.offset,a.stored,i,WATCH_LEFT);
+                    ++other;
+                    continue;
+                }
+                ++forced;
             }
             watch(pk,end,b.stored,i,WATCH_TAKEN);
             segments[count++]=(Segment){end,b.offset,b.stored};
@@ -239,6 +245,7 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,uint64_t *byt
     *bytes_out+=bytes;
     printf("Voice: %s: %u entries (%.0f MB)",pack_names[p],count,(double)bytes/(1<<20));
     if (banks) printf(", %u of them compressed banks",banks);
+    if (forced) printf(" (%u of another layout, forced)",forced);
     if (skipped) printf("; %u left to the game (another entry count)",skipped);
     printf("\n");
     return 1;
@@ -250,10 +257,11 @@ static void init(void) {
     const int test3=slots && !strcmp(slots,"test3");
     const int all=!(slots && !strcmp(slots,"differ")) && !test3;
     const int packed=!(slots && !strcmp(slots,"raw")) && !test3;
+    const int force=slots && !strcmp(slots,"force");
     if (slots && *slots) printf("Voice: SANCTUARY_VOICE_SLOTS=%s\n",slots);
     uint64_t bytes=0;
     unsigned skipped=0, used=0, entries=0;
-    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
+    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,force,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
     if (!used) printf("Voice: %s: no voice entries to take (%u with another entry count); the game's "
                       "own voices are used\n",dir,skipped);
     else printf("Voice: %u voice entries (%.0f MB) from %u pack(s) read from %s\n",entries,

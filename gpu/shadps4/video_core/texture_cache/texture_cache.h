@@ -266,6 +266,10 @@ public:
     /// the GPU. `pass` names the pass of the frame capture whose target (or input) it is, for the
     /// SANCTUARY_DIAG_STATS line (<~0u>: unnamed).
     void DiagDumpImage(ImageId image_id, const char* tag, u32 pass = ~0u);
+    /// sanctuary (GitHub #52): writes every face and level of a cube map (or other image with six or
+    /// more layers), levels first, each tightly packed
+    /// (<seq>_cube_<tag>_<address>_<w>x<h>_l<layers>_m<levels>_b<bytes per pixel or block>_f<vk format>.raw).
+    void DiagDumpCube(ImageId image_id, const char* tag);
     /// sanctuary: SANCTUARY_DIAG_STATS: one line of texel statistics instead of a dump.
     void DiagPrintStats(const Image& image, const char* tag, const u8* data, u32 pass = ~0u);
     /// sanctuary (GitHub #15): the SANCTUARY_DIAG_STATS totals of the frame capture in progress.

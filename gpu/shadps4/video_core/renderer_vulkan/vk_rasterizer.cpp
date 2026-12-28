@@ -491,6 +491,7 @@ bool Rasterizer::Dw8ShadowSkip() const {
 // sanctuary (GitHub #51): SANCTUARY_CAMERA_LOG=<file> writes the camera the game gives its sun light
 // pass (ps 19e86724f4b34677: right/up/back axes and the position, floats 84..98), one line per
 // frame with the flip number and the time, to tell a moving game camera from uneven frames.
+static constexpr u64 Dw8SunShader = 0x19e86724f4b34677ULL;
 static const char* const camera_log_path = std::getenv("SANCTUARY_CAMERA_LOG");
 
 static void LogDw8Camera(const float* data) {
@@ -1698,7 +1699,16 @@ void Rasterizer::DiagPassBoundary(bool force) {
         for (const auto image_id : targets) {
             texture_cache.DiagDumpImage(image_id, tag, diag_entry);
         }
+        // GitHub #52: here and not in the draw that samples them: reading back moves the image out
+        // of the layout that draw's descriptors name.
+        const auto cubes = diag_cubes;
+        for (const auto& [image_id, shader] : cubes) {
+            char cube_tag[32];
+            std::snprintf(cube_tag, sizeof(cube_tag), "%s_ps%08x", tag, u32(shader >> 32));
+            texture_cache.DiagDumpCube(image_id, cube_tag);
+        }
     }
+    diag_cubes.clear();
     diag_targets.clear();
     diag_entry = ~0u;
     diag_addresses = force ? std::array<VAddr, 8>{} : addresses;
@@ -2037,6 +2047,39 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         static u64 frame = ~u64(0);
         static std::unordered_map<u64, u32> dumped_per_ps;
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        // GitHub #52: the cube maps of a pass, for DiagPassBoundary to write.
+        static const bool cubes = [] {
+            const char* images = std::getenv("SANCTUARY_DIAG_IMAGES");
+            const char* stats = std::getenv("SANCTUARY_DIAG_STATS");
+            return images && *images == '1' && !(stats && *stats == '1');
+        }();
+        if (cubes && ps) {
+            static u64 cube_frame = ~u64(0);
+            static std::vector<std::pair<VAddr, u64>> seen; // address, pixel shader
+            if (cube_frame != FrameCapture::Flips()) {
+                cube_frame = FrameCapture::Flips();
+                seen.clear();
+            }
+            for (const auto image_id : bound_images) {
+                const auto& info = texture_cache.GetImage(image_id).info;
+                const std::pair key{info.guest_address, ps->pgm_hash};
+                if (info.resources.layers < 6 || info.props.is_depth ||
+                    std::ranges::find(seen, key) != seen.end()) {
+                    continue;
+                }
+                const bool first = std::ranges::none_of(
+                    seen, [&](const auto& entry) { return entry.first == key.first; });
+                seen.push_back(key);
+                std::printf("Diag cube: ps %016llx samples %#llx %ux%u %s layers %u levels %u\n",
+                            static_cast<unsigned long long>(ps->pgm_hash),
+                            static_cast<unsigned long long>(info.guest_address), info.size.width,
+                            info.size.height, vk::to_string(info.pixel_format).c_str(),
+                            info.resources.layers, info.resources.levels);
+                if (first) {
+                    diag_cubes.emplace_back(image_id, ps->pgm_hash);
+                }
+            }
+        }
         if (diag && ps && IsCapturedPs(ps->pgm_hash)) {
             if (frame != FrameCapture::Flips()) {
                 frame = FrameCapture::Flips();
@@ -3565,8 +3608,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 FrameCapture::Buffer(stage.pgm_hash, buffer_index, ring->address,
                                      constant_ring->Data(ring->offset), ring->size);
             }
-            if (camera_log_path && stage.pgm_hash == 0x19e86724f4b34677ULL && ring->size == 448) {
-                LogDw8Camera(reinterpret_cast<const float*>(constant_ring->Data(ring->offset)));
+            if (ring->size == 448 && stage.pgm_hash == Dw8SunShader && Dw8Layout()) {
+                const auto* sun = reinterpret_cast<const float*>(constant_ring->Data(ring->offset));
+                camera_motion->OnDw8SunCamera(sun + 84);
+                if (camera_log_path) {
+                    LogDw8Camera(sun);
+                }
             }
             if (!desc.IsSpecial()) {
                 // Diablo III: the per-draw block with the object-to-clip matrix.
@@ -3658,9 +3705,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else {
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
-            if (camera_log_path && stage.pgm_hash == 0x19e86724f4b34677ULL &&
-                vsharp.GetSize() == 448 && memory->IsValidGpuMapping(vsharp.base_address, 448)) {
-                LogDw8Camera(reinterpret_cast<const float*>(vsharp.base_address));
+            if (stage.pgm_hash == Dw8SunShader && vsharp.GetSize() == 448 && Dw8Layout() &&
+                memory->IsValidGpuMapping(vsharp.base_address, 448)) {
+                const auto* sun = reinterpret_cast<const float*>(vsharp.base_address);
+                camera_motion->OnDw8SunCamera(sun + 84);
+                if (camera_log_path) {
+                    LogDw8Camera(sun);
+                }
             }
             if (vsharp.GetSize() == CameraMotion::ObjectBlockSize &&
                 stage.sw_stage == Shader::SwStage::Vertex && camera_motion->Enabled() &&

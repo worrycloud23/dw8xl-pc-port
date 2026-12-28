@@ -60,6 +60,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk   # noqa: E402
 import game_profiles                                   # noqa: E402
 import i18n                                            # noqa: E402
 from i18n import tr                                    # noqa: E402
+import diagnostics                                     # noqa: E402
 import exit_diagnosis                                  # noqa: E402
 import dlss_setup                                      # noqa: E402
 
@@ -1061,18 +1062,22 @@ class Launcher(tk.Tk):
         crash = ttk.Checkbutton(page, variable=self.v['gpu_checkpoints'], text=tr('记录显卡崩溃位置'))
         self.tip(crash, tr('显卡驱动出错（device lost）时，在日志里写明显卡当时在画什么；会降低一点帧率，只在排查崩溃时打开'))
         self.row(page, 3, tr('显卡崩溃定位'), crash)
+        package = ttk.Button(page, text=tr('导出诊断包…'), command=self.export_diagnostics)
+        self.tip(package, tr('反馈问题时用：把日志、设置和电脑配置打包成一个 zip，拖进 GitHub 的评论框即可。'
+                             '用户名和文件夹路径会隐去，不含游戏文件和存档。'))
+        self.row(page, 4, tr('反馈问题'), package)
         links = ttk.Frame(page)
-        links.grid(row=4, column=0, columnspan=2, sticky='w', pady=(10, 0))
+        links.grid(row=5, column=0, columnspan=2, sticky='w', pady=(10, 0))
         ttk.Button(links, text=tr('打开数据文件夹'), command=lambda: open_path(DATA)).pack(side='left')
         ttk.Button(links, text=tr('清除着色器缓存'), command=self.clear_shader_cache).pack(side='left', padx=6)
         ttk.Button(links, text=tr('导入 shadPS4 存档…'), command=self.import_shadps4_saves).pack(side='left')
         files = ttk.Frame(page)
-        files.grid(row=5, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        files.grid(row=6, column=0, columnspan=2, sticky='w', pady=(6, 0))
         for name in ('LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md'):
             path = next((p for p in (APP / name, RUNTIME / name) if p.is_file()), None)
             if path:
                 ttk.Button(files, text=name, command=lambda p=path: open_path(p)).pack(side='left', padx=2)
-        self.note(page, 6, tr('{title}：非官方的 PS4 版《真三国无双7 猛将传》PC 运行时，GNU GPL v2。'
+        self.note(page, 7, tr('{title}：非官方的 PS4 版《真三国无双7 猛将传》PC 运行时，GNU GPL v2。'
                               '不包含任何游戏文件。基于 SanctuaryPort 与 shadPS4（见 NOTICE.md）。').format(title=TITLE))
 
     # ---------------------------------------------------------------- helpers
@@ -1695,10 +1700,28 @@ class Launcher(tk.Tk):
                    command=lambda: open_path(log) if log.is_file() else self.open_log()).pack(side='left', padx=(0, 6))
         ttk.Button(buttons, text=tr('打开日志所在文件夹'),
                    command=lambda: open_path(log.parent)).pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text=tr('导出诊断包…'), command=self.export_diagnostics).pack(side='left', padx=(0, 6))
         copy_button = ttk.Button(buttons, text=tr('复制错误信息'), command=copy)
         copy_button.pack(side='left', padx=(0, 6))
         ttk.Button(buttons, text=tr('关闭'), command=window.destroy).pack(side='left')
         window.focus_set()
+
+    def export_diagnostics(self):
+        """One zip for a GitHub issue (diagnostics.py), shown in its folder."""
+        self.save()
+        made = []
+
+        def done(error):
+            if error:
+                messagebox.showerror(TITLE, tr('诊断包没有做成：{error}').format(error=error))
+                return
+            if os.name == 'nt':
+                subprocess.Popen(f'explorer /select,"{made[0]}"')
+            else:
+                open_path(made[0].parent)
+            messagebox.showinfo(TITLE, tr('诊断包已保存：\n{path}\n\n把这个 zip 拖进 GitHub 的评论框即可。用户名和文件夹路径已隐去；'
+                                          '发送前可以打开看看里面的内容。').format(path=made[0]))
+        self.run_task(lambda: made.append(diagnostics.create(APP, DATA, self.cfg, find_runtime_exe())), done)
 
     def open_saves(self):
         folder = DATA / 'user' / 'savedata'

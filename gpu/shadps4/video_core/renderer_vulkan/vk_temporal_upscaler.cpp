@@ -1004,7 +1004,9 @@ bool TemporalUpscaler::RunBeforePost() {
         std::printf("Upscaler: %s on the DW8XL scene, %u frames (%u without a camera)\n",
                     UseDlss() ? "DLSS" : "FSR 3", frames, missed);
         const auto jumps = camera_motion.Dw8Jumps();
-        std::printf("Camera motion: %u changes of space, %u cuts\n", jumps[0], jumps[1]);
+        const auto sun = camera_motion.Dw8SunFrames();
+        std::printf("Camera motion: %u changes of space, %u cuts; exact camera %u frames, refused %u\n",
+                    jumps[0], jumps[1], sun[0], sun[1]);
     }
     return true;
 }

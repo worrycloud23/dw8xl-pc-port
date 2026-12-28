@@ -163,6 +163,9 @@ public:
     static bool Dw8ObjectPosition(const float* data, u32 floats, float out[3]);
     void OnDw8Constants(const float* data, u32 floats, bool flip_x, bool flip_y, float depth_scale,
                         float depth_offset);
+    /// DW8XL: the camera as the game gives it to its sun light pass (GitHub #53): right, up and back
+    /// axes and the position, 4 floats each. Exact and in one space, unlike the votes.
+    void OnDw8SunCamera(const float* data);
     /// DW8XL: this frame's camera from the votes (once per frame: the first call after the
     /// G-buffer pass; OnDisplayPass resolves it when no upscale did).
     void ResolveDw8Camera();
@@ -173,6 +176,11 @@ public:
     /// DW8XL: frames whose camera came from another space than the last one's, and cuts.
     [[nodiscard]] std::array<u32, 2> Dw8Jumps() const noexcept {
         return {dw8_switches, dw8_cuts};
+    }
+    /// DW8XL: frames that took the movement from the sun pass, and those where it disagreed with
+    /// the votes (not used).
+    [[nodiscard]] std::array<u32, 2> Dw8SunFrames() const noexcept {
+        return {dw8_sun_used, dw8_sun_refused};
     }
 
 private:
@@ -235,8 +243,18 @@ private:
     std::vector<Dw8Vote> dw8_votes;
     Camera Dw8Camera(const Dw8Vote& vote) const;
     std::vector<Camera> dw8_cameras, dw8_previous_cameras; ///< all candidates, this/last frame
+    struct SunCamera {
+        std::array<double, 9> axes{}; ///< right, up, forward
+        std::array<double, 3> position{};
+        bool valid = false;
+    };
+    /// Replaces the movement between `previous` and `current` by the sun pass's.
+    void UseSunCamera();
+    SunCamera dw8_sun, dw8_previous_sun;
+    u32 dw8_sun_used = 0, dw8_sun_refused = 0;
     bool dw8_cut = false;
     u32 dw8_switches = 0, dw8_cuts = 0;
+    std::array<float, 12> dw8_voted{}; ///< the last vote's inv_view, for dw8_switches
     bool dw8_flip_x = false, dw8_flip_y = false;
     float dw8_depth_scale = 1.0f, dw8_depth_offset = 0.0f;
     u32 trace_frames = 0;
