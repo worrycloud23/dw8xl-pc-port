@@ -44,7 +44,10 @@ STEADY_CAMERA_PATCH = 'Steady Camera'
 # dw8xl.ini soldier_detail (percent, 100 = the game's own): how far away common soldiers keep their full
 # model with armour and helmet (GitHub #43). The Presets of patches/DW8XL.xml have the values.
 SOLDIER_DETAIL_PATCH = 'Soldier Detail'
-SOLDIER_DETAILS = ('150', '200')
+SOLDIER_DETAILS = ('150', '200', '300', '400', '500')
+# dw8xl.ini soldier_shadow (percent, 100 = the game's own): how far away soldiers cast shadows.
+SOLDIER_SHADOW_PATCH = 'Soldier Shadow Distance'
+SOLDIER_SHADOWS = ('150',)   # the sun's shadow map ends there
 
 # Parameterised patches (patches/DW8XL.xml, Params=): one patch per setting whose values come from the
 # choice. Their Presets carry the names the lists here use ("Resolution Patch - 1440p"); with_values
@@ -279,11 +282,15 @@ def steady_camera_names(names, ini):
     return names if ini.get('camera_steady', '1').strip() == '0' else names + [STEADY_CAMERA_PATCH]
 
 
-def soldier_detail_names(names, ini):
-    """The patch list with the Soldier Detail patch of dw8xl.ini soldier_detail (none at 100)."""
-    names = [n for n in names if not n.startswith(SOLDIER_DETAIL_PATCH)]
-    percent = ini.get('soldier_detail', '100').strip().rstrip('%')
-    return names + [f'{SOLDIER_DETAIL_PATCH} - {percent}%'] if percent in SOLDIER_DETAILS else names
+def soldier_names(names, ini):
+    """The patch list with the patches of dw8xl.ini soldier_detail and soldier_shadow (none at 100)."""
+    for key, patch, choices in (('soldier_detail', SOLDIER_DETAIL_PATCH, SOLDIER_DETAILS),
+                                ('soldier_shadow', SOLDIER_SHADOW_PATCH, SOLDIER_SHADOWS)):
+        names = [n for n in names if not n.startswith(patch)]
+        percent = ini.get(key, '100').strip().rstrip('%')
+        if percent in choices:
+            names.append(f'{patch} - {percent}%')
+    return names
 
 
 VALUE_FORMULAS = ((f'{RESOLUTION_PREFIX} - ', RESOLUTION_PATCH, lambda name: resolution_values(name.split(' - ', 1)[1])),

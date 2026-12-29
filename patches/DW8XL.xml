@@ -230,8 +230,9 @@
     <!-- Soldier detail (GitHub #43). A common soldier's model has two detail levels; the second is one
          low mesh without the separate armour and helmet parts. Eboot 0x5c0210 (1.04: 0x5c4560) picks the
          second beyond 2000 units from the camera: a plain constant, or one of a pair (2000, 1000) in some
-         modes. The values after them (4000; 4000, 2000) belong to another check and stay, so 200% is the
-         most offered: the pose memory of a frame is 3 MB and a full model takes more of it. -->
+         modes. The values after them (4000; 4000, 2000) belong to another check and stay. The pose memory
+         of a frame is 3 MB; a full model takes at most 8,688 bytes of it, so 362 fit (captured battles
+         drew up to 137 soldiers). -->
     <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Soldier Detail" Params="soldier_detail soldier_detail_low" Note="How far from the camera common soldiers keep their full model: soldier_detail (the game's 2000) and soldier_detail_low (its 1000) (dw8xl.ini soldier_detail, run.py)." Author="DW8XL Port" PatchVer="0.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="false">
         <PatchList>
             <Line Type="bytes" Address="0x01341f48" Value="{param:soldier_detail:f32}" Pattern="00 00 80 3f 00 00 00 3f 00 00 fa 44 00 00 7a 45 db 0f c9 40" At="8"/>
@@ -241,6 +242,21 @@
         <Presets>
             <Preset Name="Soldier Detail - 150%" soldier_detail="3000" soldier_detail_low="1500"/>
             <Preset Name="Soldier Detail - 200%" soldier_detail="4000" soldier_detail_low="2000"/>
+            <Preset Name="Soldier Detail - 300%" soldier_detail="6000" soldier_detail_low="3000"/>
+            <Preset Name="Soldier Detail - 400%" soldier_detail="8000" soldier_detail_low="4000"/>
+            <Preset Name="Soldier Detail - 500%" soldier_detail="10000" soldier_detail_low="5000"/>
+        </Presets>
+    </Metadata>
+    <!-- Soldier shadows (GitHub #43). Eboot 0x609ae0 (1.04: 0x611150) lists the characters drawn into a shadow
+         map (256 at most with the scenery, checked) and leaves out those beyond 2000 units from the camera;
+         it is the only reader of this constant. The sun's shadow map itself ends around 3000 units in the
+         captured frames, so larger values would only take places in that list. -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Soldier Shadow Distance" Params="soldier_shadow" Note="How far from the camera soldiers cast shadows (the game's 2000) (dw8xl.ini soldier_shadow, run.py)." Author="DW8XL Port" PatchVer="0.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x01342874" Value="{param:soldier_shadow:f32}" Pattern="00 00 48 37 00 00 80 3f 00 00 00 00 00 00 fa 44 00 00 48 37 00 00 48 b7 00 00 80 3f" At="12"/>
+        </PatchList>
+        <Presets>
+            <Preset Name="Soldier Shadow Distance - 150%" soldier_shadow="3000"/>
         </Presets>
     </Metadata>
 </Patch>

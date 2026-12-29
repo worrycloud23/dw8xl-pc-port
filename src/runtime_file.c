@@ -338,6 +338,10 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     ++opens;
     pthread_mutex_unlock(&lock);
     if (file_trace()) printf("File trace: open(%s, flags 0x%x) -> fd %d, %lld bytes\n",guest,flags,fd,(long long)s.st_size);
+    /* Which add-on files the game uses (GitHub #54): the INFO files at the start, DATA files later. */
+    static unsigned addon_opens;
+    if (!strncmp(guest,"/addcont",8) && !dir && __atomic_fetch_add(&addon_opens,1,__ATOMIC_RELAXED)<400)
+        printf("Runtime: add-on file %s, %lld bytes\n",guest,(long long)s.st_size);
     if (audio_trace() && strstr(guest,"sound/")) printf("Audio trace: open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
     const char *mod_trace=getenv("SANCTUARY_MOD_TRACE"), *mod_root=getenv("SANCTUARY_MODS_DIR");
     if (mod_trace && mod_trace[0]=='1' && mod_root) {

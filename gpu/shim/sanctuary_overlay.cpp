@@ -755,7 +755,10 @@ void Menu() {
                 s.menu_tab = tab;
                 dirty = true;
             }
-            if (ImGui::BeginChild("##body", ImVec2(0, -footer))) {
+            // Flattened: a controller or the arrow keys walk from the buttons below straight into the rows.
+            // Otherwise the page is one focus stop to be opened with A first; with the overlay off, only
+            // "Quit game" and "Close" seemed selectable (GitHub #43).
+            if (ImGui::BeginChild("##body", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened)) {
                 switch (tab) {
                 case 0: GameTab(); break;
                 case 1: ImageTab(); break;

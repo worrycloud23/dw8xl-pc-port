@@ -296,14 +296,18 @@ class FreeValuesTest(unittest.TestCase):
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '1'}), ['A', name])
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '0'}), ['A'])
 
-    def test_soldier_detail(self):
+    def test_soldiers(self):
         available = patches.available_patches(self.XML, '01.00')
-        for percent in g.SOLDIER_DETAILS:
-            name = f'Soldier Detail - {percent}%'
-            self.assertIn(name, available)
-            self.assertEqual(g.soldier_detail_names(['A', name], {'soldier_detail': percent}), ['A', name])
-        for ini in ({}, {'soldier_detail': '100'}, {'soldier_detail': '400'}, {'soldier_detail': 'x'}):
-            self.assertEqual(g.soldier_detail_names(['A', 'Soldier Detail - 150%'], ini), ['A'])
+        for key, patch, choices in (('soldier_detail', g.SOLDIER_DETAIL_PATCH, g.SOLDIER_DETAILS),
+                                    ('soldier_shadow', g.SOLDIER_SHADOW_PATCH, g.SOLDIER_SHADOWS)):
+            for percent in choices:
+                name = f'{patch} - {percent}%'
+                self.assertIn(name, available)
+                self.assertEqual(g.soldier_names(['A', name], {key: percent}), ['A', name])
+            for ini in ({}, {key: '100'}, {key: '600'}, {key: 'x'}):
+                self.assertEqual(g.soldier_names(['A', f'{patch} - 150%'], ini), ['A'])
+        self.assertEqual(g.soldier_names([], {'soldier_detail': '300', 'soldier_shadow': '150'}),
+                         ['Soldier Detail - 300%', 'Soldier Shadow Distance - 150%'])
 
 
 class WindowSizeTest(unittest.TestCase):

@@ -240,6 +240,10 @@ EN = {
     '小兵离镜头多远时还显示完整模型（带护甲和头盔）；更远的换成游戏自带的简化模型。调大后人多的战斗更吃 CPU 和显卡。':
         'How far from the camera common soldiers keep their full model (with armour and helmet); farther ones use '
         "the game's own simple model. Larger values cost more CPU and GPU time in crowded battles.",
+    '士兵影子距离': 'Soldier shadow distance',
+    '小兵离镜头多远时还有影子。再远就超出游戏阴影贴图的范围了，所以最多 150%。':
+        "How far from the camera common soldiers still cast shadows. 150% at most: the game's shadow map ends "
+        'there.',
     '景深': 'Depth of field',
     '远景 / 近景模糊': 'Distance / near blur',
     '战斗中远处背景（和贴近镜头的物体）的模糊。强度 0–100：100 为游戏原样，'
@@ -581,6 +585,37 @@ EN = {
     '下载失败：{path}（{errors}）': 'Download failed: {path} ({errors})',
     '源代码里没有 {files}': 'The source has no {files}',
     'DLSS 桥接库编译失败（cl.exe 返回 {code}）': 'Building the DLSS bridge failed (cl.exe returned {code})',
+    '支持解包好的 PS4 DLC 文件夹（16 位编号子目录），也支持 Steam 版游戏的 RES 目录或游戏根目录（识别后点下方按钮转换）。加密的 PKG 不能直接用。':
+        'Unpacked PS4 DLC folders (16-character subfolder names) or a Steam game RES folder (or its game folder, which can be '
+        'converted below) are supported. Encrypted PKG files cannot be used directly.',
+    '转换 Steam DLC…': 'Convert Steam DLC…',
+    '把 Steam 版的原始 DLC（RES 下的数字编号文件）转换成 PS4 版能读的文件夹，输出到 UserData\\steam-dlc 并自动设为当前 DLC 目录。不会改动原文件。':
+        'Convert Steam DLC (numbered files in RES) into folders the PS4 game can read, written to UserData\\steam-dlc and set '
+        'as the DLC folder automatically. Original files are not changed.',
+    '识别到 Steam 版原始 DLC（{count} 个数据包，语言 {lang}），尚未转换。点下方「转换 Steam DLC…」，转换完成后会自动使用。':
+        'Steam DLC found ({count} packs, language {lang}), not converted yet. Use "Convert Steam DLC…" below; it will be used automatically afterwards.',
+    '没有找到 DLC。请选 PS4 解包 DLC 的 addcont（或其中 {title_id} 一级），也可以直接选 Steam 版的 RES 文件夹进行转换。':
+        'No DLC found. Choose an unpacked PS4 addcont folder (or its {title_id} folder), or a Steam RES folder to convert.',
+    '繁体中文': 'Traditional Chinese',
+    '英文': 'English',
+    '日文': 'Japanese',
+    '选择 Steam 版游戏的 RES 文件夹（或游戏根目录）': 'Choose the Steam game RES folder (or the game folder above it)',
+    '这个文件夹里没有找到 Steam 版 DLC 的 INFO 文件（形如 316440T.bin）。':
+        'No Steam DLC INFO files (like 316440T.bin) were found in this folder.',
+    '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
+    '不会修改 Steam 原文件。目前支持服装、坐骑、武器和基地建筑；音乐和地图还不能转换，对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
+        'Convert Steam DLC into PS4 add-on folders?\n\nSource: {src}\nLanguage: {lang} ({count} packs)\nOutput: {out}\n\n'
+        'Original Steam files are not changed. Costumes, mounts, weapons and base buildings are supported; music and stages '
+        'cannot be converted yet, and their items are left out. When finished the output folder is set and saved as the DLC folder.',
+    '正在准备转换 Steam DLC…': 'Preparing Steam DLC conversion…',
+    '正在转换 Steam DLC：{done} / {total} 个文件…': 'Converting Steam DLC: {done} / {total} files…',
+    'Steam DLC 转换失败（退出代码 {code}），详情见 {log}': 'Steam DLC conversion failed (exit code {code}); see {log}',
+    '转换程序没有写出结果汇总，详情见 {log}': 'The converter wrote no summary; see {log}',
+    'Steam DLC 转换完成': 'Steam DLC conversion finished',
+    'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
+    '已设为当前 DLC 目录并保存。音乐和地图 DLC 尚未支持，对应道具未放入列表。':
+        'Steam DLC conversion finished: {kept} / {total} items usable ({packs} packs).\n\n'
+        'The folder has been set and saved as the DLC folder. Music and stage DLC are not supported yet, so their items are not listed.',
 }
 
 LANG = choose_language()

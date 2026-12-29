@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import runpy
+import multiprocessing
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,14 @@ sys.path.insert(0, str(RUNTIME / 'scripts'))
 
 def dispatch():
     """--run / --script: the packaged exe acting as Python for run.py and its scripts."""
+    # Child processes spawned by ProcessPoolExecutor (Steam DLC conversion) re-run DW8XL.exe; handle them here.
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == '--steam-dlc':
+        # Import steam_dlc as a normal module (not runpy's temporary __main__) so ProcessPoolExecutor
+        # workers can unpickle convert_file by module name.
+        sys.argv = ['steam_dlc.py'] + sys.argv[2:]
+        import steam_dlc
+        sys.exit(steam_dlc.main())
     if len(sys.argv) > 1 and sys.argv[1] == '--run':
         sys.argv = [str(RUNTIME / 'run.py')] + sys.argv[2:]
         runpy.run_path(sys.argv[0], run_name='__main__')
@@ -58,6 +67,7 @@ import tkinter as tk                                   # noqa: E402  (not needed
 from tkinter import filedialog, messagebox, scrolledtext, ttk   # noqa: E402
 
 import game_profiles                                   # noqa: E402
+import steam_dlc                                       # noqa: E402
 import i18n                                            # noqa: E402
 from i18n import tr                                    # noqa: E402
 import diagnostics                                     # noqa: E402
@@ -83,7 +93,7 @@ INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rc
                 'block_title_combo': '0',
                 'mouse_camera': '0', 'mouse_aim_sensitivity': '100',
                 'temporal_aa': 'off', 'frame_generation': '0', 'object_motion': '1',
-                'render_resolution': 'native', 'camera_distance': '100', 'soldier_detail': '100',
+                'render_resolution': 'native', 'camera_distance': '100', 'soldier_detail': '100', 'soldier_shadow': '100',
                 'output_res': '1920x1080',
                 'glyph_style': 'auto', 'glyph_variant': 'drawn', 'depth_of_field': '1', 'dof_strength': '100', 'preset': '0', 'shadow_detail': '0',
                 'dlss_preset': 'default'}
@@ -144,7 +154,10 @@ LANGUAGES = [('auto', '自动 / Auto'), ('zh', '中文'), ('en', 'English')]   #
 CAMERA_DISTANCES = [('100', tr('默认')), ('115', '115%'), ('130', '130%'), ('150', '150%'), ('175', '175%'),
                     ('200', '200%')]
 # dw8xl.ini soldier_detail: how far away common soldiers keep their full model (Soldier Detail patch).
-SOLDIER_DETAILS = [('100', tr('默认')), ('150', '150%'), ('200', '200%')]
+SOLDIER_DETAILS = [('100', tr('默认')), ('150', '150%'), ('200', '200%'), ('300', '300%'), ('400', '400%'),
+                   ('500', '500%')]
+# dw8xl.ini soldier_shadow: how far away soldiers cast shadows (Soldier Shadow Distance patch).
+SOLDIER_SHADOWS = [('100', tr('默认')), ('150', '150%')]
 
 # Keyboard rows: (PS4 button, action in DW8XL).
 KEY_ROWS = [
@@ -225,6 +238,42 @@ def write_ini(changes):
             done.add(key)
     lines += [f'{k}={v}' for k, v in changes.items() if k not in done]
     INI.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def ini_widget_values():
+    """What the settings page shows for dw8xl.ini: {name in Launcher.v: value}."""
+    ini = {**INI_DEFAULTS, **{k: v for k, v in read_ini().items() if k in INI_DEFAULTS}}
+    return {
+        'display': dict(DISPLAY_MODES).get(ini['display_mode'], tr('窗口')),
+        'show_fps': ini['show_fps'] == '1',
+        'anisotropy': ini['anisotropy'] if ini['anisotropy'] in ANISOTROPY else '16',
+        'fxaa': ini['fxaa'] == '1',
+        'temporal_aa': dict(TEMPORAL_AA).get(ini['temporal_aa'], tr('关')),
+        'preset': dict(PRESETS).get(ini['preset'], PRESETS[0][1]),
+        'dlss_preset': dict(DLSS_MODELS).get(
+            ini['dlss_preset'].upper() if ini['dlss_preset'] != 'default' else 'default', DLSS_MODELS[0][1]),
+        'frame_gen': ini['frame_generation'] == '1',
+        'object_motion': ini['object_motion'] == '1',
+        'rcas': ini['rcas'] == '1',
+        'rcas_strength': int(ini['rcas_strength'] or 75),
+        'depth_of_field': ini['depth_of_field'] != '0',
+        'shadow_detail': dict(SHADOW_DETAILS).get(ini['shadow_detail'], SHADOW_DETAILS[0][1]),
+        'dof_strength': int(ini['dof_strength'] or 100),
+        'vibration': int(ini['vibration'] or 100),
+        'pad_speaker': int(ini['pad_speaker'] or 0),
+        'block_title_combo': ini['block_title_combo'] == '1',
+        'mouse_lock': ini['mouse_lock'] == '1',
+        'mouse_camera': ini['mouse_camera'] == '1',
+        'mouse_aim_sensitivity': int(ini['mouse_aim_sensitivity'] or 100),
+        'glyph_style': dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1]),
+        'glyph_variant': dict(GLYPH_VARIANTS).get(ini['glyph_variant'], GLYPH_VARIANTS[0][1]),
+        # A size the list has not got (set by hand) is shown as it is and kept.
+        'aspect': dict(ASPECTS).get(ini['render_resolution'], ini['render_resolution']),
+        'output_res': output_label(ini['render_resolution'], ini['output_res']),
+        'camera_distance': dict(CAMERA_DISTANCES).get(ini['camera_distance'], ini['camera_distance']),
+        'soldier_detail': dict(SOLDIER_DETAILS).get(ini['soldier_detail'], tr('默认')),
+        'soldier_shadow': dict(SOLDIER_SHADOWS).get(ini['soldier_shadow'], tr('默认')),
+    }
 
 
 def game_info(folder):
@@ -335,6 +384,36 @@ def game_command():
     if exe.name.lower() == 'pythonw.exe' and (exe.parent / 'python.exe').is_file():
         exe = exe.parent / 'python.exe'
     return [str(exe), str(RUNTIME / 'run.py')]
+
+
+def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, executable=None):
+    """Command converting Steam DLC in a child process. In a packaged build it runs the exe's built-in
+    --steam-dlc entry (imports steam_dlc normally so ProcessPoolExecutor workers work). Progress is read
+    from a JSON file because stdout of a --windowed exe is not reliable."""
+    if frozen is None:
+        frozen = FROZEN
+    if executable is None:
+        executable = sys.executable
+    common = [str(res), str(out_dir), '--language', language, '--progress-file', str(progress_file)]
+    if frozen:
+        return [executable, '--steam-dlc'] + common
+    script = str(RUNTIME / 'scripts' / 'steam_dlc.py')
+    exe = Path(executable)
+    if exe.name.lower() == 'pythonw.exe' and (exe.parent / 'python.exe').is_file():
+        exe = exe.parent / 'python.exe'
+    return [str(exe), script] + common
+
+
+def dlc_progress_info(path):
+    """(fraction 0..1 or None, status text) read from steam_dlc's JSON progress file (worker thread safe)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, tr('正在准备转换 Steam DLC…')
+    done, total = data.get('done', 0), data.get('total', 0)
+    if not total:
+        return 0.0, tr('正在准备转换 Steam DLC…')
+    return done / total, tr('正在转换 Steam DLC：{done} / {total} 个文件…').format(done=done, total=total)
 
 
 def open_path(path):
@@ -485,7 +564,6 @@ class Launcher(tk.Tk):
                     pass
                 break
         self.cfg = load_config()
-        ini = {**INI_DEFAULTS, **{k: v for k, v in read_ini().items() if k in INI_DEFAULTS}}
         self.events = queue.Queue()
         self.busy = False
         self.build_file = None
@@ -496,37 +574,8 @@ class Launcher(tk.Tk):
             'addcont_dir': tk.StringVar(value=self.cfg['addcont_dir']),
             'voice_dir': tk.StringVar(value=self.cfg.get('voice_dir', '')), 'voice_status': tk.StringVar(),
             'use_update': tk.BooleanVar(value=bool(self.cfg['use_update'])),
-            'display': tk.StringVar(value=dict(DISPLAY_MODES).get(ini['display_mode'], tr('窗口'))),
             'vsync': tk.BooleanVar(value=bool(self.cfg['vsync'])),
-            'show_fps': tk.BooleanVar(value=ini['show_fps'] == '1'),
             'gamma': tk.DoubleVar(value=float(self.cfg['gamma'])),
-            'anisotropy': tk.StringVar(value=ini['anisotropy'] if ini['anisotropy'] in ANISOTROPY else '16'),
-            'fxaa': tk.BooleanVar(value=ini['fxaa'] == '1'),
-            'temporal_aa': tk.StringVar(value=dict(TEMPORAL_AA).get(ini['temporal_aa'], tr('关'))),
-            'preset': tk.StringVar(value=dict(PRESETS).get(ini['preset'], PRESETS[0][1])),
-            'dlss_preset': tk.StringVar(value=dict(DLSS_MODELS).get(ini['dlss_preset'].upper() if ini['dlss_preset'] != 'default'
-                                                                     else 'default', DLSS_MODELS[0][1])),
-            'frame_gen': tk.BooleanVar(value=ini['frame_generation'] == '1'),
-            'object_motion': tk.BooleanVar(value=ini['object_motion'] == '1'),
-            'rcas': tk.BooleanVar(value=ini['rcas'] == '1'),
-            'rcas_strength': tk.IntVar(value=int(ini['rcas_strength'] or 75)),
-            'depth_of_field': tk.BooleanVar(value=ini['depth_of_field'] != '0'),
-            'shadow_detail': tk.StringVar(value=dict(SHADOW_DETAILS).get(ini['shadow_detail'], SHADOW_DETAILS[0][1])),
-            'dof_strength': tk.IntVar(value=int(ini['dof_strength'] or 100)),
-            'vibration': tk.IntVar(value=int(ini['vibration'] or 100)),
-            'pad_speaker': tk.IntVar(value=int(ini['pad_speaker'] or 0)),
-            'block_title_combo': tk.BooleanVar(value=ini['block_title_combo'] == '1'),
-            'mouse_lock': tk.BooleanVar(value=ini['mouse_lock'] == '1'),
-            'mouse_camera': tk.BooleanVar(value=ini['mouse_camera'] == '1'),
-            'mouse_aim_sensitivity': tk.IntVar(value=int(ini['mouse_aim_sensitivity'] or 100)),
-            'glyph_style': tk.StringVar(value=dict(GLYPH_STYLES).get(ini['glyph_style'], GLYPH_STYLES[0][1])),
-            'glyph_variant': tk.StringVar(value=dict(GLYPH_VARIANTS).get(ini['glyph_variant'], GLYPH_VARIANTS[0][1])),
-            # A size the list has not got (set by hand) is shown as it is and kept.
-            'aspect': tk.StringVar(value=dict(ASPECTS).get(ini['render_resolution'], ini['render_resolution'])),
-            'output_res': tk.StringVar(value=output_label(ini['render_resolution'], ini['output_res'])),
-            'camera_distance': tk.StringVar(value=dict(CAMERA_DISTANCES).get(ini['camera_distance'],
-                                                                              ini['camera_distance'])),
-            'soldier_detail': tk.StringVar(value=dict(SOLDIER_DETAILS).get(ini['soldier_detail'], tr('默认'))),
             'perf_stats': tk.BooleanVar(value=bool(self.cfg['perf_stats'])),
             'shared_memory': tk.BooleanVar(value=bool(self.cfg['shared_memory'])),
             'diagnostics': tk.BooleanVar(value=bool(self.cfg['diagnostics'])),
@@ -540,6 +589,9 @@ class Launcher(tk.Tk):
             'addcont_status': tk.StringVar(), 'pad_speaker_text': tk.StringVar(),
             'task': tk.StringVar(value=tr('就绪')),
         }
+        for name, value in ini_widget_values().items():
+            kind = {bool: tk.BooleanVar, int: tk.IntVar}.get(type(value), tk.StringVar)
+            self.v[name] = kind(value=value)
         self.key_vars = {b: tk.StringVar(value=self.cfg['keys'].get(b, '')) for b, _ in KEY_ROWS}
         pad_names = dict(PAD_BUTTONS)
         self.pad_vars = {b: tk.StringVar(value=pad_names[self.cfg['pad'].get(b, PAD_SDL_DEFAULT[b])])
@@ -774,11 +826,21 @@ class Launcher(tk.Tk):
         dlc_browse = ttk.Button(dlc, text=tr('浏览…'), command=lambda: self.pick_dir('addcont_dir', self.check_addcont))
         dlc_browse.grid(row=0, column=1, padx=4)
         for widget in (dlc_entry, dlc_browse):
-            self.tip(widget, tr('DLC 必须是已经解包的文件夹（加密的 PKG 不能直接用）。'))
+            self.tip(widget, tr('支持解包好的 PS4 DLC 文件夹（16 位编号子目录），也支持 Steam 版游戏的 RES 目录或游戏根目录'
+                                '（识别后点下方按钮转换）。加密的 PKG 不能直接用。'))
         self.dlc_label = ttk.Label(dlc, textvariable=self.v['addcont_status'], foreground='#555',
                                    justify='left', wraplength=600)
         self.dlc_label.grid(row=1, column=0, columnspan=2, sticky='w')
         self.wrap_labels.append(self.dlc_label)
+        dlc_tools = ttk.Frame(dlc)
+        dlc_tools.grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        self.steam_convert_btn = ttk.Button(dlc_tools, text=tr('转换 Steam DLC…'), command=self.convert_steam_dlc)
+        self.steam_convert_btn.pack(side='left')
+        self.tip(self.steam_convert_btn, tr('把 Steam 版的原始 DLC（RES 下的数字编号文件）转换成 PS4 版能读的文件夹，'
+                                            '输出到 UserData\\steam-dlc 并自动设为当前 DLC 目录。不会改动原文件。'))
+        self.dlc_progress = ttk.Progressbar(dlc_tools, mode='determinate', length=240)
+        self.dlc_progress.pack(side='left', padx=(12, 0))
+        self.dlc_progress.pack_forget()
         # Voices from another release (GitHub #36): its LINKDATA, read in place of the game's voices.
         voice = ttk.LabelFrame(page, text=tr('语音数据（可选）'), padding=6)
         voice.grid(row=3, column=0, sticky='ew', pady=(6, 0))
@@ -913,8 +975,12 @@ class Launcher(tk.Tk):
         self.tip(soldiers, tr('小兵离镜头多远时还显示完整模型（带护甲和头盔）；更远的换成游戏自带的简化模型。'
                               '调大后人多的战斗更吃 CPU 和显卡。'))
         self.row(page, 15, tr('士兵细节距离'), soldiers)
-        self.note(page, 16, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
-        self.note(page, 17, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
+        soldier_shadows = ttk.Combobox(page, textvariable=self.v['soldier_shadow'], state='readonly',
+                                       width=8, values=[n for _, n in SOLDIER_SHADOWS])
+        self.tip(soldier_shadows, tr('小兵离镜头多远时还有影子。再远就超出游戏阴影贴图的范围了，所以最多 150%。'))
+        self.row(page, 16, tr('士兵影子距离'), soldier_shadows)
+        self.note(page, 17, tr('以上设置都在下次启动游戏时生效；把鼠标停在选项上会显示详细说明。'))
+        self.note(page, 18, tr('游戏中 Alt+Enter 切换窗口 / 无边框全屏；Insert 或手柄 LT + 按下右摇杆打开设置菜单（可退出游戏）；'
                               'Alt+F4 直接退出。'))
 
     def page_keys(self, page):
@@ -1179,9 +1245,17 @@ class Launcher(tk.Tk):
             self.dlc_label.config(foreground='#b00000')
             return
         if not labels:
-            self.v['addcont_status'].set(
-                tr('没有找到 DLC。请选 addcont 或其中 {title_id} 这一级；每个 DLC 是一个以 16 位编号命名的'
-                   '子文件夹，而且要先解包。').format(title_id=title_id))
+            res, lang, count = steam_dlc.find_steam_res(folder)
+            if res:
+                lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
+                self.v['addcont_status'].set(tr(
+                    '识别到 Steam 版原始 DLC（{count} 个数据包，语言 {lang}），尚未转换。'
+                    '点下方「转换 Steam DLC…」，转换完成后会自动使用。').format(
+                        count=count, lang=lang_names.get(lang, lang)))
+            else:
+                self.v['addcont_status'].set(
+                    tr('没有找到 DLC。请选 PS4 解包 DLC 的 addcont（或其中 {title_id} 一级），'
+                       '也可以直接选 Steam 版的 RES 文件夹进行转换。').format(title_id=title_id))
             self.dlc_label.config(foreground='#a06000')
             return
         names = tr('、').join(p.name for p in labels[:6]) + ('…' if len(labels) > 6 else '')
@@ -1190,6 +1264,87 @@ class Launcher(tk.Tk):
         else:
             text = tr('找到 {count} 个 DLC（在 {folder} 里）：{names}').format(
                 count=len(labels), folder=where.name, names=names)
+        self.v['addcont_status'].set(text)
+        self.dlc_label.config(foreground='#555')
+
+    def convert_steam_dlc(self):
+        if self.busy:
+            messagebox.showinfo(TITLE, tr('另一个任务正在进行。'))
+            return
+        folder = self.v['addcont_dir'].get().strip()
+        res, lang, count = (None, None, 0)
+        if folder and Path(folder).is_dir():
+            res, lang, count = steam_dlc.find_steam_res(folder)
+        if res is None:
+            chosen = filedialog.askdirectory(title=tr('选择 Steam 版游戏的 RES 文件夹（或游戏根目录）'))
+            if not chosen:
+                return
+            res, lang, count = steam_dlc.find_steam_res(chosen)
+        if res is None:
+            messagebox.showerror(TITLE, tr('这个文件夹里没有找到 Steam 版 DLC 的 INFO 文件（形如 316440T.bin）。'))
+            return
+        out_dir = DATA / 'steam-dlc'
+        lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
+        if not messagebox.askokcancel(TITLE, tr(
+                '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
+                '不会修改 Steam 原文件。目前支持服装、坐骑、武器和基地建筑；音乐和地图还不能转换，'
+                '对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。').format(
+                    src=res, lang=lang_names.get(lang, lang), count=count, out=out_dir)):
+            return
+        progress_file = DATA / 'steam-dlc-progress.json'
+        log_path = DATA / 'steam-dlc-convert.log'
+        progress_file.unlink(missing_ok=True)
+        cmd = steam_dlc_command(res, out_dir, lang, progress_file)
+        self.dlc_summary = None
+
+        def work():
+            with open(log_path, 'w', encoding='utf-8') as log:
+                process = subprocess.Popen(cmd, cwd=str(RUNTIME), stdout=log, stderr=subprocess.STDOUT,
+                                           creationflags=NO_WINDOW)
+                last_text = ''
+                while process.poll() is None:
+                    fraction, text = dlc_progress_info(progress_file)
+                    if text != last_text:
+                        last_text = text
+                        self.events.put(('call', lambda f=fraction, t=text: self.show_dlc_progress(f, t)))
+                    time.sleep(0.5)
+            if process.returncode != 0:
+                raise RuntimeError(tr('Steam DLC 转换失败（退出代码 {code}），详情见 {log}').format(
+                    code=process.returncode, log=log_path))
+            try:
+                data = json.loads(progress_file.read_text(encoding='utf-8'))
+                self.dlc_summary = data.get('summary')
+            except (OSError, ValueError):
+                self.dlc_summary = None
+            if not self.dlc_summary:
+                raise RuntimeError(tr('转换程序没有写出结果汇总，详情见 {log}').format(log=log_path))
+
+        def done(error):
+            self.dlc_progress.pack_forget()
+            self.steam_convert_btn.config(state='normal')
+            if error:
+                self.check_addcont()
+                messagebox.showerror(TITLE, str(error))
+                return
+            self.v['addcont_dir'].set(str(out_dir))
+            self.cfg['addcont_dir'] = str(out_dir)
+            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+            self.check_addcont()
+            self.v['task'].set(tr('Steam DLC 转换完成'))
+            messagebox.showinfo(TITLE, tr(
+                'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
+                '已设为当前 DLC 目录并保存。音乐和地图 DLC 尚未支持，对应道具未放入列表。').format(
+                    kept=self.dlc_summary.get('items_kept', 0), total=self.dlc_summary.get('items_total', 0),
+                    packs=self.dlc_summary.get('packs', 0)))
+
+        self.dlc_progress['value'] = 0
+        self.dlc_progress.pack(side='left', padx=(12, 0))
+        self.steam_convert_btn.config(state='disabled')
+        self.run_task(work, done)
+
+    def show_dlc_progress(self, fraction, text):
+        if fraction is not None:
+            self.dlc_progress['value'] = fraction * 100
         self.v['addcont_status'].set(text)
         self.dlc_label.config(foreground='#555')
 
@@ -1557,6 +1712,7 @@ class Launcher(tk.Tk):
         aspect = self.aspect_key()
         output_res = output_value(aspect, self.v['output_res'].get())
         write_ini({'display_mode': {n: k for k, n in DISPLAY_MODES}.get(self.v['display'].get(), 'windowed'),
+                   'vsync': int(self.v['vsync'].get()),
                    'anisotropy': self.v['anisotropy'].get(), 'fxaa': int(self.v['fxaa'].get()),
                    'rcas': int(self.v['rcas'].get()), 'rcas_strength': int(self.v['rcas_strength'].get()),
                    'depth_of_field': int(self.v['depth_of_field'].get()),
@@ -1579,7 +1735,8 @@ class Launcher(tk.Tk):
                    'output_res': output_res,
                    'camera_distance': {n: k for k, n in CAMERA_DISTANCES}.get(self.v['camera_distance'].get(),
                                                                              self.v['camera_distance'].get()),
-                   'soldier_detail': {n: k for k, n in SOLDIER_DETAILS}.get(self.v['soldier_detail'].get(), '100')})
+                   'soldier_detail': {n: k for k, n in SOLDIER_DETAILS}.get(self.v['soldier_detail'].get(), '100'),
+                   'soldier_shadow': {n: k for k, n in SOLDIER_SHADOWS}.get(self.v['soldier_shadow'].get(), '100')})
         self.v['task'].set(tr('设置已保存'))
 
     def environment(self):
@@ -1660,8 +1817,21 @@ class Launcher(tk.Tk):
     def game_ended(self, code):
         self.deiconify()
         self.play_button.config(state='normal')
+        self.reload_ini()
         if code:
             self.show_exit_error(code, keep_crash_log())
+
+    def reload_ini(self):
+        """Takes over what the in-game menu changed: the next save() writes every value shown here, and
+        used to put the ones from before the game back (GitHub #43: the overlay was off again)."""
+        for name, value in ini_widget_values().items():
+            if self.v[name].get() != value:
+                self.v[name].set(value)
+        vsync = read_ini().get('vsync', '')   # the launcher's own copy (launcher.json) goes to the game
+        if vsync in ('0', '1') and self.cfg['vsync'] != (vsync == '1'):
+            self.cfg['vsync'] = vsync == '1'
+            self.v['vsync'].set(self.cfg['vsync'])
+            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
 
     def show_exit_error(self, code, saved=None):
         """The reason in plain words, what to try and the log lines it is based on

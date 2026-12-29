@@ -677,7 +677,8 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
-    if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+    /* A jump into data (8: execute) is never page tracking: resolving it would retry it forever. */
+    if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2 && record->ExceptionInformation[0]!=8) {
         /* GPU page tracking (write-protected guest pages) is resolved first. */
         if (gpu_enabled && sanctuarygpu_handle_fault(info,(void *)record->ExceptionInformation[1])) {
             if (profiling) profile_fault_site((uintptr_t)info->ContextRecord->Rip);
