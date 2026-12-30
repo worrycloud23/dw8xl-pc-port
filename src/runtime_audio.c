@@ -214,8 +214,8 @@ typedef struct {
     int stats;
     uint64_t stat_start_ns, stat_last_ns, stat_max_gap_ns; /* SANCTUARY_AUDIO_STATS */
     unsigned stat_starved, stat_buffers; int stat_min_queued;
-    /* GitHub #26: a pad speaker port playing on a controller's audio device (0: the PC's). */
-    SDL_AudioDeviceID pad_device; int pad_channels; uint64_t pad_probe_ns;
+    /* GitHub #26: a pad speaker port playing on a controller's audio device (0: muted or the PC's). */
+    SDL_AudioDeviceID pad_device; int pad_channels, pad_routed; uint64_t pad_probe_ns;
 } Port;
 typedef struct { uint16_t output; uint8_t channel, reserved; int16_t volume; uint16_t reroute; uint64_t flag, reserved64[2]; } PortState;
 _Static_assert(sizeof(PortState)==32,"AudioOut port state layout");
@@ -299,15 +299,32 @@ static SDL_AudioDeviceID pad_speaker_device(char *name, size_t size) {
     SDL_free(ids);
     return found;
 }
-/* Puts a pad speaker port on the controller (percent > 0 and one is connected) or back on the
-   PC's device; looked up again every 3 s, so plugging the controller in or out is followed.
-   Called with p->lock held. */
+/* GitHub #56: keep the controller speaker port silent unless a USB controller audio device is
+   active, so voices already on port 0 are not played twice on the PC's speakers. Set
+   SANCTUARY_PAD_SPEAKER_PC=1 to route port 4 back to the PC's default playback device. */
+static int pad_speaker_pc_fallback(void) {
+    static int mode=-1;
+    if (mode<0) { const char *e=getenv("SANCTUARY_PAD_SPEAKER_PC"); mode=e && e[0]=='1'; }
+    return mode;
+}
+/* Puts a pad speaker port on the controller (percent > 0 and one is connected) or mutes it
+   (or routes back to the PC's device when SANCTUARY_PAD_SPEAKER_PC=1); looked up again every 3 s,
+   so plugging the controller in or out is followed. Called with p->lock held. */
 static void pad_speaker_route(Port *p, int percent) {
     char name[256]="";
     SDL_AudioDeviceID device=0;
     if (percent>0 && p->channels<=2) {
         device=pad_speaker_device(name,sizeof(name));
         p->pad_probe_ns=now_ns()+3000000000u;
+    }
+    if (!pad_speaker_pc_fallback() && !device) {
+        if (p->stream) { SDL_DestroyAudioStream(p->stream); p->stream=NULL; }
+        const int changed=p->pad_device!=0 || !p->pad_routed;
+        p->pad_device=0; p->pad_channels=0; p->pad_routed=1;
+        if (changed)
+            printf("Runtime: controller speaker sounds (port %d) -> muted (%s)\n",(int)(p-ports),
+                   percent>0 ? "no USB controller speaker" : "off");
+        return;
     }
     if (p->stream && device==p->pad_device) return;
     for (int attempt=0;attempt<2;++attempt) {
@@ -324,12 +341,17 @@ static void pad_speaker_route(Port *p, int percent) {
         if (p->stream || !device) {
             p->pad_device=p->stream ? device : 0;
             p->pad_channels=p->stream && device ? channels : 0;
+            p->pad_routed=1;
             if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
             printf("Runtime: controller speaker sounds (port %d) -> %s\n",(int)(p-ports),
                    p->pad_device ? name : p->stream ? "the PC's speakers" : "nothing (no audio device)");
             return;
         }
         fprintf(stderr,"Runtime: controller audio device '%s' failed (%s)\n",name,SDL_GetError());
+        if (!pad_speaker_pc_fallback()) {
+            p->stream=NULL; p->pad_device=0; p->pad_channels=0; p->pad_routed=1;
+            return;
+        }
         device=0;
     }
 }
@@ -386,7 +408,7 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     p->used=1; p->type=type; p->channels=channels[format]; p->is_float=format>=3 && format!=6;
     p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
     for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
-    if (sdl_audio()) {
+    if (sdl_audio() && (type!=4 || pad_speaker_pc_fallback())) {
         SDL_AudioSpec device; int device_frames;
         p->downmix=p->channels==8 && SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&device,&device_frames)
                    && device.channels==2;
@@ -405,7 +427,7 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     ++ports_opened;
     pthread_mutex_unlock(&table_lock);
     printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames%s)\n",id,type,p->channels,p->is_float ? "float" : "s16",length,
-           p->downmix ? ", downmixed to stereo" : "");
+           p->downmix ? ", downmixed to stereo" : (type==4 && !p->stream && sdl_ready>0) ? ", controller speaker muted until USB device" : "");
     return (type<<16) | id | 0x20000000;
 }
 static ABI int32_t audio_close(int32_t handle) {
@@ -447,7 +469,8 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         if (p->downmix) bytes=downmix_stereo(converted,(size_t)p->frames,p->is_float);
         if (p->type==4 && sdl_ready>0) {
             const int percent=sanctuarygpu_pad_speaker_percent();
-            if (percent>0 ? now_ns()>=p->pad_probe_ns : p->pad_device!=0) pad_speaker_route(p,percent);
+            if (percent>0 ? now_ns()>=p->pad_probe_ns : (p->pad_device!=0 || (!pad_speaker_pc_fallback() && p->stream!=NULL)))
+                pad_speaker_route(p,percent);
             if (p->pad_device) bytes=pad_speaker_frames(p,converted,percent);
         }
         if (p->dump) fwrite(converted,1,bytes,p->dump);

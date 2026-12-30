@@ -1,3 +1,4 @@
+import math
 import struct
 import sys
 from pathlib import Path
@@ -95,6 +96,41 @@ def test_model():
     assert (stride, count) == (48, 3)
     tangent = struct.unpack_from('<4f', parts[0x10004], 16 + 32)
     assert abs(sum(v * v for v in tangent[:3]) - 1) < 1e-6 and abs(tangent[2]) < 1e-6
+
+
+def test_rigid_submesh_gets_rigid_flag():
+    """Submeshes without BLENDWEIGHT (1) or BLENDINDICES (2) must have bit 1 set (53 -> 55)."""
+    v_rigid = b''.join(struct.pack('<8f', v, 0, 0, 0, 0, 1, 0.5, 0.5) for v in range(3))
+    v_skin = b''.join(struct.pack('<3f4B5f', v, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0.5, 0.5) for v in range(3))
+    buffers = (struct.pack('<4I', 0, 32, 3, 0) + v_rigid +
+               struct.pack('<4I', 0, 36, 3, 0) + v_skin)
+    layouts = (
+        struct.pack('<III16H', 1, 0, 4,
+                    0, 0, 2, 0, 0, 12, 2, 3, 0, 24, 1, 5, 0, 24, 1, 6) +
+        struct.pack('<III20H', 1, 1, 5,
+                    0, 0, 2, 0, 0, 12, 5, 2, 0, 16, 2, 3, 0, 28, 1, 5, 0, 28, 1, 6))
+    submeshes = (
+        struct.pack('<14I', 53, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 3, 0, 3) +
+        struct.pack('<14I', 53, 1, 0, 0, 0, 0, 0, 0, 1, 4, 0, 3, 0, 3))
+    group = [struct.pack('<9I', 0, shadow, 0, 1, 0, 0, 1, 0xffffffff, 0) + name.ljust(16, b'\0') +
+             struct.pack('<5I', 0, 0xffffffff, 2, 0, 1) for shadow, name in enumerate((b'STD', b'SHADOW'))]
+    parts = [
+        section(0x10001, 1, bytes(4) + struct.pack('<16f', *[1] * 7, 0, 1, 1, 1, 10, 0, 0, 0, 0)),
+        section(0x10002, 1, struct.pack('<4I6H', 0, 1, 1, 0, 0, 0, 1, 4, 4, 4)),
+        section(0x10003, 1, struct.pack('<I', 0)),
+        section(0x10004, 2, buffers),
+        section(0x10005, 2, layouts),
+        section(0x10008, 2, submeshes),
+        section(0x10009, 2, b''.join(group))]
+    body = b'DX9\0' + bytes(28) + struct.pack('<I', len(parts)) + b''.join(parts)
+    geometry = b'GM1G4400' + struct.pack('<I', 12 + len(body)) + body
+    model_sec = b'_M1G6300' + struct.pack('<4I', 24 + len(geometry), 24, 0, 1) + geometry
+    colour = (2, bytes.fromhex('1008220000102110'), bytes.fromhex('0c0000000000000001000000'),
+              alpha_block(255, 127, INDICES) + bytes(8))
+    model, _ = dlc.split(dlc.convert(dlc.join([model_sec, dlc.write_textures([colour])])))
+    out_parts = {p[0]: p for p in dlc.split_geometry(model[24:])[0]}
+    out_sub = [struct.unpack_from('<14I', out_parts[0x10008][2], 56 * k)[0] for k in range(2)]
+    assert out_sub == [55, 53]
 
 
 def test_normal_maps_have_a_record():
@@ -288,7 +324,8 @@ def test_second_conversion_replaces_the_first(tmp_path, monkeypatch):
             (folder / kind / name).write_bytes(b'old')
     monkeypatch.setattr(sys, 'argv', ['steam_dlc.py', str(source), str(output), '--jobs', '1'])
     assert dlc.main() == 0
-    assert [p.name for p in (first / 'DATA').iterdir()] == ['00001.bin']
+    # 00002 converted fine and stays on disk for direct file-number loads even though item 2 is left out
+    assert [p.name for p in sorted((first / 'DATA').iterdir())] == ['00001.bin', '00002.bin']
     assert dlc.data_numbers((first / 'INFO' / '1.bin').read_bytes()) == {1}
     assert not second.exists()
 
@@ -302,6 +339,112 @@ def test_items_without_data_are_left_out():
     assert dlc.without_items(info, set()) is info
     assert dlc.split(dlc.without_items(info, {5, 3})) == [item(1, 2)]
     assert dlc.without_items(info, {1, 3, 4}) is None
+    assert dlc.split(dlc.without_items(info, {2, 3}, keep={3})) == [item(3), item(4, 5)]
+
+
+def test_stage_items_stay_when_only_terrain_shader_pack_is_missing(tmp_path, monkeypatch):
+    def item(number, *files):
+        return dlc.join([struct.pack('<II', number, len(files)) + b''.join(struct.pack('<II', n, 4) for n in files)])
+    source, output = tmp_path / 'RES', tmp_path / 'out'
+    source.mkdir()
+    # item 0x5e8: stage table 6378 plus terrain bundle 6778; item 5: music file 6
+    (source / '1T.bin').write_bytes(dlc.join([item(0x5e8, 6378, 6778), item(5, 6)]))
+    (source / 'D06378T.bin').write_bytes(b'XL13' + bytes(12))
+    (source / 'D06778T.bin').write_bytes(dlc.join([b'GT1G0600' + bytes(12), b'LHSK7110' + bytes(12)]))
+    (source / 'D00006T.bin').write_bytes(b'KOVS' + bytes(12))
+    monkeypatch.setattr(sys, 'argv', ['steam_dlc.py', str(source), str(output), '--jobs', '1'])
+    assert dlc.main() == 0
+    folder = output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC'
+    assert dlc.data_numbers((folder / 'INFO' / '1.bin').read_bytes()) == {6378, 6778, 11591}
+    assert (folder / 'DATA' / '06378.bin').read_bytes() == b'XL13' + bytes(12)
+    assert (folder / 'DATA' / '11591.bin').read_bytes() == dlc.stage_light_probe()
+    assert not (folder / 'DATA' / '06778.bin').exists()
+
+
+def test_convert_stage_builds_ps4_terrain_bundle(monkeypatch):
+    def gt1g_pool(width_exp, height_exp, count):
+        header = bytes((0x10, 6, (height_exp << 4) | width_exp, 0x10)) + bytes.fromhex('00102110')
+        pixels = bytes(8 * ((1 << width_exp) // 4) * ((1 << height_exp) // 4))
+        textures = [(0, header, dlc.PIC_EXTRA, pixels) for _ in range(count)]
+        return dlc.write_textures(textures, 0)
+
+    def sky_pool():
+        header = bytes.fromhex('1106330011112110')
+        return dlc.write_textures([(0, header, dlc.PIC_EXTRA, bytes(6 * 32))] * 2, 0)
+
+    sarg = b'SARG' + bytes(124)
+    parts = [
+        gt1g_pool(8, 8, 3),       # 0: outer GT1G pool
+        b'KFTK0620' + bytes(200),  # 1: material table (kept verbatim, embedded GT1G stays platform 0)
+        sky_pool(),               # 2: two cube maps
+        gt1g_pool(6, 8, 2),       # 3
+        gt1g_pool(8, 8, 1),       # 4
+        b'LHSK7110' + bytes(50),  # 5..7: PC DirectX grass shaders
+        b'LHSK7110' + bytes(50),
+        b'LHSK7110' + bytes(50),
+        dlc.join([sarg, dlc.write_textures([colour_of(9)])]),  # 8: grass parameters + grass atlas GT1G
+    ]
+    donors = (b'_S2G1000s5', b'_S2G1000s6', b'_S2G1000s7')
+    monkeypatch.setattr(dlc, 'stage_shaders', lambda gd: donors)
+    out = dlc.convert(dlc.join(parts), gamedata='/fake/gamedata')
+    got = dlc.split(out)
+    assert len(got) == 9
+    expected_kftk = bytearray(parts[1])
+    expected_kftk[0x93] = 1
+    assert got[1] == bytes(expected_kftk)  # KFTK0620 patched only with PS4 _S2G flag 0x93=1
+    assert tuple(got[5:8]) == donors
+    for i, expected_count in ((0, 3), (2, 2), (3, 2), (4, 1)):
+        size, table, count, platform = struct.unpack_from('<4I', got[i], 8)
+        assert platform == 11 and count == expected_count
+    sub8 = dlc.split(got[8])
+    assert sub8[0] == sarg and struct.unpack_from('<2I', sub8[1], 16) == (4, 11)
+
+
+def test_convert_stage_patches_kftk_flag_missing_normals_and_technique_ids(monkeypatch):
+    def gt1g_pool(width_exp, height_exp, count):
+        header = bytes((0x10, 6, (height_exp << 4) | width_exp, 0x10)) + bytes.fromhex('00102110')
+        pixels = bytes(8 * ((1 << width_exp) // 4) * ((1 << height_exp) // 4))
+        return dlc.write_textures([(0, header, dlc.PIC_EXTRA, pixels) for _ in range(count)], 0)
+
+    def sky_pool():
+        header = bytes.fromhex('1106330011112110')
+        return dlc.write_textures([(0, header, dlc.PIC_EXTRA, bytes(6 * 32))] * 2, 0)
+
+    c0, c1, c2, c3, c4, c5, v6, v7 = 2, 0, 0, 0, 1, 4, 16, 16
+    cnt5_off = 0xb0 + c0 * 0x20
+    gt1g1 = cnt5_off + c5 * 0x18 + c4 * 8 + v6 + v7
+    kftk = bytearray(gt1g1)
+    kftk[0:8] = b'KFTK0620'
+    struct.pack_into('<I', kftk, 20, gt1g1)
+    struct.pack_into('<8I', kftk, 0x24, c0, c1, c2, c3, c4, c5, v6, v7)
+    kftk[0x93] = 0
+    struct.pack_into('<HHI', kftk, 0xb0, 0, 1, 0x01010001)
+    struct.pack_into('<HHI', kftk, 0xb0 + 0x20, 2, 0xffff, 0x01010000)
+    for i, tid in enumerate((0x0000, 0x2015, 0x2101, 0x3004)):
+        struct.pack_into('<H', kftk, cnt5_off + i * 0x18, tid)
+
+    parts = [
+        gt1g_pool(8, 8, 3),
+        bytes(kftk),
+        sky_pool(),
+        gt1g_pool(6, 8, 2),
+        gt1g_pool(8, 8, 1),
+        b'LHSK7110' + bytes(50),
+        b'LHSK7110' + bytes(50),
+        b'LHSK7110' + bytes(50),
+        dlc.join([b'SARG' + bytes(124), dlc.write_textures([colour_of(9)])]),
+    ]
+    donors = (b'_S2G1000s5', b'_S2G1000s6', b'_S2G1000s7')
+    monkeypatch.setattr(dlc, 'stage_shaders', lambda gd: donors)
+    got = dlc.split(dlc.convert(dlc.join(parts), gamedata='/fake/gamedata'))
+
+    assert len(got[1]) == len(parts[1])
+    assert got[1][0x93] == 1
+    assert struct.unpack_from('<2I', got[0], 16) == (4, 11)
+    assert struct.unpack_from('<HHI', got[1], 0xb0) == (0, 1, 0x01010001)
+    assert struct.unpack_from('<HHI', got[1], 0xb0 + 0x20) == (2, 3, 0x01010001)
+    remapped = tuple(struct.unpack_from('<H', got[1], cnt5_off + i * 0x18)[0] for i in range(4))
+    assert remapped == (0x0000, 0x2115, 0x2111, 0x3104)
 
 
 def test_info_files_only_numeric_app_ids(tmp_path):
@@ -363,3 +506,463 @@ def test_main_refuses_output_inside_source(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['steam_dlc.py', str(source), str(source / 'out')])
     with pytest.raises(ValueError):
         dlc.main()
+
+
+# --- _A2G -> _A1G motions and bare GT1G interface pictures (synthetic data, no game files) ---
+
+
+def pack_vec(x, y, z, exp=3):
+    """Encode three numbers into one _A2G 64-bit coefficient word (inverse of packed_vector)."""
+    scale = 2.0 ** (exp - 27) * 4096
+    out = exp << 60
+    for pos, value in ((40, x), (20, y), (0, z)):
+        k = round(value / scale)
+        assert -2 ** 19 <= k < 2 ** 19
+        out |= (k & 0xfffff) << pos
+    return out
+
+
+def make_a2g(tracks_by_bone, fps=60, frames=60):
+    """Build a minimal _A2G0300. tracks_by_bone: {bone: [(kind, [(end, (cx, cy, cz)), ...])]} where
+    each cx/cy/cz is a (const, linear, quad, cubic) coefficient tuple over the segment's 0..1 param."""
+    bones = sorted(tracks_by_bone)
+    nb = len(bones)
+    tracks_off = 28 + 4 * nb
+    entries, body, segments = [], bytearray(), []
+    for bone in bones:
+        rel = len(body) // 4
+        tlist = tracks_by_bone[bone]
+        entries.append(len(tlist) | (bone << 4) | (rel << 16))
+        for kind, segs in tlist:
+            first = len(segments)  # first/count/records count 32-byte (4 x u64) segment records
+            keys = [0] + [s[0] for s in segs[:-1]]  # stored u16s are segment start frames
+            body += struct.pack('<HHI', kind, len(segs), first)
+            body += struct.pack('<%dH' % len(keys), *keys)
+            if len(keys) % 2:
+                body += b'\0\0'
+            for _, (cx, cy, cz) in segs:
+                segments.append(struct.pack('<4Q', *(
+                    pack_vec(cx[d], cy[d], cz[d]) for d in range(4))))
+    track_bytes = len(body)
+    coef = b''.join(segments)
+    records = segments
+    header = b'_A2G0300' + struct.pack('<IfHHII', 0, fps, frames, nb << 4, track_bytes, len(records))
+    return header + struct.pack('<%dI' % nb, *entries) + bytes(body) + coef
+
+
+def parse_a1g(data):
+    """{bone: (op, channels)} with channels as [(keys*4 floats, key end times)] + duration."""
+    assert data[:8] == b'_A1G2400' and len(data) % 16 == 0
+    dur, = struct.unpack_from('<f', data, 16)
+    nb, = struct.unpack_from('<H', data, 0x30)
+    chans = {2: 4, 4: 7, 6: 10}
+    bones = {}
+    for k in range(nb):
+        bone, at = struct.unpack_from('<II', data, 0x34 + 8 * k)
+        at = 0x30 + at * 16
+        op, = struct.unpack_from('<I', data, at)
+        ch = []
+        for i in range(chans[op]):
+            n, off = struct.unpack_from('<II', data, at + 4 + 8 * i)
+            off = at + off * 16
+            vals = struct.unpack_from('<%df' % (4 * n), data, off)
+            ends = struct.unpack_from('<%df' % n, data, off + 16 * n)
+            ch.append((vals, ends))
+        bones[bone] = (op, ch)
+    return dur, bones
+
+
+def eval_a1g_channel(channel, t):
+    vals, ends = channel
+    idx = next((i for i, e in enumerate(ends) if t <= e + 1e-6), len(ends) - 1)
+    start = ends[idx - 1] if idx else 0.0
+    u = (t - start) / (ends[idx] - start) if ends[idx] > start else 0.0
+    a, b, c, d = vals[4 * idx:4 * idx + 4]
+    return ((a * u + b) * u + c) * u + d
+
+
+def test_motion_a2g_to_a1g_quaternion_translation_duration_and_root():
+    # Bone 5 rotates around Z by a linearly growing angle 0 -> pi/2 over 60 frames (1 s) and
+    # translates linearly along X from 0 to 1; _A2G rotation segment stores angle*t in 0..1 param.
+    angle = 1.57079632679
+    # rotation vector around Z = angle*u over 1 s -> axis tuple (z) has linear coefficient angle
+    rot = [(60, ((0.0,) * 4, (0.0,) * 4, (0.0, angle, 0.0, 0.0)))]
+    move = [(30, ((0.0, 1.0, 0.0, 0.0),) * 3), (60, ((1.0, 0.5, 0.0, 0.0),) * 3)]
+    src = make_a2g({5: [(0, rot), (1, move)]}, fps=60, frames=60)
+    out = dlc.convert(src)
+    assert b'_A2G' not in out
+    dur, bones = parse_a1g(out)
+    assert abs(dur - 1.0) < 1e-5
+    assert set(bones) == {0, 5}  # PS4 motions carry an identity root bone 0
+    root_op, root_ch = bones[0]
+    assert root_op == 4
+    assert eval_a1g_channel(root_ch[3], 0.5) == pytest.approx(1.0)  # quaternion w = 1
+    op, ch = bones[5]
+    assert op == 4 and len(ch) == 7
+    for t in (0.0, 0.1, 0.25, 0.5, 0.75, 1.0):
+        half = t * angle / 2
+        assert eval_a1g_channel(ch[0], t) == pytest.approx(0.0, abs=1e-3)
+        assert eval_a1g_channel(ch[1], t) == pytest.approx(0.0, abs=1e-3)
+        assert eval_a1g_channel(ch[2], t) == pytest.approx(math.sin(half), abs=1e-3)
+        assert eval_a1g_channel(ch[3], t) == pytest.approx(math.cos(half), abs=1e-3)
+    # piecewise translation check (0->0.5s: 0 to 1, 0.5->1s: 1 to 1.5)
+    assert eval_a1g_channel(ch[4], 0.25) == pytest.approx(0.5, abs=1e-4)
+    assert eval_a1g_channel(ch[4], 0.75) == pytest.approx(1.25, abs=1e-4)
+    for _, ends in ch:
+        assert ends[-1] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_motion_a2g_in_nested_container_keeps_pack_paths():
+    rot = [(10, ((0.0, 0.0, 0.3, 0.0),) * 3)]
+    m = dlc.convert_motion(make_a2g({1: [(0, rot)]}, fps=30, frames=30))
+    inner = dlc.join([b'XL\x13\x00' + bytes(8), make_a2g({1: [(0, rot)]}, fps=30, frames=30)])
+    outer = dlc.join([b'HEAD' + bytes(12), inner])
+    out = dlc.convert(outer)
+    parts = dlc.split(out)
+    inner_parts = dlc.split(parts[1])
+    assert [len(inner_parts), parts[0][:4], inner_parts[0][:4]] == [2, b'HEAD', b'XL\x13\x00']
+    assert inner_parts[1][:4] == b'_A1G'
+    assert dlc.convert(m) == m  # already converted motions pass through unchanged
+
+
+def untile32(data, width, height):
+    out = bytearray(len(data))
+    pos = 0
+    for top in range(0, height, 8):
+        for left in range(0, width, 8):
+            for m, p in enumerate(dlc.MORTON_POS):
+                src = pos + m * 4
+                x, y = left + (p & 7), top + (p >> 3)
+                dst = (y * width + x) * 4
+                out[dst:dst + 4] = data[src:src + 4]
+            pos += 256
+    return bytes(out)
+
+
+def test_tile32_matches_untile_and_preserves_bgra_bytes():
+    width, height = 16, 16
+    pixels = b''.join(bytes((x % 256, y % 256, (x * y) % 256, 255)) for y in range(height) for x in range(width))
+    assert untile32(dlc.tile32(pixels, width, height), width, height) == pixels
+    with pytest.raises(dlc.Unsupported):
+        dlc.tile32(pixels[:-4], width, height)
+
+
+def test_weapon_and_square_icons_layout_and_channel_order():
+    pytest.importorskip('PIL.Image')
+    # weapon: solid BGRA (blue=10, green=20, red=200, alpha=255) in 256x128
+    bgra = bytes((10, 20, 200, 255))
+    src = dlc.write_textures([(0, bytes.fromhex('1001780011112110'), dlc.PIC_EXTRA, bgra * (256 * 128))], 0)
+    out = dlc.convert(src)
+    # read_textures refuses platform 11, so clear the platform word on a copy before reading
+    assert out[:8] == b'GT1G0600'
+    assert struct.unpack_from('<4I', out, 8)[3] == 11
+    # temporarily clear platform word to reuse the parser
+    patched = bytearray(out)
+    struct.pack_into('<I', patched, 20, 0)
+    t = dlc.read_textures(bytes(patched))[0]
+    assert t[1].hex() == '100a890011112110' and t[2] == dlc.PIC_EXTRA
+    assert len(t[3]) == 512 * 256 * 4 and len(out) == 524344
+    raw = untile32(t[3], 512, 256)
+    # (0,0) and (383,191) inside 1.5x area are the solid colour; (400, 0) outside 384x192 is transparent
+    assert raw[0:4] == bgra and raw[(191 * 512 + 383) * 4:][:4] == bgra
+    assert raw[(0 * 512 + 400) * 4:][:4] == bytes(4)
+    # square: same check for 256x256 -> 512x512
+    src_sq = dlc.write_textures([(0, bytes.fromhex('1001880011112110'), dlc.PIC_EXTRA, bgra * (256 * 256))], 0)
+    out_sq = dlc.convert(src_sq)
+    patched = bytearray(out_sq)
+    struct.pack_into('<I', patched, 20, 0)
+    t = dlc.read_textures(bytes(patched))[0]
+    assert t[1].hex() == '100a990011112110' and len(out_sq) == 1048632
+    raw = untile32(t[3], 512, 512)
+    assert raw[(383 * 512 + 383) * 4:][:4] == bgra and raw[(400 * 512 + 400) * 4:][:4] == bytes(4)
+
+
+def solid_bc3(width, height, rgba):
+    a = rgba[3]
+    c = ((rgba[0] * 31 // 255) << 11) | ((rgba[1] * 63 // 255) << 5) | (rgba[2] * 31 // 255)
+    blk = bytes((a, a)) + bytes(6) + struct.pack('<HHI', c, c, 0)
+    return blk * ((width // 4) * (height // 4))
+
+
+def test_title_and_wall_pictures_sizes_and_layout():
+    pytest.importorskip('PIL.Image')
+    # title: 512x64 BC3 solid red (R=255,G=0,B=0 -> byte2 of 0xa? BC3 decoded is RGB then encoded to BC3)
+    src = dlc.write_textures([(0, bytes.fromhex('1008690011112110'), dlc.PIC_EXTRA,
+                              solid_bc3(512, 64, (255, 0, 0, 255)))], 0)
+    out = dlc.convert(src)
+    assert struct.unpack_from('<4I', out, 8)[3] == 11 and len(out) == 131128
+    patched = bytearray(out); struct.pack_into('<I', patched, 20, 0)
+    t = dlc.read_textures(bytes(patched))[0]
+    assert t[1].hex() == '10627a0000102110'
+    # untangle PS4 block order back to row-major blocks and decode with Pillow
+    order = dlc.block_order(256, 32)
+    rm = bytearray(len(t[3]))
+    for pos, idx in enumerate(order):
+        rm[idx * 16:(idx + 1) * 16] = t[3][pos * 16:(pos + 1) * 16]
+    im = dlc.dds_image(bytes(rm), 1024, 128, True)
+    alpha = im.getchannel('A')
+    # scaled content pasted at (0, 0) with size (768, 96): alpha > 128 box
+    xs = [x for x in range(1024) if max(alpha.getpixel((x, y)) for y in (10, 50, 80)) > 128]
+    assert min(xs) in (0, 1) and max(xs) in (766, 767, 768)
+    r, g, b, _ = im.getpixel((10, 10))
+    assert r > 250 and g < 5 and b < 5  # RGB preserved in BC3
+
+    # wall_pic: 512x256 BC3 -> 1024x512 BC3 (0x62), 1.5x pasted at (0, 0), transparent margins
+    src2 = dlc.write_textures([(0, bytes.fromhex('1008890000102110'), dlc.PIC_EXTRA,
+                               solid_bc3(512, 256, (200, 30, 10, 255)))], 0)
+    out2 = dlc.convert(src2)
+    patched = bytearray(out2); struct.pack_into('<I', patched, 20, 0)
+    t2 = dlc.read_textures(bytes(patched))[0]
+    assert t2[1].hex() == '10629a0000102110' and len(t2[3]) == 256 * 128 * 16  # 1024x512 BC3
+    order2 = dlc.block_order(256, 128)
+    rm2 = bytearray(len(t2[3]))
+    for pos, idx in enumerate(order2):
+        rm2[idx * 16:(idx + 1) * 16] = t2[3][pos * 16:(pos + 1) * 16]
+    im2 = dlc.dds_image(bytes(rm2), 1024, 512, True)
+    r2, g2, b2, a2 = im2.getpixel((10, 10))
+    assert r2 > 190 and g2 < 45 and b2 < 25 and a2 > 250
+    assert im2.getpixel((800, 400)) == (0, 0, 0, 0)
+
+    # wall_tiles: 15 BC1 tiles -> 40 32-bit tiles
+    bc1 = struct.pack('<HHI', 0xF800, 0xF800, 0) * (64 * 64)  # pure red RGB565
+    src3 = dlc.write_textures([(0, bytes.fromhex('1006880011112110'), dlc.PIC_EXTRA, bc1)] * 15, 0)
+    out3 = dlc.convert(src3)
+    patched = bytearray(out3); struct.pack_into('<I', patched, 20, 0)
+    t3 = dlc.read_textures(bytes(patched))
+    assert len(t3) == 40 and all(x[1].hex() == '100a880000102110' for x in t3)
+    assert len(out3) == 10486908
+    # first tile row 0, first 8x8 pixel block -> B=0, R=255
+    raw0 = untile32(t3[0][3], 256, 256)
+    assert raw0[0] == 0 and raw0[2] > 250
+
+
+def test_unknown_bare_g1t_left_unchanged():
+    other = dlc.write_textures([(0, bytes.fromhex('1001040011112110'), dlc.PIC_EXTRA, bytes(1024))], 0)
+    assert dlc.convert(other) == other
+
+
+def test_arrange_keeps_all_faces_of_a_cube_map():
+    # 32x32 BC1, one level: 64 blocks for each of the six faces; the PS4 stores eight faces.
+    faces = [struct.pack('<64Q', *range(100 * f, 100 * f + 64)) for f in range(6)]
+    header = bytes.fromhex('1106550011112110')
+    _, new, _, pixels = dlc.arrange((0, header, b'', b''.join(faces)))
+    assert new == bytes.fromhex('1160550011112110')
+    assert len(pixels) == 8 * 512
+    for f in range(6):
+        single = dlc.arrange((0, b'\x10' + header[1:], b'', faces[f]))[3]
+        assert pixels[512 * f:512 * f + 512] == single
+    assert pixels[6 * 512:] == bytes(1024)
+    with pytest.raises(dlc.Unsupported):
+        dlc.arrange((0, header, b'', b''.join(faces[:1])))
+
+
+def bc1_texels(word):
+    a, b, bits = word & 0xffff, word >> 16 & 0xffff, word >> 32
+    rgb = [(c >> 11, c >> 5 & 63, c & 31) for c in (a, b)]
+    mix = ((2, 1, 3), (1, 2, 3)) if a > b else ((1, 1, 2), (0, 0, 1))
+    palette = rgb + [tuple((m * x + n * y) / d for x, y in zip(*rgb)) for m, n, d in mix]
+    return [palette[bits >> 2 * k & 3] for k in range(16)]
+
+
+def test_ground_normals_get_the_strength_of_the_colour():
+    colour = (0, bytes.fromhex('1008330000202211'), b'', b''.join(struct.pack('<QQ', 100 + k, k) for k in range(4)))
+    normal = (3, bytes.fromhex('1006330000202211'), b'', struct.pack('<4Q', *(0x1234567800000000 | 5 << 16 | 9,) * 4))
+    alone = (3, bytes.fromhex('1006440000202211'), b'', bytes(128))
+    new = dlc.ground_textures([colour, normal, alone])
+    assert new[0] == colour and new[2] == alone
+    assert new[1][1] == bytes.fromhex('1008330000202211')
+    assert struct.unpack('<8Q', new[1][3])[0::2] == (100, 101, 102, 103)
+    assert new[1][3][8:16] == normal[3][:8]
+
+
+def test_three_colour_blocks_keep_their_ends():
+    # a < b: indices 0 and 1 are the ends, 2 the middle
+    word = 10 | 40000 << 16 | sum((0, 1, 2)[k % 3] << 2 * k for k in range(16)) << 32
+    new, = struct.unpack('<Q', dlc.four_colours(struct.pack('<Q', word)))
+    old = bc1_texels(word)
+    for k, texel in enumerate(bc1_texels(new)):
+        if k % 3 < 2:
+            assert texel == old[k]
+        else:
+            assert all(abs(x - y) <= 11 for x, y in zip(texel, old[k]))
+
+
+def test_sky_becomes_linear_with_smaller_levels():
+    white = struct.pack('<HHI', 0xffff, 0, 0)
+    pixels = b''.join(white * 4 if face == 2 else bytes(32) for face in range(6))
+    flag, header, _, out = dlc.sky_cube((0, bytes.fromhex('1106330011112110'), b'', pixels))
+    assert header == bytes.fromhex('410d330000102110')
+    assert len(out) == 4 * 8 * 64 * 16
+    for level in range(4):
+        face = out[(level * 8 + 2) * 1024:(level * 8 + 3) * 1024]
+        assert struct.unpack_from('<4f', face) == (1.0, 1.0, 1.0, 1.0)
+        assert struct.unpack_from('<4f', out, level * 8 * 1024) == (0.0, 0.0, 0.0, 1.0)
+
+
+def test_pictures_of_a_map_keep_their_size():
+    extra = bytes.fromhex('0c0000000000000000000001')
+    tiles = dlc.write_textures([(0, bytes.fromhex('1006880011112110'), extra, bytes(32768))] * 40)
+    new = dlc.convert(tiles)
+    assert len(new) == 28 + 40 * 4 + 40 * 4 + 40 * (20 + 65536)
+    assert new[28 + 320:28 + 328] == bytes.fromhex('1062880000102110')
+    new = dlc.convert(dlc.write_textures([(0, bytes.fromhex('1008a90000102110'), extra, bytes(524288))]))
+    assert new[36:44] == bytes.fromhex('1062a90000102110')
+
+
+def map_objects(models, textures):
+    pack = b'MDLK0001' + struct.pack('<I', len(models)) + b'PADD' + b''.join(models)
+    head = struct.pack('<2I', 1, len(pack))
+    return dlc.join([head + bytes(8) + pack, dlc.write_textures(textures)])
+
+
+def test_map_objects():
+    sets = [[(0, 0, 1, 4), (1, 1, 17, 0)]]
+    light = (0, bytes.fromhex('1006550000102111'), bytes.fromhex('0c0000000000000000000001'), bytes(512))
+    source = map_objects([scenery_model(b'STD-Lm', sets)], [colour_of(100), light])
+    new = dlc.convert(source)
+    models, g1t = dlc.split(new)
+    count, size = struct.unpack_from('<2I', models)
+    assert count == 1 and len(models) == 16 + size and models[16:20] == b'MDLK'
+    assert struct.unpack_from('<2I', g1t, 16) == (7, 11)
+    _, sections, _ = dlc.model_sections(models[32:])
+    part = {p[0]: p for p in dlc.split_geometry(sections[-1])[0]}
+    assert b'PBB-Lm\0' in bytes(part[0x10009][2])
+    assert [t[:4] for t in dlc.texture_sets(part)[0]] == [(0, 0, 1, 1), (6, 0, 2, 25), (1, 1, 17, 0)]
+
+
+def test_join_keeps_the_alignment_of_the_original():
+    head = struct.pack('<7I', 3, 32, 5, 48, 0, 48, 7) + bytes(4)
+    source = head + b'aaaaa' + bytes(11) + b'ccccccc'
+    assert dlc.split(source) == [b'aaaaa', b'', b'ccccccc']
+    new = dlc.join([b'x' * 21, b'', b'y' * 3], source)
+    assert dlc.split(new) == [b'x' * 21, b'', b'y' * 3]
+    assert struct.unpack_from('<I', new, 4)[0] == 32 and struct.unpack_from('<I', new, 20)[0] == 64
+    tight = dlc.join([b'aaaaa', b'bb'])
+    assert dlc.join(dlc.split(tight), tight) == tight
+
+
+def test_stage_light_probe_layout():
+    probe = dlc.stage_light_probe()
+    assert len(probe) == 144
+    assert probe[:4] == b'PL1G'
+    version, total_size, total_probes = struct.unpack_from('<III', probe, 4)
+    assert (version, total_size, total_probes) == (0x50, 144, 1)
+    cell_xyz = struct.unpack_from('<3f', probe, 0x10)
+    min_xyz = struct.unpack_from('<3f', probe, 0x1c)
+    assert cell_xyz == (200000.0, 200000.0, 200000.0)
+    assert min_xyz == (-100000.0, -100000.0, -100000.0)
+    assert struct.unpack_from('<HHHBBHH', probe, 0x28) == (1, 1, 1, 1, 1, 1, 1)
+    entry = struct.unpack_from('<8I', probe, 0x40)
+    assert entry[1] == 1 and entry[2] == 0 and entry[3] == 48 and entry[4] == 0
+    pos = struct.unpack_from('<3f', probe, 0x60)
+    grid_index, unk10 = struct.unpack_from('<II', probe, 0x6c)
+    sh = probe[0x74:0x8f]
+    assert pos[1] < 0 and grid_index == 0 and unk10 == 0 and len(sh) == 27
+
+
+def make_info_item(item_number, files, extra=b'meta'):
+    part0 = struct.pack('<II', item_number, len(files)) + b''.join(
+        struct.pack('<II', n, sz) for n, sz in files)
+    return dlc.join([part0, extra])
+
+
+def test_with_stage_probes_registers_stage_items_idempotently():
+    info = dlc.join([
+        make_info_item(0x5e8, [(6338, 16)]),   # 316866 stage -> 11591
+        make_info_item(0x5fc, [(6358, 16)]),   # 316448 stage -> 11611
+        make_info_item(0x1229, [(9000, 16)]),  # second range -> 0x1229 + 0x3b7e = 19879
+        make_info_item(0x5ce, [(3950, 16)]),   # mount, unchanged
+        make_info_item(0x610, [(7652, 16)]),   # base/building, unchanged
+    ])
+    updated, extras = dlc.with_stage_probes(info)
+    assert [(n, len(blob)) for n, blob in extras] == [(11591, 144), (11611, 144), (0x1229 + 0x3b7e, 144)]
+    items = dlc.split(updated)
+    assert dlc.item_files(items[0]) == [6338, 11591]
+    assert struct.unpack_from('<II', dlc.split(items[0])[0], 8 + 8) == (11591, 144)
+    assert dlc.item_files(items[1]) == [6358, 11611]
+    assert dlc.item_files(items[2]) == [9000, 0x1229 + 0x3b7e]
+    assert dlc.item_files(items[3]) == [3950]
+    assert dlc.item_files(items[4]) == [7652]
+    assert dlc.split(items[0])[1] == b'meta'
+    again, extras2 = dlc.with_stage_probes(updated)
+    assert again == updated and extras2 == []
+
+
+def test_main_writes_stage_probe_data_and_info(tmp_path, monkeypatch):
+    src = tmp_path / 'RES'
+    out = tmp_path / 'out'
+    src.mkdir()
+    (src / '316866T.bin').write_bytes(dlc.join([make_info_item(0x5e8, [(6338, 16)])]))
+    (src / 'D06338T.bin').write_bytes(b'x' * 16)
+    monkeypatch.setattr('sys.argv', ['steam_dlc.py', str(src), str(out), '--language', 'T', '--jobs', '1'])
+    assert dlc.main() == 0
+    dlc_dir = out / 'DW8XLDLC00316866' / 'USRDIR' / 'DLC'
+    probe_path = dlc_dir / 'DATA' / '11591.bin'
+    assert probe_path.is_file() and probe_path.stat().st_size == 144
+    assert probe_path.read_bytes() == dlc.stage_light_probe()
+    info = (dlc_dir / 'INFO' / '316866.bin').read_bytes()
+    items = dlc.split(info)
+    assert len(items) == 1 and dlc.item_files(items[0]) == [6338, 11591]
+
+
+def test_stage_info_ofni_converts_nine_presets_and_preserves_lights():
+    w, h, nlights, c1, c2 = 2, 2, 2, 1, 1
+    header = bytearray(0x80)
+    header[0:4] = b'OFNI'
+    struct.pack_into('<4I', header, 4, 1, w, h, nlights)
+    struct.pack_into('<2H', header, 0x74, c1, c2)
+    table = bytes(range(256))[:1] * (w * h * 32 + 0x800 + 0x200 + c1 * 4 + c2 * 8)
+    pos = 0x80 + len(table)
+
+    steam_presets = []
+    for i in range(9):
+        p = bytearray(0x1f0)
+        struct.pack_into('<4f', p, 0x000, 0.1 * i, 0.2 * i, 0.3 * i, 1.0)
+        struct.pack_into('<24f', p, 0x010, *[float(i * 100 + k) for k in range(24)])
+        struct.pack_into('<8f', p, 0x070, *[float(i * 10 + k + 1) for k in range(8)])
+        struct.pack_into('<4f', p, 0x090, 0.2 + i * 0.05, 0.3 + i * 0.05, 0.4 + i * 0.05, 0.9)
+        struct.pack_into('<4f', p, 0x0a0, 1000.0 + i * 100, 20000.0 + i * 500, 0.0, 0.0)
+        p[0x0b0:0x1e0] = bytes([(i + k) % 256 for k in range(0x130)])
+        struct.pack_into('<4I', p, 0x1e0, i, i + 1, 1, 0)
+        steam_presets.append(bytes(p))
+
+    lights = b''.join(struct.pack('<16f', *[float(j * 16 + k) for k in range(16)]) for j in range(nlights))
+    sentinel = struct.pack('<4I', *(0x499602d2,) * 4)
+    ofni = bytes(header) + table + b''.join(steam_presets) + lights + sentinel
+    cok = b'_COK0100' + bytes(16)
+    sub = b'sub'
+    src = dlc.join([ofni, cok, sub])
+
+    out = dlc.convert(src)
+    parts = dlc.split(out)
+    assert len(parts) == 3
+    assert parts[1] == cok and parts[2] == sub
+    out_ofni = parts[0]
+    assert len(out_ofni) == len(ofni) + 9 * 0x100
+    assert out_ofni[:pos] == ofni[:pos]
+
+    for i, sp in enumerate(steam_presets):
+        pp = out_ofni[pos + i * 0x2f0:pos + (i + 1) * 0x2f0]
+        assert pp[0x000:0x00c] == sp[0x000:0x00c]
+        assert pp[0x00c:0x010] == b'\0\0\0\0'
+        assert struct.unpack_from('<4f', pp, 0x010) == (1.0, 1.0, 1.0, 0.0)
+        assert pp[0x020:0x080] == sp[0x010:0x070]
+        assert pp[0x080:0x0a0] == bytes(32)
+        assert pp[0x0a0:0x0c0] == sp[0x070:0x090]
+        fr, fg, fb, fmax = struct.unpack_from('<4f', sp, 0x090)
+        fnear, ffar = struct.unpack_from('<2f', sp, 0x0a0)
+        expected_fog = struct.pack('<16f', fr, fg, fb, 0.0, fr, fg, fb, 0.0,
+                                   0.0, 4.0, fmax, fnear, ffar, 0.0, 0.0, 0.0)
+        assert pp[0x0c0:0x100] == expected_fog
+        assert pp[0x100:0x230] == sp[0x0b0:0x1e0]
+        assert pp[0x230:0x2e0] == dlc.STAGE_INFO_PBR_DEFAULTS
+        assert pp[0x2e0:0x2f0] == sp[0x1e0:0x1f0]
+
+    tail_at = pos + 9 * 0x2f0
+    assert out_ofni[tail_at:tail_at + len(lights)] == lights
+    assert out_ofni[tail_at + len(lights):] == sentinel
+    assert dlc.convert(out) == out
+
+    bad_src = dlc.join([ofni[:-16], cok, sub])
+    with pytest.raises(dlc.Unsupported):
+        dlc.convert(bad_src)

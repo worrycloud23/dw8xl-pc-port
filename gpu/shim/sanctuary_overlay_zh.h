@@ -26,7 +26,7 @@ inline constexpr Translation ChineseTexts[] = {
     {"Vibration", "振动"},
     {"Strength of the controller's vibration. 0% turns it off.", "手柄振动的强度。0% 为关闭。"},
     {"Controller speaker", "手柄喇叭"},
-    {"Plays the game's controller-speaker sounds (voices, weapon hits) on a PS4 / PS5 controller connected by USB. 0% keeps them on the PC's speakers.", "用 USB 连接的 PS4 / PS5 手柄播放游戏的手柄喇叭声音（语音、打击声）。0% 时从电脑音箱播放。"},
+    {"Plays the game's controller-speaker sounds (voices, weapon hits) on a PS4 / PS5 controller connected by USB. 0% (or Bluetooth / no USB controller) mutes this port so voices do not double on the PC's speakers.", "用 USB 连接的 PS4 / PS5 手柄播放游戏的手柄喇叭声音（语音、打击声）。0% 或蓝牙/未连接 USB 手柄时静音，避免与电脑音箱的主声道语音重复叠加。"},
     {"Block return to title", "防止误回标题画面"},
     {"Start and Back pressed together return the game to its title screen. On: only the one pressed first counts.", "游戏里同时按 Start 和 Back 会直接回到标题画面。打开后只有先按下的那个键有效。"},
     {"Keep mouse in window", "鼠标锁定在窗口内"},

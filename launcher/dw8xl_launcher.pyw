@@ -386,7 +386,7 @@ def game_command():
     return [str(exe), str(RUNTIME / 'run.py')]
 
 
-def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, executable=None):
+def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, executable=None, game_dir=None):
     """Command converting Steam DLC in a child process. In a packaged build it runs the exe's built-in
     --steam-dlc entry (imports steam_dlc normally so ProcessPoolExecutor workers work). Progress is read
     from a JSON file because stdout of a --windowed exe is not reliable."""
@@ -395,6 +395,8 @@ def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, execut
     if executable is None:
         executable = sys.executable
     common = [str(res), str(out_dir), '--language', language, '--progress-file', str(progress_file)]
+    if game_dir:  # the shaders of the maps come from the user's own game files
+        common += ['--gamedata', str(game_dir)]
     if frozen:
         return [executable, '--steam-dlc'] + common
     script = str(RUNTIME / 'scripts' / 'steam_dlc.py')
@@ -1048,12 +1050,13 @@ class Launcher(tk.Tk):
 
         def speaker_text(*_):
             percent = int(self.v['pad_speaker'].get())
-            self.v['pad_speaker_text'].set(f'{percent}%' if percent else tr('关（在电脑上播放）'))
+            self.v['pad_speaker_text'].set(f'{percent}%' if percent else tr('关（静音）'))
         self.v['pad_speaker'].trace_add('write', speaker_text)
         speaker_text()
         self.row(page, 13, tr('手柄喇叭'), speaker)
         self.tip(speaker, tr('把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，'
-                             '数值是音量；0 = 留在电脑音箱里。蓝牙连接的手柄不支持。'))
+                             '数值是音量；0 = 关闭（不输出到电脑音箱，避免语音重复叠加）。蓝牙连接的手柄不支持，'
+                             '也不会回退到电脑音箱。'))
         self.row(page, 14, tr('鼠标'), ttk.Checkbutton(page, variable=self.v['mouse_lock'], text=tr('把鼠标锁在游戏窗口内')))
         camera = ttk.Checkbutton(page, variable=self.v['mouse_camera'], text=tr('移动鼠标转动视角'))
         self.row(page, 15, '', camera)
@@ -1287,14 +1290,14 @@ class Launcher(tk.Tk):
         lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
         if not messagebox.askokcancel(TITLE, tr(
                 '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
-                '不会修改 Steam 原文件。目前支持服装、坐骑、武器和基地建筑；音乐和地图还不能转换，'
+                '不会修改 Steam 原文件。目前支持服装、坐骑、武器、基地建筑和地图；音乐还不能转换，'
                 '对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。').format(
                     src=res, lang=lang_names.get(lang, lang), count=count, out=out_dir)):
             return
         progress_file = DATA / 'steam-dlc-progress.json'
         log_path = DATA / 'steam-dlc-convert.log'
         progress_file.unlink(missing_ok=True)
-        cmd = steam_dlc_command(res, out_dir, lang, progress_file)
+        cmd = steam_dlc_command(res, out_dir, lang, progress_file, game_dir=self.v['game_dir'].get().strip() or self.cfg.get('game_dir'))
         self.dlc_summary = None
 
         def work():
@@ -1333,7 +1336,7 @@ class Launcher(tk.Tk):
             self.v['task'].set(tr('Steam DLC 转换完成'))
             messagebox.showinfo(TITLE, tr(
                 'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
-                '已设为当前 DLC 目录并保存。音乐和地图 DLC 尚未支持，对应道具未放入列表。').format(
+                '已设为当前 DLC 目录并保存。音乐 DLC 尚未支持，对应道具未放入列表。').format(
                     kept=self.dlc_summary.get('items_kept', 0), total=self.dlc_summary.get('items_total', 0),
                     packs=self.dlc_summary.get('packs', 0)))
 

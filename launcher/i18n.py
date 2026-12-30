@@ -282,10 +282,11 @@ EN = {
     'PS4 港版原样（B=○ 确认 / A=✕ 返回）': 'As on the Asian PS4 (B=○ confirm / A=✕ back)',
     '震动强度': 'Vibration',
     '手柄喇叭': 'Controller speaker',
-    '把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，数值是音量；0 = 留在电脑音箱里。蓝牙连接的手柄不支持。':
+    '把游戏送往手柄喇叭的声音（人声、兵器碰撞）放到用 USB 连接的 PS4 / PS5 手柄上，数值是音量；0 = 关闭（不输出到电脑音箱，避免语音重复叠加）。蓝牙连接的手柄不支持，也不会回退到电脑音箱。':
         "Plays the game's controller-speaker sounds (voices, weapon hits) on a PS4 / PS5 controller "
-        "connected by USB; the value is the volume, 0 keeps them on the PC's speakers. Not over Bluetooth.",
-    '关（在电脑上播放）': "Off (on the PC's speakers)",
+        "connected by USB; the value is the volume. 0 (or Bluetooth / no USB controller) mutes this "
+        "port instead of playing on the PC's speakers so voices do not double.",
+    '关（静音）': 'Off (muted)',
     '鼠标': 'Mouse',
     '把鼠标锁在游戏窗口内': 'Keep the mouse inside the game window',
     '防止误回标题画面': 'Block return to title',
@@ -603,19 +604,19 @@ EN = {
     '这个文件夹里没有找到 Steam 版 DLC 的 INFO 文件（形如 316440T.bin）。':
         'No Steam DLC INFO files (like 316440T.bin) were found in this folder.',
     '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
-    '不会修改 Steam 原文件。目前支持服装、坐骑、武器和基地建筑；音乐和地图还不能转换，对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
+    '不会修改 Steam 原文件。目前支持服装、坐骑、武器、基地建筑和地图；音乐还不能转换，对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
         'Convert Steam DLC into PS4 add-on folders?\n\nSource: {src}\nLanguage: {lang} ({count} packs)\nOutput: {out}\n\n'
-        'Original Steam files are not changed. Costumes, mounts, weapons and base buildings are supported; music and stages '
-        'cannot be converted yet, and their items are left out. When finished the output folder is set and saved as the DLC folder.',
+        'Original Steam files are not changed. Costumes, mounts, weapons, base buildings and stages are supported; music '
+        'cannot be converted yet, and its items are left out. When finished the output folder is set and saved as the DLC folder.',
     '正在准备转换 Steam DLC…': 'Preparing Steam DLC conversion…',
     '正在转换 Steam DLC：{done} / {total} 个文件…': 'Converting Steam DLC: {done} / {total} files…',
     'Steam DLC 转换失败（退出代码 {code}），详情见 {log}': 'Steam DLC conversion failed (exit code {code}); see {log}',
     '转换程序没有写出结果汇总，详情见 {log}': 'The converter wrote no summary; see {log}',
     'Steam DLC 转换完成': 'Steam DLC conversion finished',
     'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
-    '已设为当前 DLC 目录并保存。音乐和地图 DLC 尚未支持，对应道具未放入列表。':
+    '已设为当前 DLC 目录并保存。音乐 DLC 尚未支持，对应道具未放入列表。':
         'Steam DLC conversion finished: {kept} / {total} items usable ({packs} packs).\n\n'
-        'The folder has been set and saved as the DLC folder. Music and stage DLC are not supported yet, so their items are not listed.',
+        'The folder has been set and saved as the DLC folder. Music DLC is not supported yet, so its items are not listed.',
 }
 
 LANG = choose_language()

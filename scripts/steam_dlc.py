@@ -1,17 +1,21 @@
 """Turn the add-on files of the Steam version (RES/<app id><E|J|T>.bin and RES/D<number><E|J|T>.bin)
 into add-on folders the PS4 version reads: <label>/USRDIR/DLC/INFO and DATA/<number>.bin.
 
-INFO files, pictures and most other data are the same in both versions. Character and weapon models
+INFO files and most other data are the same in both versions. Character and weapon models
 name shaders the PS4 version does not have (STD-*, EYE-P) and keep opacity and specular strength in
 one alpha channel, so their materials are rewritten for the PS4 shaders (PBB-*). Their textures
-have half the size of the PS4 ones, which the game does not accept: see SLOTS.
+have half the size of the PS4 ones, which the game does not accept: see SLOTS. Interface pictures
+are redrawn at the PS4 sizes (the content sits 1.5 times as large at the top left) and new weapon
+motions (_A2G) are turned into the quaternion curves (_A1G) the PS4 version plays.
 """
 import argparse
 import json
+import math
 import multiprocessing
 import os
 import struct
 import sys
+import zlib
 from array import array
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
@@ -94,12 +98,23 @@ def split(data):
     return parts
 
 
-def join(parts):
-    offset, table = 4 + 8 * len(parts), [struct.pack('<I', len(parts))]
+def join(parts, like=None):
+    """A container of these parts. like: the container they come from; when all its parts start at
+    multiples of 16, so do the new ones (the game reads some of them with aligned instructions)."""
+    step = 1
+    if like is not None:
+        count, = struct.unpack_from('<I', like)
+        table = [struct.unpack_from('<II', like, 4 + 8 * k) for k in range(count)]
+        if all(offset % 16 == 0 for offset, size in table if size):
+            step = 16
+    at = 4 + 8 * len(parts)
+    table, body = [struct.pack('<I', len(parts))], []
     for part in parts:
-        table.append(struct.pack('<II', offset, len(part)))
-        offset += len(part)
-    return b''.join(table + parts)
+        gap = -at % step if part else 0
+        body += [bytes(gap), part]
+        table.append(struct.pack('<II', at + gap, len(part)))
+        at += gap + len(part)
+    return b''.join(table + body)
 
 
 # Textures (G1T)
@@ -196,12 +211,22 @@ def arrange(texture):
     if header[1] not in (6, 8):
         raise Unsupported('texture format %#x' % header[1])
     parts = 2 if header[1] == 8 else 1
+    cube, mips = header[0] & 15 == 1, header[0] >> 4
+    if header[0] & 15 > 1 or cube and mips != 1:
+        raise Unsupported('texture type %#x' % header[0])
+    faces = 6 if cube else 1
+    sizes = [[max(1, (1 << side >> level) // 4) for side in (header[2] & 15, header[2] >> 4)]
+             for level in range(mips)]
+    if len(pixels) != 8 * parts * faces * sum(columns * rows for columns, rows in sizes):
+        raise Unsupported('texture data of another size')
     words, out, start = array('Q', pixels), [], 0
-    for level in range(header[0] >> 4):
-        columns, rows = (max(1, (1 << side >> level) // 4) for side in (header[2] & 15, header[2] >> 4))
-        planes = level_planes(words, start, columns, rows, parts)
-        out.append(level_bytes([array('Q', tile_order(columns, rows)(p)) for p in planes]))
-        start += parts * columns * rows
+    for columns, rows in sizes:
+        for _ in range(faces):
+            planes = level_planes(words, start, columns, rows, parts)
+            out.append(level_bytes([array('Q', tile_order(columns, rows)(p)) for p in planes]))
+            start += parts * columns * rows
+        if cube:  # the PS4 keeps room for eight faces
+            out.append(bytes(2 * len(out[-1])))
     return {2: 1}.get(flag, flag), header[:1] + bytes((0x5a + header[1],)) + header[2:], extra, b''.join(out)
 
 
@@ -477,12 +502,15 @@ def convert_geometry(section, textures, kind=None):
                  for k in range(part[0x10008][1])]
 
     # Faces whose vertices lack the colour that blends the second normal map use the skin shader.
-    blended, at, data = [], 0, part[0x10005][2]
+    # Submeshes whose vertex layout lacks bone weights/indices (semantics 1 and 2) must set the
+    # rigid bit (0x02) on submesh[0] (53 -> 55, 61 -> 63), otherwise the PS4 skinned VS collapses them.
+    blended, skinned, at, data = [], [], 0, part[0x10005][2]
     for _ in range(part[0x10005][1]):
         at += 4 + 4 * struct.unpack_from('<I', data, at)[0]
         number, = struct.unpack_from('<I', data, at)
-        blended.append(any(struct.unpack_from('<H', data, at + 10 + 8 * k)[0] == FACE_BLEND
-                           for k in range(number)))
+        semantics = [struct.unpack_from('<H', data, at + 10 + 8 * k)[0] for k in range(number)]
+        blended.append(FACE_BLEND in semantics)
+        skinned.append(1 in semantics or 2 in semantics)
         at += 4 + 8 * number
 
     # The shader names are in the mesh groups; shadow passes keep theirs.
@@ -562,6 +590,8 @@ def convert_geometry(section, textures, kind=None):
         if shader not in shaders:
             shaders.append(shader)
         submesh[3], submesh[5], submesh[6] = 0, shaders.index(shader), sets[key]
+        if not skinned[submesh[1]]:
+            submesh[0] |= 2
         if old in ('EYE-P', 'STD'):
             layouts_without[submesh[1]] = True
 
@@ -737,7 +767,7 @@ def convert_scenery(section, look, black=None):
     return join_geometry(section, parts, tail)
 
 
-def convert_building(parts):
+def convert_building(parts, like=None):
     """The 4 parts of a building of a base: table, models, textures of all models, light maps."""
     table, models, g1t, light_maps = parts
     count, at, split_models = struct.unpack_from('<I', models, 8)[0], 16, []
@@ -784,7 +814,149 @@ def convert_building(parts):
                 check_numbers(sections[k], len(new))
         out.append(join_model(start, sections, end))
     return join([table, b''.join(out) + models[at:], write_textures([arrange(t) for t in new], 11),
-                 write_textures([fit(t, LIGHT_MAP, 0) for t in maps], 11)])
+                 write_textures([fit(t, LIGHT_MAP, 0) for t in maps], 11)], like)
+
+
+# Objects of a map: as for the buildings, and these.
+MAP_OBJECTS = {
+    **SCENERY, 'STD': 'PBB', 'STD-N': 'PBB-N', 'STD-EfN': 'PBB-N', 'STD-CN': 'PBB-CN',
+    'TRCP-LmN': 'PBBTRCP-LmN', 'SMTRCP': 'SMTRCP', 'SWATER': 'SWATER',
+}
+
+
+def object_vertices(part, no_coordinates):
+    """Vertices as the PS4 shaders read them. Trees: the two numbers for the wind become four, the last
+    one an angle that differs from tree to tree. no_coordinates: layouts that need texture coordinates."""
+    buffers, layouts = vertex_data(part)
+    owners = [b for used, _ in layouts for b in used]
+    for k, (used, attributes) in enumerate(layouts):
+        wind = next((a for a in attributes if a[3] == 1029), None)
+        plain = k in no_coordinates and not any(a[3] == UV for a in attributes)
+        if wind is None and not plain:
+            continue
+        last = len(used) - 1
+        header, vertices = buffers[used[last]]
+        stride, number = header[1], header[2]
+        if owners.count(used[last]) != 1:
+            raise Unsupported('a vertex buffer two layouts share')
+        if wind is not None:
+            if wind[0] != last or wind[2] != FLOAT2 or wind[1] + 8 != stride:
+                raise Unsupported('a tree with other vertices')
+            extra = struct.pack('<2f', 0.0, (number * 0.61803399 + k) % 1 * 2 * math.pi)
+            for i, a in enumerate(attributes):
+                if a[3] == 1285:
+                    attributes[i] = (*a[:3], 1)
+                elif a[3] == 1029:
+                    attributes[i] = (*a[:2], FLOAT4, 11)
+        else:
+            extra = bytes(8)
+            attributes.append((last, stride, FLOAT2, UV))
+        buffers[used[last]] = [(header[0], stride + 8, number, header[3]), b''.join(
+            vertices[at:at + stride] + extra for at in range(0, stride * number, stride))]
+    part[0x10004][2] = b''.join(struct.pack('<4I', *h) + v for h, v in buffers)
+    part[0x10005][2] = b''.join(
+        struct.pack('<I%dII' % len(used), len(used), *used, len(attributes)) +
+        b''.join(struct.pack('<4H', *a) for a in attributes) for used, attributes in layouts)
+
+
+def convert_object(section, look, black, blank):
+    """GM1G section of a map object. look and black as for convert_scenery; blank: the numbers of a
+    colour, a specular and a normal texture for meshes that have none."""
+    parts, tail = split_geometry(section)
+    part = {p[0]: p for p in parts}
+    submeshes = [struct.unpack_from('<14I', part[0x10008][2], 56 * k) for k in range(part[0x10008][1])]
+    blocks, groups = texture_sets(part), bytearray(part[0x10009][2])
+    dark, water, trees, bare = unlit_sets(part), set(), set(), set()
+    for at, name, ids in drawn_meshes(part):
+        if name not in MAP_OBJECTS:
+            raise Unsupported('shader ' + name)
+        shader = MAP_OBJECTS[name]
+        if '-Em' in shader and not any(t[2] == 19 for i in ids for t in blocks[submeshes[i][6]]):
+            shader = shader.replace('-Em', '-')
+        groups[at:at + 16] = shader.encode().ljust(16, b'\0')
+        for i in ids:
+            if name == 'SWATER':
+                water.add(submeshes[i][3])
+            elif 'TRCP' in name:
+                trees.add(submeshes[i][6])
+            if not blocks[submeshes[i][6]]:
+                bare.add(submeshes[i][1])
+    order, new = {1: 0, 3: 1, 19: 2, 17: 3}, []
+    for k, block in enumerate(blocks):
+        entries = []
+        if not block:
+            entries = [(blank[0], 0, 1, 0, 4, 4), (blank[1], 0, 2, 25, 4, 4), (blank[2], 0, 3, 0, 4, 4)]
+        if k in dark:
+            block = block + [(black, 0, 19, 0, 4, 4)]
+        for number, coordinates, use, layer, *rest in sorted(block, key=lambda t: order.get(t[2], 9)):
+            if use == 1:
+                specular, clear = look[number]
+                entries += [(number, coordinates, 1, 1 if k in trees else clear, *rest),
+                            (specular, coordinates, 2, 25, *rest)]
+            else:
+                entries.append((number, coordinates, use, layer, *rest))
+        new.append(entries)
+    part[0x10002][2] = pack_sets(new)
+    materials = bytearray(part[0x10001][2])
+    for k in range(part[0x10001][1]):
+        if k not in water:
+            struct.pack_into('<16f', materials, 4 + 64 * k, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0)
+    part[0x10001][2] = bytes(materials)
+    if trees or bare:
+        object_vertices(part, bare)
+    part[0x10009][2] = bytes(groups)
+    return join_geometry(section, parts, tail)
+
+
+def convert_map_objects(data):
+    """The objects of a map: lists of models with their sizes, and the textures of all of them."""
+    models, g1t = split(data)
+    count, = struct.unpack_from('<I', models)
+    sizes = struct.unpack_from('<%dI' % count, models, 4)
+    at = 4 + 4 * count + 15 & ~15
+    if at + sum(sizes) != len(models):
+        raise Unsupported('unknown map objects')
+    lists = []  # [head of the list, [sections of each model], what follows]
+    for size in sizes:
+        pack, inside, end = models[at:at + size], [], 16
+        at += size
+        if pack[:4] != b'MDLK':
+            raise Unsupported('unknown map objects')
+        for _ in range(struct.unpack_from('<I', pack, 8)[0]):
+            if pack[end:end + 4] != b'_M1G':
+                raise Unsupported('unknown map objects')
+            length, = struct.unpack_from('<I', pack, end + 8)
+            inside.append(model_sections(pack[end:end + length]))
+            end += length
+        lists.append((pack[:16], inside, pack[end:]))
+    textures = read_textures(g1t)
+    new, look, cells = list(textures), {}, [('scenery', True)] * (GRID * GRID)
+    black, blank = len(new), (len(new) + 1, len(new) + 2, len(new) + 3)
+    new += [plain_texture(0), plain_texture(WHITE), plain_texture(DULL), plain_texture(FLAT, 3)]
+    colours = {t[0] for _, inside, _ in lists for _, sections, _ in inside for section in sections
+               if section[:4] == b'GM1G'
+               for block in texture_sets({p[0]: p for p in split_geometry(section)[0]})
+               for t in block if t[2] == 1}
+    for k in sorted(colours):
+        if textures[k][1][1] != 8:  # no alpha: neither transparent nor shiny
+            look[k] = blank[1], 0
+            continue
+        flag, header, extra, pixels = colour_texture(textures[k])
+        clear = any(min(pixels[q], pixels[q + 1]) < 250 for q in range(0, len(pixels), 16))
+        look[k] = len(new), int(clear)
+        new.append(specular_texture(textures[k], cells))
+        new[k] = textures[k][0], header, extra, pixels
+    out = []
+    for head, inside, end in lists:
+        for start, sections, tail in inside:
+            for k, section in enumerate(sections):
+                if section[:4] == b'GM1G':
+                    sections[k] = convert_object(section, look, black, blank)
+                    check_numbers(sections[k], len(new))
+        out.append(head + b''.join(join_model(*m) for m in inside) + end)
+    head = struct.pack('<%dI' % (count + 1), count, *map(len, out))
+    return join([head + bytes(-len(head) % 16) + b''.join(out),
+                 write_textures([arrange(t) for t in new], 11)], data)
 
 
 def convert_model(model, g1t, kind=None):
@@ -803,18 +975,685 @@ def holds(data, magics, depth=0):
         holds(p, magics, depth + 1) for p in split(data) or ())
 
 
-def convert(data, kind=None):
+# Motions (_A2G → _A1G). The PS4 version plays _A1G only: curves of quaternions, one cubic piece per
+# segment and channel. The Steam DLC of the new weapon kinds has _A2G: curves of rotation vectors.
+
+ANGLE_ERROR = 0.0004  # largest error of a quaternion in the middle of a piece, 0.05 degrees
+
+
+def packed_vector(word):
+    """The three numbers of a 64-bit coefficient: 20 bits each and a common exponent."""
+    scale = 2.0 ** ((word >> 60) - 27)
+    return [((v & 0xfffff000 ^ 0x80000000) - 0x80000000) * scale for v in (word >> 28, word >> 8, word << 12)]
+
+
+def quaternion(vector):
+    """The rotation around a vector by its length, as x, y, z, w."""
+    x, y, z = vector
+    angle = math.sqrt(x * x + y * y + z * z)
+    k = math.sin(angle / 2) / angle if angle > 1e-6 else 0.5
+    return x * k, y * k, z * k, math.cos(angle / 2)
+
+
+def cubic_through(p0, p1, p2, p3):
+    """The cubic a·t³ + b·t² + c·t + d with these values at t = 0, 1/3, 2/3 and 1."""
+    c = -5.5 * p0 + 9 * p1 - 4.5 * p2 + p3
+    b = 9 * p0 - 22.5 * p1 + 18 * p2 - 4.5 * p3
+    return p3 - p0 - b - c, b, c, p0
+
+
+def rotation_pieces(curve, start, end, sign, depth=0):
+    """[(end time, four cubics)] following the quaternion of a rotation vector curve from t = start to end."""
+    def at(t):
+        return [sign * v for v in quaternion([((d * t + c) * t + b) * t + a for a, b, c, d in curve])]
+    step = (end - start) / 6
+    points = [at(start + k * step) for k in range(7)]
+    cubics = [cubic_through(*channel) for channel in zip(points[0], points[2], points[4], points[6])]
+    error = max(abs(((a * t + b) * t + c) * t + d - p[k])
+                for t, p in ((1 / 6, points[1]), (1 / 2, points[3]), (5 / 6, points[5]))
+                for k, (a, b, c, d) in enumerate(cubics))
+    if error > ANGLE_ERROR and depth < 6:
+        middle = (start + end) / 2
+        return (rotation_pieces(curve, start, middle, sign, depth + 1) +
+                rotation_pieces(curve, middle, end, sign, depth + 1))
+    return [(end, cubics)]
+
+
+def read_motion(data):
+    """(seconds, {bone: {kind of track: [(start, end, x, y, z)]}}) of an _A2G motion. Times in frames;
+    x, y, z are the coefficients of 1, t, t² and t³. Kinds: 0 rotation, 1 translation, 2 scale."""
+    size, rate, frames, bones, track_bytes, records = struct.unpack_from('<IfHHII', data, 8)
+    if data[4:8] != b'0300' or bones & 15 or rate <= 0:
+        raise Unsupported('unknown kind of motion')
+    tracks = 28 + 4 * (bones >> 4)
+    coefficients = tracks + track_bytes
+    result = {}
+    for k in range(bones >> 4):
+        entry, = struct.unpack_from('<I', data, 28 + 4 * k)
+        at, kinds = tracks + 4 * (entry >> 16), {}
+        for _ in range(entry & 15):
+            kind, count, first = struct.unpack_from('<HHI', data, at)
+            if kind > 2 or first + count > records:
+                raise Unsupported('unknown kind of motion track')
+            keys = struct.unpack_from('<%dH' % count, data, at + 8) + (frames,)
+            at += 8 + 2 * (count + 1 & ~1)
+            kinds[kind] = [
+                (keys[i], keys[i + 1], *zip(*map(packed_vector, struct.unpack_from(
+                    '<4Q', data, coefficients + 32 * (first + i)))))
+                for i in range(count)]
+        result[entry >> 4 & 0xfff] = kinds
+    return frames / rate, frames, result
+
+
+def rotation_channels(segments):
+    """The four quaternion channels of a rotation track, each a list of (end frame, cubic)."""
+    channels, last = ([], [], [], []), (0, 0, 0, 1)
+    for start, end, *curve in segments:
+        first = quaternion([c[0] for c in curve])
+        sign = 1 if sum(a * b for a, b in zip(first, last)) >= 0 else -1
+        for t, cubics in rotation_pieces(curve, 0.0, 1.0, sign):
+            for channel, cubic in zip(channels, cubics):
+                channel.append((start + t * (end - start), cubic))
+        last = [sum(cubic) for cubic in cubics]
+    return channels
+
+
+def vector_channels(segments):
+    return [[(end, curve[axis][::-1]) for _, end, *curve in segments] for axis in range(3)]
+
+
+def still(pieces):
+    """One piece for a channel that never moves."""
+    values = [p[1][3] for p in pieces]
+    moving = max(values) - min(values) + max(abs(v) for p in pieces for v in p[1][:3])
+    return [(pieces[-1][0], (0.0, 0.0, 0.0, values[0]))] if moving < 1e-5 else pieces
+
+
+def convert_motion(data):
+    """An _A2G motion as _A1G."""
+    seconds, frames, bones = read_motion(data)
+    if bones:
+        rest = [(0, frames, (0.0,) * 4, (0.0,) * 4, (0.0,) * 4)]
+        bones.setdefault(0, {0: rest, 1: rest})  # the PS4's motions always have the root, at rest
+    tracks = []
+    for bone in sorted(bones):
+        kinds = bones[bone]
+        if 0 not in kinds or 2 in kinds and 1 not in kinds:
+            raise Unsupported('a motion without rotations')
+        channels = [*(vector_channels(kinds[2]) if 2 in kinds else ()), *rotation_channels(kinds[0]),
+                    *(vector_channels(kinds[1]) if 1 in kinds else ())]
+        tracks.append((bone, 2 * len(kinds), [still(c) for c in channels]))
+    # The track heads come first, then the keys of all tracks; everything starts at a multiple of 16.
+    base = 0x30
+    head_at, heads = [], base + 4 + 8 * len(tracks) + 15 & ~15
+    for _, _, channels in tracks:
+        head_at.append(heads)
+        heads += 4 + 8 * len(channels) + 15 & ~15
+    table, head, keys = bytearray(), bytearray(), bytearray()
+    for at, (bone, kind, channels) in zip(head_at, tracks):
+        table += struct.pack('<II', bone, (at - base) // 16)
+        head += struct.pack('<I', kind)
+        for pieces in channels:
+            head += struct.pack('<II', len(pieces), (heads + len(keys) - at) // 16)
+            for _, cubic in pieces:
+                keys += struct.pack('<4f', *cubic)
+            keys += struct.pack('<%df' % len(pieces), *(end * seconds / frames for end, _ in pieces))
+            keys += bytes(-len(keys) % 16)
+        head += bytes(-len(head) % 16)
+    start = struct.pack('<8sIIfI8xI12xHH', b'_A1G2400', (heads + len(keys)) // 16, 0x12100, seconds,
+                        heads // 16, 1, len(tracks), max(bones, default=0)) + table
+    return start + bytes(-len(start) % 16) + head + keys
+
+
+def convert_motions(data):
+    """The same file with its _A2G motions as _A1G, however deep they are in it."""
+    if data[:4] == b'_A2G':
+        return convert_motion(data)
+    if not holds(data, (b'_A2G',)):
+        return data
+    parts = split(data)
+    if join(parts) != data:
+        raise Unsupported('unknown pack of motions')
+    return join([convert_motions(p) for p in parts], data)
+
+
+# Interface pictures. Every bare GT1G of the add-ons is one of these; their PS4 counterparts are
+# platform 11 with 1.5 times larger content at the top left of the canvas. The 32-bit textures of
+# both versions keep blue in byte 0 and red in byte 2 (the sampler swaps them); BC1/BC3 are ordinary
+# RGB. Uses Pillow only (bundled in the launcher); Pillow decodes BC1/BC3 through a DDS wrapper.
+
+PIC_EXTRA = bytes.fromhex('0c0000000000000000000001')
+PIC_HEADERS = {
+    'weapon': bytes.fromhex('100a890011112110'),      # 512x256 format 0xa (PC: 256x128 format 1)
+    'square': bytes.fromhex('100a990011112110'),      # 512x512 format 0xa (PC: 256x256 format 1, mounts/bases)
+    'title': bytes.fromhex('10627a0000102110'),       # 1024x128 BC3 (PC: 512x64 BC3)
+    'wall_tiles': bytes.fromhex('100a880000102110'),  # 40 x 256x256 format 0xa (PC: 15 x 256x256 BC1)
+    'map_tiles': bytes.fromhex('1062880000102110'),   # 40 x 256x256 BC3 (PC: the same in BC1)
+    'wall_pic': bytes.fromhex('10629a0000102110'),    # 1024x512 BC3 (PC: 512x256 BC3; PS4 slot 12343)
+}
+
+
+MORTON_POS = tuple(
+    sum(((k >> 2 * bit & 1) << bit) for bit in range(3)) +
+    8 * sum(((k >> 2 * bit + 1 & 1) << bit) for bit in range(3))
+    for k in range(64)
+)
+
+
+def tile32(pixels, width, height):
+    """Rows of 4-byte pixels -> PS4 8x8-pixel tiles in Morton order (format 0xa, platform 11)."""
+    if width % 8 or height % 8 or len(pixels) != width * height * 4:
+        raise Unsupported('32-bit picture of an unexpected size')
+    out = bytearray(len(pixels))
+    at = 0
+    for top in range(0, height, 8):
+        bases = [(top + y) * width * 4 for y in range(8)]
+        for left in range(0, width, 8):
+            col = left * 4
+            rows = [pixels[b + col:b + col + 32] for b in bases]
+            out[at:at + 256] = b''.join(rows[p >> 3][(p & 7) * 4:(p & 7) * 4 + 4] for p in MORTON_POS)
+            at += 256
+    return bytes(out)
+
+
+def dds_image(pixels, width, height, bc3):
+    """Decode row-major BC1/BC3 blocks with Pillow's DDS reader, as an RGBA image."""
+    import io
+    from PIL import Image
+    fourcc = b'DXT5' if bc3 else b'DXT1'
+    pitch = (width // 4) * (16 if bc3 else 8)
+    header = struct.pack('<4s7I', b'DDS ', 124, 0x0002100F, height, width, pitch * (height // 4), 0, 0)
+    header += bytes(44) + struct.pack('<8I', 32, 4, struct.unpack('<I', fourcc)[0], 0, 0, 0, 0, 0)
+    header += struct.pack('<5I', 0x1000, 0, 0, 0, 0)
+    try:
+        image = Image.open(io.BytesIO(header + pixels))
+        image.load()
+        return image.convert('RGBA')
+    except Exception as error:
+        raise Unsupported('picture cannot be decoded: %s' % error) from error
+
+
+@lru_cache(maxsize=16384)
+def alpha_lut(a0, a1):
+    """256 entries mapping a byte to its nearest 3-bit index in the 8-entry BC3 alpha palette."""
+    if a0 > a1:
+        pal = [a0, a1] + [((7 - k) * a0 + k * a1) // 7 for k in range(1, 7)]
+    else:
+        pal = [a0, a1] + [((5 - k) * a0 + k * a1) // 5 for k in range(1, 5)] + [0, 255]
+    return bytes(min(range(8), key=lambda i: abs(pal[i] - v)) for v in range(256))
+
+
+def bc3_alpha_block(vals):
+    lo, hi = min(vals), max(vals)
+    if lo == hi:
+        return bytes((lo, lo)) + bytes(6)
+    lut = alpha_lut(hi, lo)
+    bits = 0
+    for k, v in enumerate(vals):
+        bits |= lut[v] << (3 * k)
+    return bytes((hi, lo)) + bits.to_bytes(6, 'little')
+
+
+def bc3_colour_block(rgbs):
+    lo = min(rgbs, key=lambda c: (c[1], c[0], c[2]))
+    hi = max(rgbs, key=lambda c: (c[1], c[0], c[2]))
+    c0 = ((hi[0] * 31 + 127) // 255 << 11) | ((hi[1] * 63 + 127) // 255 << 5) | ((hi[2] * 31 + 127) // 255)
+    c1 = ((lo[0] * 31 + 127) // 255 << 11) | ((lo[1] * 63 + 127) // 255 << 5) | ((lo[2] * 31 + 127) // 255)
+    if c0 == c1:
+        return struct.pack('<HHI', c0, c0, 0)
+    if c0 < c1:
+        c0, c1 = c1, c0
+    r0, g0, b0 = (c0 >> 11) * 255 // 31, (c0 >> 5 & 63) * 255 // 63, (c0 & 31) * 255 // 31
+    r1, g1, b1 = (c1 >> 11) * 255 // 31, (c1 >> 5 & 63) * 255 // 63, (c1 & 31) * 255 // 31
+    pr = (r0, r1, (2 * r0 + r1) // 3, (r0 + 2 * r1) // 3)
+    pg = (g0, g1, (2 * g0 + g1) // 3, (g0 + 2 * g1) // 3)
+    pb = (b0, b1, (2 * b0 + b1) // 3, (b0 + 2 * b1) // 3)
+    bits = 0
+    for k, (r, g, b) in enumerate(rgbs):
+        best_i, best_d = 0, 1 << 30
+        for i in range(4):
+            d = (r - pr[i]) ** 2 + (g - pg[i]) ** 2 + (b - pb[i]) ** 2
+            if d < best_d:
+                best_i, best_d = i, d
+        bits |= best_i << (2 * k)
+    return struct.pack('<HHI', c0, c1, bits)
+
+
+def bc3_encode(image, width, height):
+    """RGBA image (PIL) of width x height -> BC3 blocks in row-major block order."""
+    pixels = image.tobytes()
+    out = bytearray()
+    for top in range(0, height, 4):
+        for left in range(0, width, 4):
+            vals, rgbs = [], []
+            for y in range(4):
+                row = (top + y) * width * 4 + left * 4
+                for x in range(4):
+                    r, g, b, a = pixels[row], pixels[row + 1], pixels[row + 2], pixels[row + 3]
+                    vals.append(a)
+                    rgbs.append((r, g, b))
+                    row += 4
+            out += bc3_alpha_block(vals)
+            out += bc3_colour_block(rgbs)
+    return bytes(out)
+
+
+@lru_cache(None)
+def block_order(columns, rows):
+    """Flat indices of blocks in the PS4 block order (8x8 block squares, Morton inside)."""
+    inside = [(sum((k >> 2 * bit & 1) << bit for bit in range(3)),
+               sum((k >> 2 * bit + 1 & 1) << bit for bit in range(3))) for k in range(64)]
+    return tuple((row + y) * columns + column + x
+                 for row in range(0, rows, 8) for column in range(0, columns, 8)
+                 for x, y in inside if row + y < rows and column + x < columns)
+
+
+def swap_rb(image):
+    r, g, b, a = image.split()
+    from PIL import Image
+    return Image.merge('RGBA', (b, g, r, a))
+
+
+def paste_top_left(image, width, height, fill, scale):
+    """The image resized by scale and pasted at (0, 0) on a canvas of the PS4 size."""
+    from PIL import Image
+    canvas = Image.new('RGBA', (width, height), fill)
+    canvas.paste(image.resize((round(image.width * scale), round(image.height * scale)), Image.BICUBIC), (0, 0))
+    return canvas
+
+
+def picture_kind(textures):
+    """Which of PIC_HEADERS a bare GT1G (read_textures) is, or None."""
+    heads = [t[1] for t in textures]
+    if len(heads) == 1 and len(heads[0]) == 8:
+        h = heads[0]
+        if h[:3] == bytes.fromhex('100178'):  # 256x128 format 1
+            return 'weapon'
+        if h[:3] == bytes.fromhex('100188'):  # 256x256 format 1
+            return 'square'
+        if h == bytes.fromhex('1008690011112110'):
+            return 'title'
+        if h == bytes.fromhex('1008890000102110'):
+            return 'wall_pic'
+    if heads == [bytes.fromhex('1008a90000102110')]:
+        return 'map'
+    if len(heads) == 40 and all(h == bytes.fromhex('1006880011112110') for h in heads):
+        return 'map_tiles'
+    if len(heads) == 15 and all(h == bytes.fromhex('1006880011112110') for h in heads):
+        return 'wall_tiles'
+    return None
+
+
+def bc3_picture(image):
+    """An RGBA canvas as a PS4 platform 11 BC3 GT1G (block order and headers of model textures)."""
+    width, height = image.size
+    header = bytes((0x10, 8, ((height.bit_length() - 1) << 4) | (width.bit_length() - 1), 0)) + bytes.fromhex('00102110')
+    raw = write_textures([(0, header, PIC_EXTRA, bc3_encode(image, width, height))], 0)
+    return write_textures([arrange(read_textures(raw)[0])], 11)
+
+
+def convert_picture(g1t):
+    """A bare PC interface picture GT1G as a PS4 one. Unknown bare GT1Gs are left alone."""
+    from PIL import Image
+    textures = read_textures(g1t)
+    kind = picture_kind(textures)
+    if kind == 'map':  # same size on the PS4
+        return convert_gt1g_platform(g1t)
+    if kind == 'map_tiles':
+        return write_textures([(flag, PIC_HEADERS[kind], extra, pixels) for flag, _, extra, pixels in
+                               (arrange(opaque(t)) for t in textures)], 11)
+    if kind is None:
+        return g1t
+    header, extra = PIC_HEADERS[kind], PIC_EXTRA
+    if kind in ('weapon', 'square'):
+        canvas_size = (512, 256) if kind == 'weapon' else (512, 512)
+        width, height = (256, 128) if kind == 'weapon' else (256, 256)
+        image = Image.frombytes('RGBA', (width, height), textures[0][3])
+        # 32-bit bytes keep their order: both sides store blue first.
+        out = paste_top_left(image, canvas_size[0], canvas_size[1], (0, 0, 0, 0), 1.5)
+        return write_textures([(0, header, extra, tile32(out.tobytes(), *canvas_size))], 11)
+    if kind == 'title':
+        # PS4's stage banners (e.g. slot 13029) are 1024x128 BC3 with the 512x64 picture at 1.5x from (0, 0).
+        image = dds_image(textures[0][3], 512, 64, True)
+        return bc3_picture(paste_top_left(image, 1024, 128, (0, 0, 0, 0), 1.5))
+    if kind == 'wall_pic':
+        # PS4 stage previews (e.g. slot 12343) are 1024x512 BC3 with the 512x256 picture at 1.5x from (0, 0).
+        image = dds_image(textures[0][3], 512, 256, True)
+        return bc3_picture(paste_top_left(image, 1024, 512, (0, 0, 0, 0), 1.5))
+    # wall_tiles: 15 BC1 tiles (5x3) -> 40 32-bit tiles (8x5) with black margins
+    sheet = Image.new('RGBA', (1280, 768), (0, 0, 0, 255))
+    for k, texture in enumerate(textures):
+        sheet.paste(dds_image(texture[3], 256, 256, False), ((k % 5) * 256, (k // 5) * 256))
+    out = swap_rb(paste_top_left(sheet, 2048, 1280, (0, 0, 0, 255), 1.5))
+    raw = out.tobytes()
+    result = []
+    for top in range(0, 1280, 256):
+        for left in range(0, 2048, 256):
+            tile = b''.join(raw[((top + y) * 2048 + left) * 4:((top + y) * 2048 + left + 256) * 4] for y in range(256))
+            result.append((0, header, extra, tile32(tile, 256, 256)))
+    return write_textures(result, 11)
+
+
+STAGE_UNSUPPORTED = 'stage with DirectX shaders'
+
+
+def linkdata_unpack(blob, size, flag):
+    if not flag:
+        return blob[:size]
+    if len(blob) < 12:
+        return None
+    _, count, total = struct.unpack_from('<3I', blob, 0)
+    if not (0 < count < 200000 and total == size):
+        return None
+    sizes = struct.unpack_from('<%dI' % count, blob, 12)
+    at = (12 + 4 * count + 0x7f) & ~0x7f
+    out = []
+    for stored in sizes:
+        chunk = blob[at:at + stored]
+        try:
+            out.append(zlib.decompress(chunk[4:]))
+        except zlib.error:
+            out.append(chunk)
+        at = (at + stored + 0x7f) & ~0x7f
+    data = b''.join(out)
+    return data if len(data) == size else None
+
+
+@lru_cache(None)
+def stage_shaders(gamedata):
+    """Three PS4 terrain shader containers (_S2G1000) from a base-game LINKDATA stage pack,
+    or None when the PS4 GameData folder or its stage packs cannot be found."""
+    folder = Path(gamedata)
+    idx_path = folder / 'LINKDATA.IDX'
+    bin_path = folder / 'LINKDATA.BIN'
+    if not idx_path.is_file() or not bin_path.is_file():
+        return None
+    raw = idx_path.read_bytes()
+    slots = [struct.unpack_from('<4Q', raw, 32 * i) for i in range(len(raw) // 32)]
+
+    def unpack_slot(index):
+        offset, size, _, _ = slots[index]
+        if size == 0 or size > 80_000_000:
+            return None
+        with open(bin_path, 'rb') as f:
+            f.seek(offset)
+            blob = f.read(slots[index][2])
+        full = linkdata_unpack(blob, size, slots[index][3])
+        if not full:
+            return None
+        parts = split(full)
+        if parts and len(parts) == 9 and parts[1][:8] == b'KFTK0620' and \
+                all(parts[j][:8] == b'_S2G1000' for j in (5, 6, 7)):
+            return (parts[5], parts[6], parts[7])
+        return None
+
+    # Slot 359 of base LINKDATA is a standard stage pack: try it first for a fast load.
+    if len(slots) > 359:
+        found = unpack_slot(359)
+        if found:
+            return found
+    for index, (offset, size, stored, flag) in enumerate(slots):
+        if index == 359 or not (10_000_000 < size < 60_000_000):
+            continue
+        found = unpack_slot(index)
+        if found:
+            return found
+    return None
+
+
+def find_ps4_gamedata(explicit=None):
+    """Locate the PS4 GameData folder (the one holding LINKDATA.IDX and LINKDATA.BIN)."""
+    candidates = []
+    for value in (explicit, os.environ.get('SANCTUARY_GAME_DIR')):
+        if value:
+            candidates.extend((Path(value), Path(value) / 'GameData'))
+    cwd = Path.cwd()
+    here = Path(__file__).resolve()
+    candidates.extend((cwd / 'GameData', cwd, cwd.parent / 'GameData'))
+    for parent in here.parents:
+        candidates.extend((parent / 'GameData', parent))
+    for candidate in candidates:
+        if (candidate / 'LINKDATA.IDX').is_file() and (candidate / 'LINKDATA.BIN').is_file():
+            return candidate
+    return None
+
+
+def ground_textures(textures):
+    """Colour and normal maps of the ground. The PS4 shader reads the strength of the highlights from
+    the alpha of the normal map; the PC version has it in the alpha of the colour before it."""
+    result = list(textures)
+    for k in range(1, len(textures)):
+        (flag, header, _, pixels), (_, before, _, colour) = textures[k], textures[k - 1]
+        if flag == 3 and header[1] == 6 and before[1] == 8 and \
+                (before[0], before[2]) == (header[0], header[2]) and len(colour) == 2 * len(pixels):
+            words = array('Q', colour)
+            words[1::2] = array('Q', four_colours(pixels))
+            result[k] = flag, header[:1] + b'\x08' + header[2:], textures[k][2], words.tobytes()
+    return result
+
+
+def four_colours(pixels):
+    """BC1 blocks as the colour half of BC3 blocks, which always have four colours."""
+    out = array('Q', pixels)
+    for k, word in enumerate(out):
+        a, b = word & 0xffff, word >> 16 & 0xffff
+        if a < b:  # three colours and black: exchange the ends; the one in the middle is close to 2
+            bits = word >> 32
+            low, high = bits & 0x55555555, bits >> 1 & 0x55555555
+            out[k] = b | a << 16 | (high << 1 | ~(low | high) & 0x55555555 | high & low) << 32
+    return out.tobytes()
+
+
+def opaque(texture):
+    """A BC1 texture as BC3."""
+    flag, header, extra, pixels = texture
+    words = array('Q', bytes(2 * len(pixels)))
+    words[0::2] = array('Q', [0xffff]) * (len(pixels) // 8)
+    words[1::2] = array('Q', four_colours(pixels))
+    return flag, header[:1] + b'\x08' + header[2:], extra, words.tobytes()
+
+
+def sky_cube(texture):
+    """The surroundings that shine on things: BC1 on the PC, on the PS4 linear floating point numbers
+    with smaller levels for rough surfaces."""
+    flag, header, extra, pixels = texture
+    bits = header[2] & 15
+    if header[0] != 0x11 or header[1] != 6 or header[2] >> 4 != bits or \
+            len(pixels) != 6 * (1 << 2 * bits) // 2:
+        raise Unsupported('another kind of sky')
+    linear = [(v / 255 / 12.92 if v <= 10 else ((v / 255 + 0.055) / 1.055) ** 2.4) for v in range(256)]
+    side, faces = 1 << bits, []
+    for face in range(6):
+        rows = [[None] * side for _ in range(side)]
+        for k in range(side * side // 16):
+            a, b, indices = struct.unpack_from('<HHI', pixels, (face * side * side // 16 + k) * 8)
+            ends = [((c >> 11) * 255 / 31, (c >> 5 & 63) * 255 / 63, (c & 31) * 255 / 31) for c in (a, b)]
+            mix = ((2, 1, 3), (1, 2, 3)) if a > b else ((1, 1, 2), (0, 0, 1))
+            colours = [tuple(linear[round(v)] for v in c) for c in ends + [
+                tuple((m * x + n * y) / d for x, y in zip(*ends)) for m, n, d in mix]]
+            row, left = k // (side // 4) * 4, k % (side // 4) * 4
+            for t in range(16):
+                rows[row + t // 4][left + t % 4] = colours[indices >> 2 * t & 3]
+        faces.append(rows)
+    out, top = [], max(0, bits - 8)  # the game's own ones have 256x256 at most
+    for level in range(bits + 1):
+        size = side >> level
+        for rows in faces if level >= top else ():
+            texels = [struct.pack('<4f', *c, 1.0) for row in rows for c in row] + [bytes(16)]
+            out += tile_order(size, size)(texels)
+        if level >= top:
+            out.append(bytes(2 * 16 * max(8, size) ** 2))
+        faces = [[[tuple(sum(v) / 4 for v in zip(rows[y][x], rows[y][x + 1], rows[y + 1][x], rows[y + 1][x + 1]))
+                   for x in range(0, size, 2)] for y in range(0, size, 2)] for rows in faces] if size > 1 else []
+    bits -= top
+    return flag, bytes((bits + 1 << 4 | 1, 0xd, bits << 4 | bits)) + header[3:4] + bytes.fromhex('00102110'), extra, b''.join(out)
+
+
+def grass_textures(textures):
+    """The PS4 grass has four textures: colour, highlights, normals and highlights of the back; the PC
+    version only has the colour. The others get one value each, the mean of the game's own ones."""
+    if len(textures) != 1 or textures[0][1][1] != 8:
+        raise Unsupported('another kind of grass')
+    _, header, extra, pixels = textures[0]
+    dark, flat = 1 << 11 | 2 << 5 | 1, FLAT
+    return textures + [
+        (flag, header, extra[:-1] + b'\0', struct.pack('<BB6xHHI', alpha, alpha, colour, colour, 0) * (len(pixels) // 16))
+        for flag, alpha, colour in ((0, 4, dark), (3, 255, flat), (0, 4, dark))]
+
+
+def convert_gt1g_platform(part):
+    """A bare GT1G0600 texture pool (BC1/BC3) from PC row order to PS4 platform 11."""
+    return write_textures([arrange(t) for t in read_textures(part)], 11)
+
+
+def convert_kftk(kftk, ground_tex_count):
+    """Patch KFTK0620 for PS4 _S2G terrain shaders (flag 0x93 = 1, fill missing material normal
+    maps with ground_tex_count, and remap PC-only technique IDs into the 22-entry PS4 _S2G set).
+    Returns (patched_kftk, needs_flat_normal)."""
+    if len(kftk) < 0xb0 or kftk[:8] != b'KFTK0620':
+        raise Unsupported('unknown KFTK table layout')
+    buf = bytearray(kftk)
+    buf[0x93] = 1  # read at 0x8f(%r15) in 0xc476f0; must be 1 to bind PS4 _S2G shaders
+    gt1g1 = struct.unpack_from('<I', buf, 20)[0]  # h1[3] from '<7I' at offset 8
+    c0, c1, _c2, _c3, c4, c5, v6, v7 = struct.unpack_from('<8I', buf, 0x24)
+    needs_flat = False
+    if 0xb0 + c0 * 0x20 <= len(buf):
+        for i in range(c0):
+            off = 0xb0 + i * 0x20
+            tex0, tex1, flags = struct.unpack_from('<HHI', buf, off)
+            if tex1 == 0xffff or (flags & 1) == 0:
+                needs_flat = True
+                struct.pack_into('<HHI', buf, off, tex0, ground_tex_count, flags | 1)
+    if c5 > 0 and gt1g1 > 0:
+        cnt5_off = gt1g1 - v6 - v7 - c4 * 8 - c5 * 0x18
+        if cnt5_off < 0xb0 + c0 * 0x20 + c1 * 0x30 or cnt5_off + c5 * 0x18 > len(buf):
+            raise Unsupported('unknown KFTK table layout')
+        for i in range(c5):
+            off = cnt5_off + i * 0x18
+            tid, = struct.unpack_from('<H', buf, off)
+            if (tid & 0xf000) in (0x2000, 0x3000):
+                new_tid = tid | 0x0100
+                if new_tid & 0x0003:
+                    new_tid |= 0x0010
+                if new_tid != tid:
+                    struct.pack_into('<H', buf, off, new_tid)
+    return bytes(buf), needs_flat
+
+
+def convert_stage(data, gamedata=None):
+    """Convert the 9-part terrain bundle of a DLC map (outer GT1G pools -> platform 11,
+    KFTK0620 patched for PS4 _S2G binding, SARG unchanged, the three PC DirectX LHSK grass
+    shaders replaced by the PS4 base game's _S2G1000 triple)."""
+    parts = split(data)
+    if not parts or len(parts) != 9 or parts[1][:8] != b'KFTK0620':
+        raise Unsupported(STAGE_UNSUPPORTED)
+    s2g = stage_shaders(gamedata) if gamedata else None
+    if s2g is None:
+        raise Unsupported(STAGE_UNSUPPORTED)
+    out = list(parts)
+    for i in (3, 4):
+        out[i] = convert_gt1g_platform(parts[i])
+    ground = ground_textures(read_textures(parts[0]))
+    # part 1 (KFTK0620): PS4 keeps its embedded GT1Gs in platform-0 layout; patch 0x93 and any
+    # normal-less material / PC-only technique IDs so 0xc476f0 accepts the PS4 _S2G triple.
+    out[1], needs_flat = convert_kftk(parts[1], len(ground))
+    if needs_flat:
+        ground.append((
+            3,
+            bytes.fromhex('1008550000102110'),
+            bytes.fromhex('0c0000000000000000000000'),
+            struct.pack('<BB6xHHI', 16, 16, FLAT, FLAT, 0) * 64,
+        ))
+    out[5], out[6], out[7] = s2g
+    out[0] = write_textures([arrange(t) for t in ground], 11)
+    sky, *others = read_textures(parts[2])
+    out[2] = write_textures([sky_cube(sky)] + [arrange(t) for t in others], 11)
+    sub = split(parts[8])
+    if not sub or len(sub) < 2 or sub[0][:4] != b'SARG' or sub[1][:4] != b'GT1G':
+        raise Unsupported(STAGE_UNSUPPORTED)
+    out[8] = join([sub[0], write_textures([arrange(t) for t in grass_textures(read_textures(sub[1]))], 11)], parts[8])
+    return join(out, data)
+
+
+STAGE_INFO_PBR_DEFAULTS = struct.pack(
+    '<44f',
+    0.2, 0.15, 0.15, 0.0,            # 0x230
+    10000.0, 12.0, 0.0, 0.0,         # 0x240
+    0.15, 0.15, 0.15, 1.0,           # 0x250
+    0.1, 0.1, 0.1, 0.0,              # 0x260
+    0.0, 3000.0, 1500.0, 0.0,        # 0x270
+    10.0, 0.1, 60000.0, 84852.8125,  # 0x280
+    80000.0, 0.85, 10.0, 0.0,        # 0x290
+    1.0, 0.85, 0.95, 0.95,           # 0x2a0
+    1.0, 0.0, 0.0, 0.0,              # 0x2b0
+    0.75, 0.0, 0.0, 0.0,             # 0x2c0
+    1.0, 0.0, 0.0, 0.0,              # 0x2d0
+)
+
+
+def convert_stage_info(data):
+    """Expand the 9 Steam environment/lighting presets (0x1f0 B each) in a 3-part OFNI stage-info
+    container to the PS4 layout (0x2f0 B each) parsed by 0xa139a0 -> 0x9c17c0."""
+    parts = split(data)
+    if not parts or len(parts) != 3 or parts[0][:4] != b'OFNI' or parts[1][:4] != b'_COK':
+        raise Unsupported('unknown stage info layout')
+    ofni = parts[0]
+    if len(ofni) < 0x80:
+        raise Unsupported('unknown stage info layout')
+    w, h, nlights = struct.unpack_from('<3I', ofni, 8)
+    c1, c2 = struct.unpack_from('<2H', ofni, 0x74)
+    pos = 0x80 + w * h * 32 + 0x800 + 0x200 + c1 * 4 + c2 * 8
+    tail_size = nlights * 64 + 16
+    presets_size = len(ofni) - pos - tail_size
+    if presets_size == 9 * 0x2f0:
+        return data
+    if pos < 0x80 or presets_size != 9 * 0x1f0:
+        raise Unsupported('unknown stage info layout')
+    out_presets = []
+    for i in range(9):
+        pr = ofni[pos + i * 0x1f0:pos + (i + 1) * 0x1f0]
+        fr, fg, fb, fmax = struct.unpack_from('<4f', pr, 0x090)
+        fnear, ffar = struct.unpack_from('<2f', pr, 0x0a0)
+        ps4_preset = b''.join((
+            pr[0x000:0x00c] + b'\0\0\0\0',                       # 0x000..0x010 ambient RGB, w=0.0
+            struct.pack('<4f', 1.0, 1.0, 1.0, 0.0),              # 0x010..0x020 neutral IBL/ambient scale
+            pr[0x010:0x070],                                     # 0x020..0x080 3 directional lights
+            bytes(32),                                           # 0x080..0x0a0 4th directional light (off)
+            pr[0x070:0x090],                                     # 0x0a0..0x0c0 2 sky/hemisphere vec4s
+            struct.pack('<16f', fr, fg, fb, 0.0, fr, fg, fb, 0.0,
+                        0.0, 4.0, fmax, fnear, ffar, 0.0, 0.0, 0.0),  # 0x0c0..0x100 linear fog
+            pr[0x0b0:0x1e0],                                     # 0x100..0x230 height fog, scatter, tonemap
+            STAGE_INFO_PBR_DEFAULTS,                             # 0x230..0x2e0 PS4 PBR defaults
+            pr[0x1e0:0x1f0],                                     # 0x2e0..0x2f0 flags
+        ))
+        assert len(ps4_preset) == 0x2f0
+        out_presets.append(ps4_preset)
+    new_ofni = ofni[:pos] + b''.join(out_presets) + ofni[pos + 9 * 0x1f0:]
+    return join([new_ofni, parts[1], parts[2]], data)
+
+
+def convert(data, kind=None, gamedata=None):
     """The PS4 version of one DATA file; Unsupported when it cannot be converted yet.
     kind: which of SLOTS the game loads its textures into, None for any size."""
     parts = split(data)
     if parts and len(parts) == 2 and parts[0][:4] == b'_M1G' and parts[1][:4] == b'GT1G':
-        return join(list(convert_model(*parts, kind)))
+        return join(list(convert_model(*parts, kind)), data)
     if parts and [p[:4] for p in parts[1:]] == [b'MDLK', b'GT1G', b'GT1G']:
-        return convert_building(parts)
+        return convert_building(parts, data)
+    if holds(data, (b'_A2G',)):
+        return convert_motions(data)
+    if data[:4] == b'GT1G':
+        return convert_picture(data)
+    if parts and len(parts) > 100 and all(p[:4] == b'GT1G' for p in parts):  # light of the map objects
+        return join([convert_gt1g_platform(p) for p in parts], data)
     if holds(data, (b'_L1G', b'KOVS')):
         raise Unsupported('music (Ogg Vorbis)')
     if holds(data, (b'LHSK',)):
-        raise Unsupported('stage with DirectX shaders')
+        return convert_stage(data, gamedata)
+    if parts and len(parts) == 2 and parts[1][:4] == b'GT1G' and b'MDLK' in parts[0][:0x100] and b'_M1G' in parts[0]:
+        return convert_map_objects(data)
+    if parts and len(parts) == 3 and parts[0][:4] == b'OFNI' and parts[1][:4] == b'_COK':
+        return convert_stage_info(data)
     # MDLK is a list of anything; only lists of models have DirectX shader names in them.
     if holds(data, (b'_M1G',)) or holds(data, (b'MDLK',)) and b'_M1G' in data:
         raise Unsupported('a pack of several models')
@@ -847,19 +1686,74 @@ def data_numbers(info):
     return {n for item in split(info) or () for n in item_files(item)}
 
 
-def without_items(info, missing):
+def without_items(info, missing, keep=()):
     """The INFO file without the items that need a file that could not be converted: the game would
-    offer them and then not find their data. None when no item is left."""
+    offer them and then not find their data. Items whose only unconverted files are in keep stay:
+    a stage entry also registers the stage's ownership flag, file ownership table entries and stage
+    parameters that scenarios on that stage read even when their own files converted. None when no
+    item is left."""
     items = split(info) or []
-    kept = [item for item in items if not missing.intersection(item_files(item))]
+    blocking = set(missing) - set(keep)
+    kept = [item for item in items if not blocking.intersection(item_files(item))]
     return info if len(kept) == len(items) else join(kept) if kept else None
 
 
+def stage_probe_number(item_number):
+    """Local DLC DATA file number for a stage item's PS4-only PL1G light-probe grid, or None."""
+    if 0x5e8 <= item_number <= 0x60f:
+        return item_number + 0x275f  # (stage_id = item - 0x5ac) + 0x6aa5 - 0x3d9a
+    if 0x1229 <= item_number <= 0x124c:
+        return item_number + 0x3b7e  # (stage_id = item - 0x11b7) + 0x8acf - 0x3d9a
+    return None
+
+
+def stage_light_probe():
+    """Minimal uncompressed 1x1x1 neutral ambient PL1G (v0x50, 144 bytes) for Steam DLC stages."""
+    header = (b'PL1G'
+              + struct.pack('<III', 0x50, 144, 1)
+              + struct.pack('<6f', 200000.0, 200000.0, 200000.0, -100000.0, -100000.0, -100000.0)
+              + struct.pack('<HHHBBHH', 1, 1, 1, 1, 1, 1, 1)
+              + bytes(12))
+    # entry[4] == 0 takes the uncompressed direct-read path in 0xc56238; entry[1] >= 1 for lookup.
+    chunk = struct.pack('<8I', 0, 1, 0, 48, 0, 0, 0, 0)
+    # Place probe underground at y=-50000 so distance is strictly non-zero (no div-by-zero in 0xc512aa).
+    # SH dequantization is (b / 255.0) * 3.0 - 1.5: 212 ~= +1.0 neutral ambient, 127 ~= 0.0.
+    probe = struct.pack('<3fII', 0.0, -50000.0, 0.0, 0, 0) + bytes([212, 212, 212] + [127] * 24 + [0])
+    return header + chunk + probe
+
+
+def with_stage_probes(info):
+    """Append missing PS4 PL1G light-probe files to stage entries in an INFO blob.
+    Returns (updated_info, [(local_file_number, pl1g_bytes), ...])."""
+    items = split(info) or []
+    new_items, extra_files, changed = [], [], False
+    for item in items:
+        parts = split(item)
+        if not parts or len(parts[0]) < 8:
+            new_items.append(item)
+            continue
+        item_number, file_count = struct.unpack_from('<II', parts[0], 0)
+        probe_num = stage_probe_number(item_number)
+        if (probe_num is not None and len(parts[0]) == 8 + 8 * file_count
+                and probe_num not in item_files(item)):
+            probe = stage_light_probe()
+            part0 = (struct.pack('<II', item_number, file_count + 1)
+                     + parts[0][8:8 + 8 * file_count]
+                     + struct.pack('<II', probe_num, len(probe)))
+            new_items.append(join([part0, *parts[1:]], item))
+            extra_files.append((probe_num, probe))
+            changed = True
+        else:
+            new_items.append(item)
+    return (join(new_items, info), extra_files) if changed else (info, [])
+
+
 def convert_file(job):
-    source, target, kind = job
+    source, target, kind = job[:3]
+    gamedata = job[3] if len(job) > 3 else None
     try:
-        data = convert(Path(source).read_bytes(), kind)
-    except (Unsupported, OSError, struct.error, IndexError, ValueError) as error:
+        data = convert(Path(source).read_bytes(), kind, gamedata)
+    except (Unsupported, OSError, struct.error, IndexError, ValueError, zlib.error) as error:
         return source, '%s: %s' % (type(error).__name__, error)
     if target:
         Path(target).write_bytes(data)
@@ -913,6 +1807,8 @@ def main():
     parser.add_argument('--jobs', type=int, default=max(1, min(6, (os.cpu_count() or 2) // 2)))
     parser.add_argument('--progress-file', type=Path,
                         help='write conversion progress as one JSON object here (for the launcher)')
+    parser.add_argument('--gamedata', type=Path, default=None,
+                        help='PS4 GameData folder (source of the terrain _S2G shader containers)')
     args = parser.parse_args()
 
     def write_progress(done, total, summary=None, finished=False):
@@ -944,7 +1840,9 @@ def main():
         packs.append((pack, data, target))
         jobs += [(str(args.source / ('D%05d%s.bin' % (n, args.language))),
                   str(target / 'DATA' / ('%05d.bin' % n)) if target else None, kinds.get(n)) for n in numbers]
-    missing = set()
+    gamedata = find_ps4_gamedata(args.gamedata)
+    jobs = [job + (str(gamedata) if gamedata else '',) for job in jobs]
+    missing, stage_missing = set(), set()
     write_progress(0, len(jobs))
     if args.jobs <= 1:
         results = map(convert_file, jobs)
@@ -954,7 +1852,10 @@ def main():
     try:
         for k, (source, error) in enumerate(results, 1):
             if error:
-                missing.add(int(Path(source).stem[1:6]))
+                number = int(Path(source).stem[1:6])
+                missing.add(number)
+                if error.endswith(STAGE_UNSUPPORTED):
+                    stage_missing.add(number)
                 print('not converted: %s: %s' % (Path(source).name, error), flush=True)
             if k % 20 == 0 or k == len(jobs):
                 write_progress(k, len(jobs))
@@ -966,15 +1867,22 @@ def main():
     # The INFO file goes last: without it the game finds nothing in an unfinished folder.
     all_items = kept_items = 0
     for pack, data, target in packs:
-        kept = without_items(data, missing)
+        kept = without_items(data, missing, stage_missing)
+        extra_files = []
+        if kept:
+            kept, extra_files = with_stage_probes(kept)
         total, left = len(split(data) or ()), len(split(kept) or ()) if kept else 0
         all_items += total
         kept_items += left
         print('%s: %d of %d items' % (pack, left, total), flush=True)
-        if target:  # files that only the left-out items use
-            for number in data_numbers(data) - (data_numbers(kept) if kept else set()):
+        # Only failed files are removed (in case an earlier run wrote them); converted files of
+        # left-out items stay on disk because direct file-number loads still need shared tables.
+        if target:
+            for number in missing.intersection(data_numbers(data)):
                 (target / 'DATA' / ('%05d.bin' % number)).unlink(missing_ok=True)
         if target and kept:
+            for number, blob in extra_files:
+                (target / 'DATA' / ('%05d.bin' % number)).write_bytes(blob)
             (target / 'INFO').mkdir(exist_ok=True)
             (target / 'INFO' / (pack + '.bin')).write_bytes(kept)
         elif target and not any((target / 'DATA').iterdir()):

@@ -11,10 +11,11 @@
  * the Asian release (GitHub #36: 128 of LINKDATA2's 155), so equal sizes are taken too; a bank
  * without voices is the same in both. SANCTUARY_VOICE_SLOTS=differ: only entries of another size.
  * Compressed entries (flags 1) can be a single wave bank too (GitHub #50: about 300 of them, short
- * battle sounds): taken when the sizes differ and the bank's header is of the same size and has the
- * same number of sounds in both. SANCTUARY_VOICE_SLOTS=raw: without these.
- * SANCTUARY_VOICE_SLOTS=force: these too when the bank's header differs (an experiment for GitHub #50:
- * in the English release they are less than half the size).
+ * battle sounds): taken when the sizes differ, including when the bank's header differs in layout
+ * (in the English release they are less than half the size). SANCTUARY_VOICE_SLOTS=strict: only when
+ * the bank's header is of the same size and has the same number of sounds in both.
+ * SANCTUARY_VOICE_SLOTS=raw: without these. SANCTUARY_VOICE_SLOTS=force: kept as an alias for the
+ * default.
  * SANCTUARY_VOICE_SLOTS=test3: the choice of v0.2.7-test3, uncompressed entries of another size only.
  * run.log describes each compressed bank left to the game in both copies ("Voice bank ...") and
  * names each sound entry when the game first reads it ("Voice read ..."), which tells where the
@@ -59,7 +60,7 @@ typedef struct {
     Segment *segments;          /* sorted by `virt` */
     unsigned count;
     Watch *watch;               /* in the order of the slots */
-    unsigned watches;
+    unsigned watches, watch_cap;
     char game_index[1024], game_bin[1024];
 } Pack;
 static Pack packs[PACKS];
@@ -160,7 +161,25 @@ static int same_samples(int a,const Record *ra,int b,const Record *rb) {
     return 1;
 }
 static void watch(Pack *pk,uint64_t at,uint64_t size,unsigned slot,int source) {
-    if (pk->watch && pk->watches<MAX_SEGMENTS) pk->watch[pk->watches++]=(Watch){at,size,slot,source,0};
+    if (pk->watches==pk->watch_cap) {
+        unsigned cap=pk->watch_cap ? pk->watch_cap*2 : MAX_SEGMENTS;
+        Watch *grown=realloc(pk->watch,sizeof(Watch)*cap);
+        if (!grown) return;
+        pk->watch=grown;
+        pk->watch_cap=cap;
+    }
+    pk->watch[pk->watches++]=(Watch){at,size,slot,source,0};
+}
+static int push_segment(Segment **segments,unsigned *seg_cap,unsigned *count,Segment seg,const char *pack_name) {
+    if (*count==*seg_cap) {
+        unsigned cap=*seg_cap*2;
+        Segment *grown=realloc(*segments,sizeof(Segment)*cap);
+        if (!grown) { fprintf(stderr,"Voice: %s: out of memory growing segment table\n",pack_name); return 0; }
+        *segments=grown;
+        *seg_cap=cap;
+    }
+    (*segments)[(*count)++]=seg;
+    return 1;
 }
 /* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
 static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uint64_t *bytes_out,unsigned *skipped_out) {
@@ -177,7 +196,8 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
         : !ours || own<0 ? "the game's file not found"
         : ours_size!=theirs_size || ours_size%RECORD ? "its IDX is of another layout"
         : base_size<=0 ? "the game's BIN cannot be read" : NULL;
-    Segment *segments=problem ? NULL : malloc(sizeof(Segment)*MAX_SEGMENTS);
+    unsigned seg_cap=MAX_SEGMENTS;
+    Segment *segments=problem ? NULL : malloc(sizeof(Segment)*seg_cap);
     if (!problem && !segments) problem="out of memory";
     if (problem) {
         printf("Voice: %s/%s: %s; the game's own one is used\n",dir,pack_names[p],problem);
@@ -186,9 +206,10 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
     }
     uint64_t end=align((uint64_t)base_size), bytes=0;
     unsigned count=0, skipped=0, banks=0, other=0, forced=0, equal=0, equal_same=0;
-    pk->watch=calloc(MAX_SEGMENTS,sizeof(Watch));
+    pk->watch=NULL;
     pk->watches=0;
-    for (unsigned i=0;i<ours_size/RECORD && count<MAX_SEGMENTS;++i) {
+    pk->watch_cap=0;
+    for (unsigned i=0;i<ours_size/RECORD;++i) {
         Record a=record(ours,i), b=record(theirs,i);
         if (packed && a.flags==1 && b.flags==1 && a.size && b.size && a.size!=b.size) {
             uint32_t mine[2], voices[2];
@@ -206,8 +227,8 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
                 }
                 ++forced;
             }
+            if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored},pack_names[p])) break;
             watch(pk,end,b.stored,i,WATCH_TAKEN);
-            segments[count++]=(Segment){end,b.offset,b.stored};
             b.offset=end;
             memcpy(ours+(size_t)i*RECORD,&b,RECORD);
             end=align(end+b.stored);
@@ -223,8 +244,8 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
         uint32_t entries_a, entries_b;
         if (!read_at(own,&entries_a,4,a.offset) || !read_at(donor,&entries_b,4,b.offset)) continue;
         if (entries_a!=entries_b) { ++skipped; watch(pk,a.offset,a.stored,i,WATCH_LEFT); continue; }
+        if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored},pack_names[p])) break;
         watch(pk,end,b.stored,i,WATCH_TAKEN);
-        segments[count++]=(Segment){end,b.offset,b.stored};
         b.offset=end;
         memcpy(ours+(size_t)i*RECORD,&b,RECORD);
         end=align(end+b.stored);
@@ -236,7 +257,7 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
     if (other) printf("Voice: %s: %u compressed banks left to the game (another layout)\n",pack_names[p],other);
     if (equal) printf("Voice: %s: %u uncompressed entries of equal size, %u of them with the same sound in both\n",
                       pack_names[p],equal,equal_same);
-    if (!count) { free(ours); free(segments); free(pk->watch); pk->watch=NULL; pk->watches=0; close(donor); return 0; }
+    if (!count) { free(ours); free(segments); free(pk->watch); pk->watch=NULL; pk->watches=0; pk->watch_cap=0; close(donor); return 0; }
     pk->index=ours; pk->index_size=ours_size;
     pk->base_size=(uint64_t)base_size;
     pk->segments=segments; pk->count=count;
@@ -257,7 +278,7 @@ static void init(void) {
     const int test3=slots && !strcmp(slots,"test3");
     const int all=!(slots && !strcmp(slots,"differ")) && !test3;
     const int packed=!(slots && !strcmp(slots,"raw")) && !test3;
-    const int force=slots && !strcmp(slots,"force");
+    const int force=packed && !(slots && !strcmp(slots,"strict"));
     if (slots && *slots) printf("Voice: SANCTUARY_VOICE_SLOTS=%s\n",slots);
     uint64_t bytes=0;
     unsigned skipped=0, used=0, entries=0;
