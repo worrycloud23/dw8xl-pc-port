@@ -606,13 +606,36 @@ void SceneTargets::CopyProxy(Entry& from, Entry& to, const VideoCore::Image& ori
             .dstSubresource = {aspect, 0, 0, 1},
             .dstOffsets = std::array{vk::Offset3D{}, dst},
         };
-        // Nearest, as Copy: integer G-buffer formats and depth/stencil.
-        scheduler.Record([src_image, dst_image, region](vk::CommandBuffer cmd) {
+        const vk::Filter filter =
+            aspect == vk::ImageAspectFlagBits::eColor &&
+                    (Features(original.backing->image.image_ci.format) &
+                     vk::FormatFeatureFlagBits::eSampledImageFilterLinear)
+                ? vk::Filter::eLinear
+                : vk::Filter::eNearest;
+        // Linear for filterable color formats (keeps menu/no-camera frames smooth when upscaled);
+        // nearest for integer G-buffer formats and depth/stencil.
+        scheduler.Record([src_image, dst_image, region, filter](vk::CommandBuffer cmd) {
             cmd.blitImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
-                          vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+                          vk::ImageLayout::eTransferDstOptimal, region, filter);
         });
     }
     to.state.CopiedToProxy();
+}
+void SceneTargets::PromoteToPost(VideoCore::ImageId id) {
+    if (copying || !PostGeometry().Redirected() || PostGeometry().raster == stages[0].raster) {
+        return;
+    }
+    auto* original = lookup(id, 0);
+    if (!original || !original->scene_proxy || original->info.props.is_depth ||
+        !Eligible(*original)) {
+        return;
+    }
+    const auto it = entries.find(Key(original->image_uid, 0, 0));
+    if (it == entries.end() || !it->second->state.valid || !it->second->state.dirty) {
+        return;
+    }
+    Entry& post = GetAt(id, 0, PostIndex(), true);
+    Written(post);
 }
 SceneTargets::Target SceneTargets::MakeTarget(Entry& e, const VideoCore::Image& original,
                                               const VideoCore::ImageViewInfo& info) {

@@ -40,6 +40,7 @@ DW8XL PC Port 在 x86-64 Windows 上原生运行 PS4 版游戏自身的可执行
 - **时间抗锯齿**：AMD FSR 3.1（大多数近年显卡）或 NVIDIA DLSS（RTX，可选），同时提供镜头和每个人物的运动矢量。
 - **帧生成**：FSR 3 插帧（高刷新率显示器上 60 → 约 120 FPS）。
 - **游戏内设置菜单**（`Insert`），支持无边框 / 窗口 / 独占全屏、FXAA、RCAS 锐化。
+- **DLC 与模组系统**：支持 PS4 解包 DLC 与启动器一键转换 Steam 版 DLC（服装、武器、坐骑、建筑、地图、音乐）；内置非破坏性模组管理器（`LINKDATA0..3` 槽位热替换、`textures/*.dds` 贴图、`patches/*.xml` 补丁、散文件、冲突检测），详见 [docs/MODDING.zh-CN.md](docs/MODDING.zh-CN.md) 与 AI 辅助技能 [`skills/dw8xl-modding/SKILL.md`](skills/dw8xl-modding/SKILL.md)。
 
 ## 状态
 

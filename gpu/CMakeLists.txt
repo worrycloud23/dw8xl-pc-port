@@ -4,6 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 project(sanctuarygpu LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
@@ -16,6 +17,7 @@ add_compile_options(-fno-omit-frame-pointer)
 # profile). Covers sanctuarygpu and the static libraries linked into it. No -march: the same build
 # runs on the Steam Deck.
 option(SANCTUARY_LTO "Link-time optimization of sanctuarygpu" ON)
+option(SANCTUARY_PCH "Use precompiled headers for faster C++ builds" ON)
 set(SANCTUARY_PGO "off" CACHE STRING "Profile-guided optimization: off, generate, use")
 set(SANCTUARY_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Profile directory")
 if (SANCTUARY_LTO)
@@ -202,6 +204,29 @@ set_source_files_properties(shim/sanctuary_overlay.cpp PROPERTIES
 target_include_directories(sanctuarygpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_definitions(sanctuarygpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(sanctuarygpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+if (SANCTUARY_PCH)
+    set_source_files_properties(
+        third_party/imgui/imgui.cpp
+        third_party/imgui/imgui_draw.cpp
+        third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp
+        third_party/imgui/backends/imgui_impl_vulkan.cpp
+        shadps4/common/stb.cpp
+        shadps4/video_core/renderer_vulkan/vk_common.cpp
+        shadps4/video_core/renderer_vulkan/vk_platform.cpp
+        shadps4/video_core/renderer_vulkan/fsr411/fsr411.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    target_precompile_headers(sanctuarygpu PRIVATE
+        <algorithm> <array> <atomic> <chrono> <cstdint> <cstdio> <cstdlib> <cstring>
+        <memory> <mutex> <optional> <span> <string> <string_view> <unordered_map>
+        <utility> <vector>
+        <fmt/format.h>
+        <boost/container/small_vector.hpp>
+        <tsl/robin_map.h>
+        <common/types.h>
+        <common/assert.h>
+        <video_core/renderer_vulkan/vk_common.h>)
+endif()
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against dw8xl-runtime.
 if (NOT WIN32)
     target_link_options(sanctuarygpu PRIVATE -Wl,--allow-shlib-undefined)
@@ -224,6 +249,7 @@ endif()
 # linked here, where CMake knows its dependencies (build.sh builds them with ninja).
 if (WIN32)
     enable_language(RC)
+    pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)   # runtime_model.c; FFmpeg brings it along
     file(GLOB SANCTUARY_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
     file(GLOB SANCTUARY_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
     file(GLOB SANCTUARY_NGS2 CONFIGURE_DEPENDS ../src/ngs2/*.cpp)
@@ -240,7 +266,7 @@ if (WIN32)
     set_target_properties(dw8xl-runtime PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(dw8xl-runtime PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
     target_include_directories(dw8xl-runtime PRIVATE .. ../src third_party/xbyak)
-    target_link_libraries(dw8xl-runtime PRIVATE sanctuarygpu atrac9 Zydis::Zydis onecore bcrypt ws2_32 -pthread)
+    target_link_libraries(dw8xl-runtime PRIVATE sanctuarygpu atrac9 Zydis::Zydis PkgConfig::ZLIB onecore bcrypt ws2_32 -pthread)
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
     target_link_options(dw8xl-runtime PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
@@ -263,11 +289,17 @@ if (WIN32)
     target_compile_options(pad-map-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(pad-map-test PRIVATE .. ../src)
     target_link_libraries(pad-map-test PRIVATE PkgConfig::SDL3 bcrypt -pthread)
-    add_executable(audio-downmix-test EXCLUDE_FROM_ALL ../tests/test_audio_downmix.c ../src/compat_win.c)
+    # Steam DLC music (runtime_vorbis.c) as the game reads it; see the arguments in the test.
+    add_executable(vorbis-music-test EXCLUDE_FROM_ALL ../tests/test_vorbis_music.c ../src/runtime_vorbis.c ../src/compat_win.c)
+    set_target_properties(vorbis-music-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(vorbis-music-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(vorbis-music-test PRIVATE .. ../src)
+    target_link_libraries(vorbis-music-test PRIVATE atrac9 PkgConfig::SDL3 PkgConfig::FFMPEG bcrypt -pthread)
+    add_executable(audio-downmix-test EXCLUDE_FROM_ALL ../tests/test_audio_downmix.c ../src/runtime_vorbis.c ../src/compat_win.c)
     set_target_properties(audio-downmix-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(audio-downmix-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(audio-downmix-test PRIVATE .. ../src)
-    target_link_libraries(audio-downmix-test PRIVATE PkgConfig::SDL3 bcrypt -pthread)
+    target_link_libraries(audio-downmix-test PRIVATE atrac9 PkgConfig::SDL3 PkgConfig::FFMPEG bcrypt -pthread)
     add_executable(cpu-check-test EXCLUDE_FROM_ALL ../tests/test_cpu_check.c)
     set_target_properties(cpu-check-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(cpu-check-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -292,6 +324,25 @@ if (WIN32)
     target_compile_options(addons-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(addons-test PRIVATE .. ../src)
     target_link_libraries(addons-test PRIVATE bcrypt -pthread)
+    # Generic LINKDATA slot overrides (v0.3.0 mod system).
+    add_executable(linkdata-mods-test EXCLUDE_FROM_ALL ../tests/test_linkdata_mods.c ../src/runtime_voice.c ../src/compat_win.c)
+    set_target_properties(linkdata-mods-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(linkdata-mods-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(linkdata-mods-test PRIVATE .. ../src)
+    target_link_libraries(linkdata-mods-test PRIVATE miniz::miniz bcrypt -pthread)
+    # A model corrected as it is read (GitHub #32); see the arguments in the test.
+    add_executable(model-fix-test EXCLUDE_FROM_ALL ../tests/test_model_fix.c ../src/runtime_model.c ../src/compat_win.c)
+    set_target_properties(model-fix-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(model-fix-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(model-fix-test PRIVATE .. ../src)
+    target_link_libraries(model-fix-test PRIVATE PkgConfig::ZLIB bcrypt -pthread)
+    # Windows refusing the guest memory at first (GitHub #57); it includes src/runtime_memory.c.
+    add_executable(guest-pool-test EXCLUDE_FROM_ALL ../tests/test_guest_pool.c ../src/compat_win.c)
+    set_target_properties(guest-pool-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(guest-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(guest-pool-test PRIVATE .. ../src)
+    target_link_libraries(guest-pool-test PRIVATE onecore bcrypt -pthread)
+    target_link_options(guest-pool-test PRIVATE -Wl,--disable-high-entropy-va)
     add_executable(tsc-clock-test EXCLUDE_FROM_ALL ../tests/test_tsc_clock.c ../src/compat_win.c)
     set_target_properties(tsc-clock-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(tsc-clock-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

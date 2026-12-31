@@ -47,11 +47,11 @@
 #define MAX_SEGMENTS 512
 #define PACKS 4
 typedef struct { uint64_t offset, size, stored, flags; } Record;
-typedef struct { uint64_t virt, donor, stored; } Segment;
-/* A sound entry at `at` of the BIN the game sees, for the "Voice read" lines. */
+typedef struct { uint64_t virt, donor, stored; char *path; } Segment;
+/* A sound or mod entry at `at` of the BIN the game sees, for the log lines. */
 typedef struct { uint64_t at, size; unsigned slot; int source, seen; } Watch;
-enum { WATCH_TAKEN, WATCH_LEFT, WATCH_SAME };
-static const char *const watch_names[]={"from the voice folder","the game's own, another layout","the game's own, equal size"};
+enum { WATCH_TAKEN, WATCH_LEFT, WATCH_SAME, WATCH_MOD };
+static const char *const watch_names[]={"from the voice folder","the game's own, another layout","the game's own, equal size","from a mod"};
 static const char *const pack_names[PACKS]={"LINKDATA","LINKDATA1","LINKDATA2","LINKDATA3"};
 typedef struct {
     int active, donor;
@@ -181,6 +181,48 @@ static int push_segment(Segment **segments,unsigned *seg_cap,unsigned *count,Seg
     (*segments)[(*count)++]=seg;
     return 1;
 }
+/* Small LRU cache of open file descriptors for LINKDATA mod slot files so overriding hundreds
+ * of slots never exhausts the CRT descriptor limit. */
+#define MOD_FD_CACHE 16
+typedef struct { const char *path; int fd; uint64_t tick; } ModFd;
+static ModFd mod_fds[MOD_FD_CACHE];
+static uint64_t mod_fd_tick;
+static pthread_mutex_t mod_fd_lock=PTHREAD_MUTEX_INITIALIZER;
+
+static char *copy_string(const char *s) {
+    size_t n=strlen(s)+1;
+    char *p=malloc(n);
+    if (p) memcpy(p,s,n);
+    return p;
+}
+static ssize_t mod_pread(const char *path,void *buffer,uint64_t size,uint64_t offset) {
+    pthread_mutex_lock(&mod_fd_lock);
+    int slot=-1, oldest=0;
+    for (int i=0;i<MOD_FD_CACHE;++i) {
+        if (mod_fds[i].path && !strcmp(mod_fds[i].path,path)) { slot=i; break; }
+        if (mod_fds[i].fd<0 && slot<0) slot=i;
+        if (!mod_fds[i].path || mod_fds[i].tick<mod_fds[oldest].tick) oldest=i;
+    }
+    if (slot<0) slot=oldest;
+    if (!mod_fds[slot].path || strcmp(mod_fds[slot].path,path)) {
+        if (mod_fds[slot].fd>=0) close(mod_fds[slot].fd);
+        mod_fds[slot].fd=open(path,O_RDONLY|O_BINARY_FLAG);
+        mod_fds[slot].path=mod_fds[slot].fd>=0 ? path : NULL;
+    }
+    ssize_t n=-1;
+    if (mod_fds[slot].fd>=0) {
+        mod_fds[slot].tick=++mod_fd_tick;
+        n=pread(mod_fds[slot].fd,buffer,size,(int64_t)offset);
+    }
+    pthread_mutex_unlock(&mod_fd_lock);
+    return n;
+}
+static void init_mod_fds(void) {
+    static int ready;
+    if (ready) return;
+    for (int i=0;i<MOD_FD_CACHE;++i) mod_fds[i]=(ModFd){NULL,-1,0};
+    ready=1;
+}
 /* One pack; 1 when it serves voices. `problem` (pack 0 only) is reported when it cannot. */
 static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uint64_t *bytes_out,unsigned *skipped_out) {
     Pack *pk=&packs[p];
@@ -227,7 +269,7 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
                 }
                 ++forced;
             }
-            if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored},pack_names[p])) break;
+            if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored,NULL},pack_names[p])) break;
             watch(pk,end,b.stored,i,WATCH_TAKEN);
             b.offset=end;
             memcpy(ours+(size_t)i*RECORD,&b,RECORD);
@@ -244,7 +286,7 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
         uint32_t entries_a, entries_b;
         if (!read_at(own,&entries_a,4,a.offset) || !read_at(donor,&entries_b,4,b.offset)) continue;
         if (entries_a!=entries_b) { ++skipped; watch(pk,a.offset,a.stored,i,WATCH_LEFT); continue; }
-        if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored},pack_names[p])) break;
+        if (!push_segment(&segments,&seg_cap,&count,(Segment){end,b.offset,b.stored,NULL},pack_names[p])) break;
         watch(pk,end,b.stored,i,WATCH_TAKEN);
         b.offset=end;
         memcpy(ours+(size_t)i*RECORD,&b,RECORD);
@@ -271,22 +313,131 @@ static int init_pack(unsigned p,const char *dir,int all,int packed,int force,uin
     printf("\n");
     return 1;
 }
+static int ensure_pack_active(unsigned p) {
+    Pack *pk=&packs[p];
+    if (pk->active) return 1;
+    if (!pk->game_index[0] || !pk->game_bin[0]) return 0;
+    uint64_t idx_size=0;
+    unsigned char *idx=read_whole(pk->game_index,&idx_size);
+    int own=open(pk->game_bin,O_RDONLY|O_BINARY_FLAG);
+    const int64_t base_size=own>=0 ? (int64_t)file_size(own) : -1;
+    if (own>=0) close(own);
+    if (!idx || !idx_size || idx_size%RECORD || base_size<=0) {
+        free(idx);
+        printf("Linkdata mods: %s: game files cannot be read; skipped\n",pack_names[p]);
+        return 0;
+    }
+    pk->index=idx; pk->index_size=idx_size;
+    pk->base_size=(uint64_t)base_size;
+    pk->size=align((uint64_t)base_size);
+    pk->donor=-1;
+    pk->segments=NULL; pk->count=0;
+    pk->watch=NULL; pk->watches=0; pk->watch_cap=0;
+    pk->active=1;
+    return 1;
+}
+/* Manifest format (UTF-8, one override per line, '#' comments skipped):
+ *   <pack 0..3>\t<slot>\t<unpacked_size>\t<flags 0|1>\t<host_path> */
+static void init_linkdata_mods(void) {
+    const char *manifest=getenv("SANCTUARY_LINKDATA_MODS");
+    if (!manifest || !*manifest) return;
+    init_mod_fds();
+    FILE *f=fopen(manifest,"rb");
+    if (!f) {
+        printf("Linkdata mods: cannot open manifest %s\n",manifest);
+        return;
+    }
+    unsigned seg_caps[PACKS]={0};
+    unsigned added[PACKS]={0};
+    uint64_t bytes[PACKS]={0};
+    for (unsigned p=0;p<PACKS;++p) seg_caps[p]=packs[p].count;
+    char line[2048];
+    unsigned lineno=0;
+    while (fgets(line,sizeof(line),f)) {
+        ++lineno;
+        size_t len=strlen(line);
+        while (len && (line[len-1]=='\n' || line[len-1]=='\r')) line[--len]='\0';
+        if (!len || line[0]=='#') continue;
+        char *tab1=strchr(line,'\t');
+        char *tab2=tab1 ? strchr(tab1+1,'\t') : NULL;
+        char *tab3=tab2 ? strchr(tab2+1,'\t') : NULL;
+        char *tab4=tab3 ? strchr(tab3+1,'\t') : NULL;
+        if (!tab4) {
+            printf("Linkdata mods: line %u malformed; skipped\n",lineno);
+            continue;
+        }
+        *tab1=*tab2=*tab3=*tab4='\0';
+        char *endp=NULL;
+        unsigned long pack=strtoul(line,&endp,10);
+        if (endp==line || *endp || pack>=PACKS) continue;
+        unsigned long slot=strtoul(tab1+1,&endp,10);
+        if (endp==tab1+1 || *endp) continue;
+        unsigned long long unpacked=strtoull(tab2+1,&endp,10);
+        if (endp==tab2+1 || *endp) continue;
+        unsigned long flags=strtoul(tab3+1,&endp,10);
+        if (endp==tab3+1 || *endp || flags>1) continue;
+        const char *host_path=tab4+1;
+        if (!*host_path) continue;
+        if (!ensure_pack_active((unsigned)pack)) continue;
+        Pack *pk=&packs[pack];
+        if (slot>=pk->index_size/RECORD) {
+            printf("Linkdata mods: %s slot %lu out of range (%llu); skipped\n",
+                   pack_names[pack],slot,(unsigned long long)(pk->index_size/RECORD));
+            continue;
+        }
+        int fd=open(host_path,O_RDONLY|O_BINARY_FLAG);
+        const int64_t fsz=fd>=0 ? (int64_t)file_size(fd) : -1;
+        if (fd>=0) close(fd);
+        if (fsz<=0) {
+            printf("Linkdata mods: %s slot %lu: cannot read %s; skipped\n",
+                   pack_names[pack],slot,host_path);
+            continue;
+        }
+        const uint64_t stored=(uint64_t)fsz;
+        const uint64_t size=flags ? (uint64_t)unpacked : stored;
+        char *dup=copy_string(host_path);
+        if (!dup) continue;
+        if (pk->count==seg_caps[pack]) {
+            unsigned cap=seg_caps[pack] ? seg_caps[pack]*2 : 64;
+            Segment *grown=realloc(pk->segments,sizeof(Segment)*cap);
+            if (!grown) { free(dup); fprintf(stderr,"Linkdata mods: out of memory\n"); break; }
+            pk->segments=grown;
+            seg_caps[pack]=cap;
+        }
+        const uint64_t virt=align(pk->size);
+        pk->segments[pk->count++]=(Segment){virt,0,stored,dup};
+        Record rec={virt,size,stored,(uint64_t)flags};
+        memcpy(pk->index+(size_t)slot*RECORD,&rec,RECORD);
+        watch(pk,virt,stored,(unsigned)slot,WATCH_MOD);
+        pk->size=align(virt+stored);
+        ++added[pack];
+        bytes[pack]+=stored;
+    }
+    fclose(f);
+    for (unsigned p=0;p<PACKS;++p) {
+        if (added[p])
+            printf("Linkdata mods: %s: %u slot(s) overridden (%.2f MB)\n",
+                   pack_names[p],added[p],(double)bytes[p]/(1<<20));
+    }
+}
 static void init(void) {
     const char *dir=getenv("SANCTUARY_VOICE_DIR");
-    if (!dir || !*dir) return;
-    const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
-    const int test3=slots && !strcmp(slots,"test3");
-    const int all=!(slots && !strcmp(slots,"differ")) && !test3;
-    const int packed=!(slots && !strcmp(slots,"raw")) && !test3;
-    const int force=packed && !(slots && !strcmp(slots,"strict"));
-    if (slots && *slots) printf("Voice: SANCTUARY_VOICE_SLOTS=%s\n",slots);
-    uint64_t bytes=0;
-    unsigned skipped=0, used=0, entries=0;
-    for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,force,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
-    if (!used) printf("Voice: %s: no voice entries to take (%u with another entry count); the game's "
-                      "own voices are used\n",dir,skipped);
-    else printf("Voice: %u voice entries (%.0f MB) from %u pack(s) read from %s\n",entries,
-                (double)bytes/(1<<20),used,dir);
+    if (dir && *dir) {
+        const char *slots=getenv("SANCTUARY_VOICE_SLOTS");
+        const int test3=slots && !strcmp(slots,"test3");
+        const int all=!(slots && !strcmp(slots,"differ")) && !test3;
+        const int packed=!(slots && !strcmp(slots,"raw")) && !test3;
+        const int force=packed && !(slots && !strcmp(slots,"strict"));
+        if (slots && *slots) printf("Voice: SANCTUARY_VOICE_SLOTS=%s\n",slots);
+        uint64_t bytes=0;
+        unsigned skipped=0, used=0, entries=0;
+        for (unsigned p=0;p<PACKS;++p) if (init_pack(p,dir,all,packed,force,&bytes,&skipped)) { ++used; entries+=packs[p].count; }
+        if (!used) printf("Voice: %s: no voice entries to take (%u with another entry count); the game's "
+                          "own voices are used\n",dir,skipped);
+        else printf("Voice: %u voice entries (%.0f MB) from %u pack(s) read from %s\n",entries,
+                    (double)bytes/(1<<20),used,dir);
+    }
+    init_linkdata_mods();
 }
 void runtime_voice_paths(unsigned pack,const char *index,const char *bin) {
     if (pack>=PACKS) return;
@@ -303,7 +454,8 @@ static int is_name(const char *guest,const char *name) {
 }
 /* Kind: 0, or 1 + pack * 2 + (1 for the BIN). */
 int runtime_voice_kind(const char *guest) {
-    if (!guest || !getenv("SANCTUARY_VOICE_DIR")) return VOICE_NONE;
+    const char *vdir=getenv("SANCTUARY_VOICE_DIR"), *mdir=getenv("SANCTUARY_LINKDATA_MODS");
+    if (!guest || ((!vdir || !*vdir) && (!mdir || !*mdir))) return VOICE_NONE;
     int kind=VOICE_NONE;
     char name[32];
     for (unsigned p=0;p<PACKS && !kind;++p) {
@@ -335,8 +487,12 @@ static void note_read(Pack *pk,uint64_t offset,uint64_t size) {
     for (unsigned i=0;i<pk->watches;++i) {
         Watch *w=&pk->watch[i];
         if (offset>=w->at+w->size || offset+size<=w->at || __atomic_load_n(&w->seen,__ATOMIC_RELAXED)) continue;
-        if (!__atomic_exchange_n(&w->seen,1,__ATOMIC_RELAXED))
-            printf("Voice read %s %u: %s\n",pack_names[pk-packs],w->slot,watch_names[w->source]);
+        if (!__atomic_exchange_n(&w->seen,1,__ATOMIC_RELAXED)) {
+            if (w->source==WATCH_MOD)
+                printf("Linkdata mod read %s %u\n",pack_names[pk-packs],w->slot);
+            else
+                printf("Voice read %s %u: %s\n",pack_names[pk-packs],w->slot,watch_names[w->source]);
+        }
     }
 }
 int64_t runtime_voice_pread(int kind,int host,void *buffer,uint64_t size,uint64_t offset) {
@@ -363,6 +519,9 @@ int64_t runtime_voice_pread(int kind,int host,void *buffer,uint64_t size,uint64_
                 if (want>next-at) want=next-at;
                 memset(out+done,0,want);
                 n=(ssize_t)want;
+            } else if (seg->path) {
+                if (want>seg->virt+seg->stored-at) want=seg->virt+seg->stored-at;
+                n=mod_pread(seg->path,out+done,want,at-seg->virt);
             } else {
                 if (want>seg->virt+seg->stored-at) want=seg->virt+seg->stored-at;
                 n=pread(pk->donor,out+done,want,(int64_t)(seg->donor+(at-seg->virt)));

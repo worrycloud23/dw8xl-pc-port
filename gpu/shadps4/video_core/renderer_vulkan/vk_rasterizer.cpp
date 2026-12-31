@@ -2014,6 +2014,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     PrepareRenderState(pipeline);
     CpuProfile::Mark(CpuProfile::RenderState);
     MaybeStartPost();
+    if (Dw8Layout() && !scene_targets->InPost() &&
+        scene_targets->PostGeometry().Redirected() &&
+        scene_targets->PostGeometry().raster != scene_targets->Size() &&
+        regs.color_buffers[0] && regs.color_buffers[0].Address() == last_display_buffer) {
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 ps_hash = ps ? ps->pgm_hash : 0;
+        if (vs_hash == 0x0c2125dfca8dd184ULL || vs_hash == 0x009c97dd15ecc4f3ULL ||
+            ps_hash == 0x2c8b46b3643dc504ULL) {
+            if (upscaler->SceneColor()) {
+                scene_targets->PromoteToPost(upscaler->SceneColor());
+            }
+            scene_targets->EnterPost();
+        }
+    }
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,

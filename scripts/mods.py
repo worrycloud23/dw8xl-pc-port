@@ -5,10 +5,13 @@
 A mod folder can also carry game patches: XML files in its patches/ folder, in the format of the built-in
 patches (signatures, see patches.py). They are applied while the mod is enabled."""
 import argparse
+import heapq
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
@@ -190,12 +193,35 @@ def unpack_zips(root, game=None):
             target.mkdir(exist_ok=True)
             marker.write_text(stamp)
             done.append(archive_path.stem)
-            kind = 'a mod' if (content_root(target, data_roots(game)) or patch_files(target)) else 'not a mod (no CPKs, Data, dvdroot_ps4 or patches)'
+            kind = 'a mod' if (content_root(target, data_roots(game)) or patch_files(target)
+                               or texture_files(target) or linkdata_slots(target)) \
+                else 'not a mod (no CPKs, Data, dvdroot_ps4, linkdata, textures or patches)'
             print(f'Mods: {archive_path.name} unpacked: {kind}', file=sys.stderr)
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
             shutil.rmtree(target, ignore_errors=True)
             print(f'Mods: {archive_path.name}: {error}', file=sys.stderr)
     return done
+
+
+LINKDATA_PACKS = {'linkdata': 0, 'linkdata1': 1, 'linkdata2': 2, 'linkdata3': 3}
+LINKDATA_NAMES = ('LINKDATA', 'LINKDATA1', 'LINKDATA2', 'LINKDATA3')
+_SLOT_RE = re.compile(r'^(\d+)(?:[_\-].*)?$')
+
+
+def _is_unsafe_link(entry):
+    return entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction())
+
+
+def _single_wrapper(folder):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
+    folders = [e for e in entries if e.is_dir()]
+    if len(folders) == 1 and not [e for e in entries if e.is_file() and
+                                  e.suffix.casefold() not in METADATA]:
+        return folders[0]
+    return None
 
 
 def patch_files(folder):
@@ -210,41 +236,356 @@ def patch_files(folder):
                        key=lambda f: f.name.casefold())
         if files:
             return files
-    entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
-    folders = [e for e in entries if e.is_dir()]
-    if len(folders) == 1 and not [e for e in entries if e.is_file() and
-                                  e.suffix.casefold() not in METADATA]:
-        return patch_files(folders[0])
-    return []
+    inner = _single_wrapper(folder)
+    return patch_files(inner) if inner else []
+
+
+def texture_dir(folder):
+    """<mod>/textures folder (with single wrapper support) if it contains at least one .dds file."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    found = child(folder, 'textures')
+    if found.is_dir():
+        if _is_unsafe_link(found):
+            raise ValueError(f'Mod links are unsupported: {found}')
+        for entry in found.iterdir():
+            if _is_unsafe_link(entry):
+                raise ValueError(f'Mod links are unsupported: {entry}')
+            if entry.is_file() and entry.suffix.casefold() == '.dds':
+                return found
+    inner = _single_wrapper(folder)
+    return texture_dir(inner) if inner else None
+
+
+def texture_files(folder):
+    """Sorted list of .dds replacement files inside <mod>/textures/."""
+    found = texture_dir(folder)
+    if not found:
+        return []
+    return sorted((f for f in found.iterdir() if f.is_file() and f.suffix.casefold() == '.dds'),
+                  key=lambda f: f.name.casefold())
+
+
+def enabled_texture_dirs(root, config, enabled=True, game=None):
+    """The textures/ folders of enabled mods, in load order (a later folder wins per hash)."""
+    if not enabled:
+        return []
+    root = Path(root)
+    result = []
+    for name in selected(root, config, game):
+        try:
+            found = texture_dir(root / name)
+        except (OSError, ValueError):
+            continue
+        if found:
+            result.append(found)
+    return result
+
+
+def linkdata_slots(folder):
+    """[(pack_index, slot_number, path)] for <mod>/linkdata/LINKDATA[1..3]/<slot>[_<label>].bin."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    found = child(folder, 'linkdata')
+    if found.is_dir():
+        if _is_unsafe_link(found):
+            raise ValueError(f'Mod links are unsupported: {found}')
+        slots = []
+        for pack_dir in sorted(found.iterdir(), key=lambda p: p.name.casefold()):
+            if _is_unsafe_link(pack_dir):
+                raise ValueError(f'Mod links are unsupported: {pack_dir}')
+            if not pack_dir.is_dir():
+                continue
+            pack_index = LINKDATA_PACKS.get(pack_dir.name.casefold())
+            if pack_index is None:
+                continue
+            for entry in sorted(pack_dir.iterdir(), key=lambda p: p.name.casefold()):
+                if _is_unsafe_link(entry):
+                    raise ValueError(f'Mod links are unsupported: {entry}')
+                if not entry.is_file() or entry.suffix.casefold() != '.bin':
+                    continue
+                match = _SLOT_RE.match(entry.stem)
+                if match:
+                    slots.append((pack_index, int(match.group(1)), entry))
+        if slots:
+            return sorted(slots, key=lambda item: (item[0], item[1], item[2].name.casefold()))
+    inner = _single_wrapper(folder)
+    return linkdata_slots(inner) if inner else []
+
+
+def detect_koei_compressed(path):
+    """(unpacked_size, flags) for a LINKDATA slot file: flags=1 when Koei chunked-zlib."""
+    path = Path(path)
+    file_size = path.stat().st_size
+    if file_size >= 16:
+        try:
+            with open(path, 'rb') as f:
+                head = f.read(16)
+                chunk_size, count, unpacked_size = struct.unpack_from('<3I', head, 0)
+                if chunk_size in (0x10000, 0x40000) and 0 < count < 200000 and unpacked_size > 0:
+                    first_stored, = struct.unpack_from('<I', head, 12)
+                    data_off = (12 + 4 * count + 0x7f) & ~0x7f
+                    if 4 < first_stored <= chunk_size and data_off + first_stored <= file_size:
+                        f.seek(data_off)
+                        chunk_head = f.read(6)
+                        if len(chunk_head) >= 6:
+                            stream_len, = struct.unpack_from('<I', chunk_head, 0)
+                            if stream_len + 4 == first_stored and chunk_head[4] == 0x78:
+                                return unpacked_size, 1
+        except (OSError, struct.error):
+            pass
+    return file_size, 0
+
+
+def prepare_texture_packs(root, names, out_dir, winners=None, game=None):
+    """Return texture folders for SANCTUARY_TEXTURE_PACKS in load order.
+    When `winners` selects a specific mod for any colliding .dds filename, materialize only
+    those winning files into `out_dir` and append it last so per-texture choices win."""
+    root = Path(root)
+    dirs = []
+    owners = {}
+    for name in names:
+        try:
+            found = texture_dir(root / name)
+        except (OSError, ValueError):
+            continue
+        if not found:
+            continue
+        dirs.append(found)
+        for tex in texture_files(root / name):
+            owners.setdefault(tex.name.casefold(), []).append((name, tex))
+    out_dir = Path(out_dir)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    if winners:
+        overrides = []
+        for tex_key, entries in sorted(owners.items()):
+            if len(entries) < 2:
+                continue
+            label = f'textures/{entries[-1][1].name}'
+            mod_names = [m for m, _ in entries]
+            win = resolved_winner(label, mod_names, winners)
+            if win and win != mod_names[-1]:
+                src = next(p for m, p in entries if m == win)
+                overrides.append((src.name, src))
+        if overrides:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for fname, src in overrides:
+                make_link(out_dir / fname, src)
+            dirs.append(out_dir)
+    return dirs
+
+
+def write_linkdata_manifest(root, names, manifest_path, winners=None):
+    """Write SANCTUARY_LINKDATA_MODS manifest for `names` in load order.
+    When `winners` specifies an enabled mod for `linkdata/LINKDATA*/<slot>`, that mod wins.
+    Returns (count, {(pack, slot): (mod_name, unpacked_size, flags, resolved_path)})."""
+    root = Path(root)
+    by_slot = {}
+    for name in names:
+        try:
+            entries = linkdata_slots(root / name)
+        except (OSError, ValueError):
+            continue
+        for pack_index, slot, source in entries:
+            by_slot.setdefault((pack_index, slot), []).append((name, source))
+    overrides = {}
+    for (pack_index, slot), entries in sorted(by_slot.items()):
+        label = f'linkdata/{LINKDATA_NAMES[pack_index]}/{slot}'
+        mod_names = [m for m, _ in entries]
+        win = resolved_winner(label, mod_names, winners)
+        source = next(p for m, p in reversed(entries) if m == win)
+        unpacked, flags = detect_koei_compressed(source)
+        overrides[(pack_index, slot)] = (win, unpacked, flags, source.resolve())
+    manifest_path = Path(manifest_path)
+    if not overrides:
+        manifest_path.unlink(missing_ok=True)
+        return 0, {}
+    lines = ['# DW8XL LINKDATA slot overrides (pack, slot, unpacked_size, flags, path)\n']
+    for (pack_index, slot) in sorted(overrides):
+        _name, unpacked, flags, resolved = overrides[(pack_index, slot)]
+        lines.append(f'{pack_index}\t{slot}\t{unpacked}\t{flags}\t{resolved}\n')
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(''.join(lines), encoding='utf-8', newline='\n')
+    return len(overrides), overrides
+
+
+def _is_mod_dir(folder, roots):
+    if not folder.is_dir():
+        return False
+    try:
+        return bool(content_root(folder, roots) or patch_files(folder)
+                    or texture_files(folder) or linkdata_slots(folder))
+    except (OSError, ValueError):
+        return False
 
 
 def discover(root, game=None):
-    """Named mods: folders of `root` with an accepted layout (content_root) or with patch files. A mod
-    dropped in as <name>.zip is unpacked first (unpack_zips)."""
+    """Named mods: folders of `root` with an accepted layout (content_root, patches, textures or
+    linkdata). A mod dropped in as <name>.zip is unpacked first (unpack_zips)."""
     root = Path(root)
     if not root.is_dir():
         return []
     unpack_zips(root, game)
     roots = data_roots(game)
-    return sorted((p.name for p in root.iterdir() if p.is_dir() and (content_root(p, roots) or patch_files(p))),
+    return sorted((p.name for p in root.iterdir() if _is_mod_dir(p, roots)),
                   key=lambda name: (name.casefold(), name))
+
+
+def read_config(config_path):
+    """Return (order, disabled, winners) from mods.json."""
+    if not config_path or not Path(config_path).is_file():
+        return [], [], {}
+    settings = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    order = settings.get('order', [])
+    if not isinstance(order, list) or not all(isinstance(n, str) for n in order):
+        raise ValueError('Mod order must be a list of folder names')
+    disabled = settings.get('disabled', [])
+    if not isinstance(disabled, list) or not all(isinstance(n, str) for n in disabled):
+        raise ValueError('Disabled mods must be a list of folder names')
+    raw_winners = settings.get('winners', {})
+    if not isinstance(raw_winners, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_winners.items()):
+        raise ValueError('Mod conflict winners must be a mapping of asset path to mod name')
+    winners = {k.replace('\\', '/').casefold(): v for k, v in raw_winners.items()}
+    return list(order), list(disabled), winners
+
+
+def mod_relations(folder, game=None):
+    """Optional id, requires, after, before from mod.json."""
+    folder = Path(folder)
+    roots = data_roots(game)
+    layout = content_root(folder, roots)
+    places = list(dict.fromkeys([folder, layout[0] if layout else folder]))
+    meta = None
+    for place in places:
+        cand = child(place, 'mod.json')
+        if cand.is_file() and not cand.is_symlink():
+            meta = cand
+            break
+    try:
+        fields = json.loads(meta.read_text(encoding='utf-8')) if meta else {}
+    except (OSError, ValueError):
+        fields = {}
+    if not isinstance(fields, dict):
+        fields = {}
+
+    def str_list(key):
+        val = fields.get(key)
+        return [s.strip() for s in val if isinstance(s, str) and s.strip()] if isinstance(val, list) else []
+
+    raw_id = fields.get('id')
+    mod_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else folder.name
+    return {
+        'id': mod_id,
+        'requires': str_list('requires'),
+        'after': str_list('after'),
+        'before': str_list('before'),
+    }
+
+
+def _dependency_graph(root, names, game=None):
+    root = Path(root)
+    alias = {}
+    rels = {}
+    for name in names:
+        rel = mod_relations(root / name, game)
+        rels[name] = rel
+        alias.setdefault(name.casefold(), name)
+        alias.setdefault(rel['id'].casefold(), name)
+    adj = {name: set() for name in names}
+    missing = []
+    for name in names:
+        rel = rels[name]
+        for dep in rel['requires']:
+            target = alias.get(dep.casefold())
+            if target is None:
+                missing.append((name, dep))
+            elif target != name:
+                adj[target].add(name)
+        for dep in rel['after']:
+            target = alias.get(dep.casefold())
+            if target is not None and target != name:
+                adj[target].add(name)
+        for target_ref in rel['before']:
+            target = alias.get(target_ref.casefold())
+            if target is not None and target != name:
+                adj[name].add(target)
+    return adj, missing
+
+
+def resolve_order(root, names, game=None):
+    """Topological sort honoring mod.json requires/after/before; tie-broken by input order."""
+    names = list(dict.fromkeys(names))
+    if len(names) <= 1:
+        return names
+    adj, _ = _dependency_graph(root, names, game)
+    rank = {name: i for i, name in enumerate(names)}
+    indeg = {name: 0 for name in names}
+    for src, targets in adj.items():
+        for dst in targets:
+            indeg[dst] += 1
+    heap = [(rank[name], name) for name in names if indeg[name] == 0]
+    heapq.heapify(heap)
+    result = []
+    while heap:
+        _, cur = heapq.heappop(heap)
+        result.append(cur)
+        for dst in adj[cur]:
+            indeg[dst] -= 1
+            if indeg[dst] == 0:
+                heapq.heappush(heap, (rank[dst], dst))
+    if len(result) < len(names):
+        seen = set(result)
+        result.extend(name for name in names if name not in seen)
+    return result
+
+
+def dependency_issues(root, names, game=None):
+    """Return {'missing_requires': [(mod, dep), ...], 'cycles': [mod, ...]}."""
+    names = list(dict.fromkeys(names))
+    if not names:
+        return {'missing_requires': [], 'cycles': []}
+    adj, missing = _dependency_graph(root, names, game)
+    indeg = {name: 0 for name in names}
+    for src, targets in adj.items():
+        for dst in targets:
+            indeg[dst] += 1
+    queue = [name for name in names if indeg[name] == 0]
+    done = set()
+    while queue:
+        cur = queue.pop()
+        done.add(cur)
+        for dst in adj[cur]:
+            indeg[dst] -= 1
+            if indeg[dst] == 0:
+                queue.append(dst)
+    cycles = [name for name in names if name not in done]
+    return {'missing_requires': missing, 'cycles': cycles}
+
+
+def resolved_winner(path, owners, winners=None):
+    """Return winning mod for `path`: explicit per-asset winner if enabled, else last owner."""
+    if not owners:
+        return None
+    if winners:
+        chosen = winners.get(path.replace('\\', '/').casefold())
+        if chosen and chosen in owners:
+            return chosen
+    return owners[-1]
 
 
 def selected(root, config, game=None):
     available = discover(root, game)
     if not config or not Path(config).is_file():
-        return available
-    settings = json.loads(Path(config).read_text())
-    disabled_names = settings.get('disabled', [])
-    if not isinstance(disabled_names, list) or not all(isinstance(n, str) for n in disabled_names):
-        raise ValueError('Disabled mods must be a list of folder names')
+        return resolve_order(root, available, game)
+    order, disabled_names, _winners = read_config(config)
     disabled = set(disabled_names)
-    order = settings.get('order', [])
-    if not isinstance(order, list) or not all(isinstance(n, str) for n in order):
-        raise ValueError('Mod order must be a list of folder names')
     # New folders are enabled automatically and appended in alphabetical order.
-    return list(dict.fromkeys(n for n in [*order, *available]
-                             if n in available and n not in disabled))
+    chosen = list(dict.fromkeys(n for n in [*order, *available]
+                                if n in available and n not in disabled))
+    return resolve_order(root, chosen, game)
 
 
 def enabled_patch_files(root, config, enabled=True, game=None):
@@ -261,8 +602,8 @@ def mod_files(folder, game=None):
     roots = data_roots(game)
     layout = content_root(folder, roots)
     if not layout:
-        if patch_files(folder):
-            return  # patches only
+        if patch_files(folder) or texture_files(folder) or linkdata_slots(folder):
+            return  # patches, textures, or LINKDATA slots only
         raise ValueError(f'{folder}: expected CPKs, Data or dvdroot_ps4 inside the mod folder')
     root, prefix = layout
     root = root.resolve()
@@ -289,19 +630,125 @@ def mod_files(folder, game=None):
 
 
 def conflicts(root, names, game=None):
-    """Files more than one of `names` (in load order) replaces: [(game path, [mods])], the last
-    mod of each list wins. Paths match case-insensitively, as in build_overlay; unreadable mods
-    are skipped."""
+    """Assets more than one of `names` (in load order) replaces: [(path, [mods])], the last mod
+    of each list wins. Checks loose files, textures/*.dds and linkdata/LINKDATA*/<slot>."""
     owners = {}
     for name in names:
+        folder = Path(root) / name
         try:
-            for relative, _source in mod_files(Path(root) / name, game):
+            for relative, _source in mod_files(folder, game):
                 relative = game_path(relative, flat=True)  # the SANCTUARYPC game has no dvdroot_ps4
                 key = relative.as_posix().casefold()
                 owners.setdefault(key, (relative.as_posix(), []))[1].append(name)
         except (OSError, ValueError):
-            continue
+            pass
+        try:
+            for tex in texture_files(folder):
+                label = f'textures/{tex.name}'
+                owners.setdefault(label.casefold(), (label, []))[1].append(name)
+        except (OSError, ValueError):
+            pass
+        try:
+            seen_slots = set()
+            for pack_index, slot, _path in linkdata_slots(folder):
+                if (pack_index, slot) in seen_slots:
+                    continue
+                seen_slots.add((pack_index, slot))
+                label = f'linkdata/{LINKDATA_NAMES[pack_index]}/{slot}'
+                owners.setdefault(label.casefold(), (label, []))[1].append(name)
+        except (OSError, ValueError):
+            pass
     return sorted((path, mods) for path, mods in owners.values() if len(mods) > 1)
+
+
+def mod_summary(folder, game=None):
+    """Counts of each asset kind inside a mod folder."""
+    folder = Path(folder)
+    counts = {'files': 0, 'patches': 0, 'textures': 0, 'linkdata': 0}
+    try:
+        counts['files'] = sum(1 for _ in mod_files(folder, game))
+    except (OSError, ValueError):
+        pass
+    try:
+        counts['patches'] = len(patch_files(folder))
+    except (OSError, ValueError):
+        pass
+    try:
+        counts['textures'] = len(texture_files(folder))
+    except (OSError, ValueError):
+        pass
+    try:
+        counts['linkdata'] = len(linkdata_slots(folder))
+    except (OSError, ValueError):
+        pass
+    return counts
+
+
+def save_config(config_path, order, disabled, winners=None):
+    """Atomically write mods.json with load order, disabled mods, and per-asset winners."""
+    config_path = Path(config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'order': list(order), 'disabled': list(disabled)}
+    if winners:
+        payload['winners'] = dict(sorted(winners.items()))
+    tmp = config_path.with_suffix(config_path.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+    os.replace(tmp, config_path)
+
+
+def install_mod(source, mods_dir, game=None):
+    """Import a mod .zip or folder into `mods_dir` safely. Returns the installed folder name."""
+    source = Path(source)
+    mods_dir = Path(mods_dir)
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    if source.is_file() and source.suffix.casefold() == '.zip':
+        base_name = source.stem.strip() or 'mod'
+        target = mods_dir / base_name
+        suffix = 2
+        while target.exists():
+            target = mods_dir / f'{base_name}-{suffix}'
+            suffix += 1
+        resolved_target = target.resolve()
+        try:
+            with zipfile.ZipFile(source) as archive:
+                members = zip_members(archive)
+                destinations = [(info, target / relative) for info, relative in members]
+                if any(not dest.resolve().is_relative_to(resolved_target) for _, dest in destinations):
+                    raise ValueError('unsafe path in the zip: destination outside the mod folder')
+                target.mkdir(parents=True, exist_ok=False)
+                for info, dest in destinations:
+                    if info.is_dir():
+                        dest.mkdir(parents=True, exist_ok=True)
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(info) as src, open(dest, 'wb') as out:
+                        shutil.copyfileobj(src, out)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        if not _is_mod_dir(target, data_roots(game)):
+            shutil.rmtree(target, ignore_errors=True)
+            raise ValueError('This archive does not look like a DW8XL mod (no linkdata, textures, patches or game files).')
+        return target.name
+    if source.is_dir():
+        if not _is_mod_dir(source, data_roots(game)):
+            raise ValueError('This folder does not look like a DW8XL mod (no linkdata, textures, patches or game files).')
+        base_name = source.name.strip() or 'mod'
+        target = mods_dir / base_name
+        suffix = 2
+        while target.exists():
+            target = mods_dir / f'{base_name}-{suffix}'
+            suffix += 1
+        # Copy without following symlinks/junctions; reject unsafe links inside the source tree.
+        for directory, folders, files in os.walk(source, followlinks=False):
+            directory = Path(directory)
+            for name in [*folders, *files]:
+                entry = directory / name
+                if _is_unsafe_link(entry):
+                    raise ValueError(f'Mod links are unsupported: {entry}')
+        shutil.copytree(source, target, symlinks=False)
+        return target.name
+    raise ValueError(f'Not a mod folder or zip archive: {source}')
 
 
 def apply_preset(preset, available):
@@ -401,22 +848,26 @@ def expand(directory):
         directory.mkdir(exist_ok=True)
 
 
-def build_overlay(game, out, mods):
+def build_overlay(game, out, mods, winners=None):
     game = Path(game).resolve(strict=True)
     flat = not child(game, 'dvdroot_ps4').is_dir()
-    replacements = []
-    owners = {}
+    by_path = {}
     for name, root in mods:
         count = 0
         for relative, source in mod_files(root, game):
             relative = game_path(relative, flat)
             key = relative.as_posix().casefold()
-            if key in owners:
-                print(f'Mods: {relative}: {owners[key]} -> {name}', file=sys.stderr)
-            owners[key] = name
-            replacements.append((relative, source))
+            by_path.setdefault(key, []).append((name, relative, source))
             count += 1
         print(f'Mods: {name}: {count} files', file=sys.stderr)
+    replacements = []
+    for key, entries in by_path.items():
+        mod_names = [m for m, _, _ in entries]
+        win = resolved_winner(key, mod_names, winners)
+        chosen_name, relative, source = next((m, r, s) for m, r, s in reversed(entries) if m == win)
+        if len(entries) > 1:
+            print(f'Mods: {relative}: {" / ".join(mod_names)} -> {chosen_name}', file=sys.stderr)
+        replacements.append((relative, source))
     if not replacements:
         return game
     out = Path(out).resolve()
@@ -460,7 +911,10 @@ def main():
     parser.add_argument('--enabled', choices=('0', '1'), default='1')
     args = parser.parse_args()
     layers = []
+    winners = {}
     if args.enabled == '1':
+        if args.config and Path(args.config).is_file():
+            _, _, winners = read_config(args.config)
         # shadPS4's loose overlay convention, beside the original game.
         legacy = Path(str(args.game.resolve()) + '-mods')
         if legacy.is_dir():
@@ -471,7 +925,7 @@ def main():
         else:
             for name in selected(args.mods_dir, args.config, args.game):
                 layers.append((name, args.mods_dir / name))
-    print(build_overlay(args.game, args.out, layers))
+    print(build_overlay(args.game, args.out, layers, winners=winners))
 
 
 if __name__ == '__main__':

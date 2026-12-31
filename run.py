@@ -211,10 +211,30 @@ def main():
     import patches
     # The enabled mods' patch files: their "Resolution Patch - <size>" entries are render resolutions too
     # (the launcher and the in-game menu list them; SANCTUARY_EXTRA_RESOLUTIONS tells the game).
-    mod_patch_files = mods.enabled_patch_files(env.get('SANCTUARY_MODS_DIR', data / 'mods'),
-                                               env.get('SANCTUARY_MODS_CONFIG', data / 'mods.json'),
-                                               env.get('SANCTUARY_MODS_ENABLED', '1') != '0',
-                                               env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243'))
+    mods_dir = env.get('SANCTUARY_MODS_DIR', data / 'mods')
+    mods_config = env.get('SANCTUARY_MODS_CONFIG', data / 'mods.json')
+    mods_enabled = env.get('SANCTUARY_MODS_ENABLED', '1') != '0'
+    mods_game = env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243')
+    mod_patch_files = mods.enabled_patch_files(mods_dir, mods_config, mods_enabled, mods_game)
+    mod_texture_dirs = []
+    mod_manifest = out / 'linkdata-mods.txt'
+    if mods_enabled:
+        _, _, mod_winners = mods.read_config(mods_config)
+        enabled_mod_names = mods.selected(mods_dir, mods_config, mods_game)
+        mod_texture_dirs = mods.prepare_texture_packs(
+            mods_dir, enabled_mod_names, out / 'mod-texture-winners', mod_winners, mods_game)
+        if mod_texture_dirs:
+            print(f'Mods: {len(mod_texture_dirs)} texture pack(s)', flush=True)
+        ld_count, _ = mods.write_linkdata_manifest(mods_dir, enabled_mod_names, mod_manifest, mod_winners)
+        if ld_count:
+            env['SANCTUARY_LINKDATA_MODS'] = str(mod_manifest.resolve())
+            derived.append('SANCTUARY_LINKDATA_MODS')
+            print(f'Mods: {ld_count} LINKDATA slot override(s)', flush=True)
+        else:
+            env.pop('SANCTUARY_LINKDATA_MODS', None)
+    else:
+        mod_manifest.unlink(missing_ok=True)
+        env.pop('SANCTUARY_LINKDATA_MODS', None)
     extra_resolutions = [s for s in patches.resolution_names(mod_patch_files) if s not in graphics_options.RESOLUTIONS]
     env['SANCTUARY_EXTRA_RESOLUTIONS'] = ';'.join(extra_resolutions)
     derived.append('SANCTUARY_EXTRA_RESOLUTIONS')
@@ -279,6 +299,11 @@ def main():
     print(f'Button icons: {"xbox" if style == "xbox" else "playstation"}'
           + (f', {variant} style' if style == 'xbox' and variant else '')
           + (f' ({pad_name})' if pad_name else ''), flush=True)
+    if mod_texture_dirs:
+        existing_packs = env.get('SANCTUARY_TEXTURE_PACKS')
+        env['SANCTUARY_TEXTURE_PACKS'] = os.pathsep.join(
+            p for p in (existing_packs, *(str(Path(d).resolve()) for d in mod_texture_dirs)) if p)
+        derived.append('SANCTUARY_TEXTURE_PACKS')
 
     game = Path(env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243'))
     if not (game / 'eboot.bin').is_file():

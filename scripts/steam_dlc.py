@@ -17,8 +17,9 @@ import struct
 import sys
 import zlib
 from array import array
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, partial
 from operator import itemgetter
 from pathlib import Path
 
@@ -1105,16 +1106,67 @@ def convert_motion(data):
     return start + bytes(-len(start) % 16) + head + keys
 
 
+def split_tolerant(data, max_overshoot=64):
+    """Splits a container like split(), allowing up to `max_overshoot` bytes of missing trailing
+    alignment padding on the last non-empty entry (seen in some Steam DLC packs, e.g. D03946T)."""
+    parts = split(data)
+    if parts is not None:
+        return parts
+    if len(data) < 20:
+        return None
+    count, = struct.unpack_from('<I', data)
+    if not (2 <= count <= 16 and 4 + 8 * count <= len(data)):
+        return None
+    table = [struct.unpack_from('<II', data, 4 + 8 * k) for k in range(count)]
+    end = 4 + 8 * count
+    last = max((k for k, (_, size) in enumerate(table) if size), default=-1)
+    if last < 1:
+        return None
+    for k, (offset, size) in enumerate(table):
+        if not size:
+            continue
+        if offset < end or offset >= len(data):
+            return None
+        overshoot = offset + size - len(data)
+        if overshoot > 0 and (k != last or overshoot > max_overshoot):
+            return None
+        end = offset
+    raw = []
+    for offset, size in table:
+        if not size:
+            raw.append(b'')
+        else:
+            chunk = data[offset:min(offset + size, len(data))]
+            raw.append(chunk + bytes(size - len(chunk)))
+    return raw
+
+
+def _has_aligned_magic(data, magic):
+    """True when `magic` appears at any 4-byte-aligned offset inside `data`."""
+    start = 0
+    while True:
+        pos = data.find(magic, start)
+        if pos < 0:
+            return False
+        if pos % 4 == 0:
+            return True
+        start = pos + 1
+
+
 def convert_motions(data):
     """The same file with its _A2G motions as _A1G, however deep they are in it."""
     if data[:4] == b'_A2G':
         return convert_motion(data)
-    if not holds(data, (b'_A2G',)):
-        return data
-    parts = split(data)
-    if join(parts) != data:
+    parts = split_tolerant(data)
+    if not parts:
         raise Unsupported('unknown pack of motions')
-    return join([convert_motions(p) for p in parts], data)
+    if not any(holds(p, (b'_A2G',)) for p in parts):
+        return data
+    converted = [convert_motions(p) if holds(p, (b'_A2G',)) else p for p in parts]
+    # Re-check exact round-trip for strict containers; tolerant containers allow trimmed trailing pad.
+    if split(data) is not None and join(parts) != data:
+        raise Unsupported('unknown pack of motions')
+    return join(converted, data)
 
 
 # Interface pictures. Every bare GT1G of the add-ons is one of these; their PS4 counterparts are
@@ -1418,6 +1470,77 @@ def find_ps4_gamedata(explicit=None):
     return None
 
 
+EFFECT_TABLE = 500  # bytes of the table before the effects of a stage: 1 for each number that follows
+
+
+def stage_effects(data):
+    """{number: XF1G effect} of the effect file of a stage, or None for any other file."""
+    parts = split(data)
+    if not parts or len(parts[0]) != EFFECT_TABLE or not set(parts[0]) <= {0, 1} or \
+            any(p[:4] != b'XF1G' for p in parts[1:]):
+        return None
+    numbers = [k for k, used in enumerate(parts[0]) if used]
+    return dict(zip(numbers, parts[1:])) if len(numbers) == len(parts) - 1 else None
+
+
+def starts_like_effects(archive, offset, stored, flag):
+    """Whether an entry of a PS4 archive starts with the table of a stage effect file. Reads its first
+    block only: unpacking all entries of this size takes half a minute."""
+    archive.seek(offset)
+    start = archive.read(min(stored, 16))
+    if flag:
+        if len(start) < 16:
+            return False
+        count, first = struct.unpack_from('<I4xI', start, 4)
+        archive.seek(offset + ((12 + 4 * count + 0x7f) & ~0x7f))
+        block = archive.read(min(first, stored))
+        try:
+            start = zlib.decompressobj().decompress(block[4:], 16)
+        except zlib.error:
+            start = block[:16]
+    return len(start) >= 12 and struct.unpack_from('<I', start, 8)[0] == EFFECT_TABLE
+
+
+@lru_cache(None)
+def game_effects(gamedata):
+    """({number: effect}, numbers most stages have) from the stage effect files of the PS4 game;
+    both empty when its archives cannot be found."""
+    stages = []
+    for idx_path in sorted(Path(gamedata).glob('LINKDATA*.IDX')) if gamedata else ():
+        raw = idx_path.read_bytes()
+        try:
+            archive = open(idx_path.with_suffix('.BIN'), 'rb')
+        except OSError:
+            continue
+        with archive:
+            for offset, size, stored, flag in struct.iter_unpack('<4Q', raw[:len(raw) // 32 * 32]):
+                if not 500_000 < size < 4_000_000 or not starts_like_effects(archive, offset, stored, flag):
+                    continue
+                archive.seek(offset)
+                effects = stage_effects(linkdata_unpack(archive.read(stored), size, flag) or b'')
+                if effects and 0 in effects:
+                    stages.append(effects)
+    variants = {}
+    for effects in stages:
+        for number, effect in effects.items():
+            variants.setdefault(number, Counter())[effect] += 1
+    return ({number: found.most_common(1)[0][0] for number, found in variants.items()},
+            {number for number, found in variants.items() if 2 * sum(found.values()) > len(stages)})
+
+
+def convert_stage_effects(data, gamedata):
+    """Effects of a DLC stage. Every battle stage of the PS4 game has the same 45 or more common effects in
+    this file; those of the Steam version lack most of them. The numbers mean the same in every
+    stage, so all that the PS4 game has come from there: its versions are often larger, too."""
+    effects = stage_effects(data)
+    known, usual = game_effects(gamedata)
+    if 0 not in effects or not known:
+        return data
+    result = {number: known.get(number, effects.get(number)) for number in usual | set(effects)}
+    table = bytes(number in result for number in range(EFFECT_TABLE))
+    return join([table, *(result[number] for number in sorted(result))], data)
+
+
 def ground_textures(textures):
     """Colour and normal maps of the ground. The PS4 shader reads the strength of the highlights from
     the alpha of the normal map; the PC version has it in the alpha of the colour before it."""
@@ -1591,6 +1714,43 @@ STAGE_INFO_PBR_DEFAULTS = struct.pack(
 )
 
 
+def light_presets(ofni):
+    """(offset, size) of the 9 light presets in the OFNI part of a stage info file."""
+    w, h, nlights = struct.unpack_from('<3I', ofni, 8)
+    c1, c2 = struct.unpack_from('<2H', ofni, 0x74)
+    pos = 0x80 + w * h * 32 + 0x800 + 0x200 + c1 * 4 + c2 * 8
+    return pos, len(ofni) - pos - (nlights * 64 + 16)
+
+
+def fit_lights(preset):
+    """The first 0x90 bytes of a Steam light preset with the strength of the PS4 version's lights: ambient,
+    three lamps (colour, direction), the factors for the lamps and for the light map on the scenery.
+    The second and third lamp fill in from fixed directions. The PS4 version lets them shine on the
+    scenery too and there has the second one at a tenth of the first, the ambient light in turn higher;
+    with the values of the Steam version the scenery is several times too bright, most of all in a musou
+    attack, which dims the first two lamps only. The factors bring the 13 stages of the DLC to the
+    middle of the 60 stages of the PS4 game; the limits are what nine tenths of those stay below."""
+    rows = [list(struct.unpack_from('<4f', preset, i)) for i in range(0, 0x90, 16)]
+    ambient, sun, _, second, _, third, _, lamps, light_map = rows
+    peak = max(sun[:3])
+
+    def scale(row, factor):
+        row[:3] = [v * factor for v in row[:3]]
+
+    def limit(row, most):
+        if peak > 0 and max(row[:3]) > most:
+            scale(row, most / max(row[:3]))
+
+    if max(ambient[:3]) > 0:
+        scale(ambient, max(2.5, 0.15 * peak / max(ambient[:3])))
+    scale(second, 0.2)
+    limit(second, 0.35 * peak)
+    limit(third, 0.75 * peak)
+    scale(lamps, 0.45)
+    scale(light_map, 0.4)
+    return b''.join(struct.pack('<4f', *row) for row in rows)
+
+
 def convert_stage_info(data):
     """Expand the 9 Steam environment/lighting presets (0x1f0 B each) in a 3-part OFNI stage-info
     container to the PS4 layout (0x2f0 B each) parsed by 0xa139a0 -> 0x9c17c0."""
@@ -1600,11 +1760,7 @@ def convert_stage_info(data):
     ofni = parts[0]
     if len(ofni) < 0x80:
         raise Unsupported('unknown stage info layout')
-    w, h, nlights = struct.unpack_from('<3I', ofni, 8)
-    c1, c2 = struct.unpack_from('<2H', ofni, 0x74)
-    pos = 0x80 + w * h * 32 + 0x800 + 0x200 + c1 * 4 + c2 * 8
-    tail_size = nlights * 64 + 16
-    presets_size = len(ofni) - pos - tail_size
+    pos, presets_size = light_presets(ofni)
     if presets_size == 9 * 0x2f0:
         return data
     if pos < 0x80 or presets_size != 9 * 0x1f0:
@@ -1612,6 +1768,7 @@ def convert_stage_info(data):
     out_presets = []
     for i in range(9):
         pr = ofni[pos + i * 0x1f0:pos + (i + 1) * 0x1f0]
+        pr = fit_lights(pr) + pr[0x90:]
         fr, fg, fb, fmax = struct.unpack_from('<4f', pr, 0x090)
         fnear, ffar = struct.unpack_from('<2f', pr, 0x0a0)
         ps4_preset = b''.join((
@@ -1619,7 +1776,7 @@ def convert_stage_info(data):
             struct.pack('<4f', 1.0, 1.0, 1.0, 0.0),              # 0x010..0x020 neutral IBL/ambient scale
             pr[0x010:0x070],                                     # 0x020..0x080 3 directional lights
             bytes(32),                                           # 0x080..0x0a0 4th directional light (off)
-            pr[0x070:0x090],                                     # 0x0a0..0x0c0 2 sky/hemisphere vec4s
+            pr[0x070:0x090],                                     # 0x0a0..0x0c0 lamps, light map on the scenery
             struct.pack('<16f', fr, fg, fb, 0.0, fr, fg, fb, 0.0,
                         0.0, 4.0, fmax, fnear, ffar, 0.0, 0.0, 0.0),  # 0x0c0..0x100 linear fog
             pr[0x0b0:0x1e0],                                     # 0x100..0x230 height fog, scatter, tonemap
@@ -1632,22 +1789,127 @@ def convert_stage_info(data):
     return join([new_ofni, parts[1], parts[2]], data)
 
 
+MUSIC_SAMPLES = 1024  # per block, as in the ATRAC9 streams of the PS4 version
+MUSIC_HEADER = 12     # of a block: block number, number of the codec headers, delay in blocks
+ATRAC9 = bytes.fromhex('d242e147ba368d4d88fc61654f8c836c')
+
+
+def ogg_pages(ogg):
+    """[(position in samples after the page, page)] of an Ogg file."""
+    pages, start = [], 0
+    while start < len(ogg):
+        if ogg[start:start + 5] != b'OggS\0' or start + 27 > len(ogg):
+            raise Unsupported('damaged Ogg stream')
+        table = ogg[start + 27:start + 27 + ogg[start + 26]]
+        end = start + 27 + len(table) + sum(table)
+        if end > len(ogg):
+            raise Unsupported('damaged Ogg stream')
+        pages.append((struct.unpack_from('<q', ogg, start + 6)[0], ogg[start:end]))
+        start = end
+    return pages
+
+
+def music_track(kovs):
+    """(RIFF file, samples, first sample of the loop) for a KOVS track (Ogg Vorbis, its first 256 bytes
+    XORed with their position). The PS4 game only plays ATRAC9, which it reads as blocks of equal size
+    and length and hands to the system's decoder. The RIFF header says ATRAC9, but its decoder
+    settings start with V: src/runtime_vorbis.c then decodes the Ogg pages in the blocks. The game
+    starts reading at any block (for the loop: at the one with its first sample) and drops as many
+    samples as the header gives for the decoder's delay. So a page comes no earlier than the last
+    block that needs it, and the delay lasts until the slowest page has arrived."""
+    size, loop = struct.unpack_from('<2I', kovs, 4)
+    ogg = bytearray(kovs[0x20:0x20 + size])
+    if len(ogg) != size or size < 256:
+        raise Unsupported('damaged music file')
+    ogg[:256] = bytes(b ^ k for k, b in enumerate(ogg[:256]))
+    pages = ogg_pages(bytes(ogg))
+    samples = pages[-1][0]
+    if pages[0][1][28:35] != b'\x01vorbis' or struct.unpack_from('<BI', pages[0][1], 39) != (2, 48000):
+        raise Unsupported('music that is not 48 kHz stereo Vorbis')
+    if not 0 <= loop < samples:
+        raise Unsupported('damaged music file')
+    heads = next(k for k, (position, _) in enumerate(pages) if position > 0)
+    head_number = zlib.crc32(b''.join(page for _, page in pages[:heads]))
+    for block in (800, 1024, 1536, 2048):  # 800 bytes: the size in most streams of the game
+        room = block - MUSIC_HEADER
+        stream, delay = bytearray(), 0
+        for k, (position, page) in enumerate(pages):
+            following = pages[min(k + 1, len(pages) - 1)][0]
+            if k >= heads:
+                stream += bytes(max(0, (following - 1) // MUSIC_SAMPLES * room - len(stream)))
+            stream += page
+            first = pages[k - 1][0] // MUSIC_SAMPLES if k else 0
+            delay = max(delay, (len(stream) - 1) // room - first)
+        if delay <= 40:
+            break
+    else:
+        raise Unsupported('music with too high a bit rate')
+    blocks = (samples + MUSIC_SAMPLES - 1) // MUSIC_SAMPLES + delay
+    stream += bytes(blocks * room - len(stream))
+    data = b''.join(struct.pack('<IIHH', k, head_number, delay, 0) + stream[k * room:(k + 1) * room]
+                    for k in range(blocks))
+    skipped = delay * MUSIC_SAMPLES
+    chunks = [(b'fmt ', struct.pack('<HHIIHHHHI', 0xfffe, 2, 48000, block * 48000 // MUSIC_SAMPLES, block, 0, 34,
+                                    MUSIC_SAMPLES, 3) + ATRAC9 + struct.pack('<IcBHI', 1, b'V', 2, block, 0)),
+              (b'fact', struct.pack('<3I', samples, skipped, skipped)),
+              (b'smpl', struct.pack('<15I', 0, 0, 20833, 60, 0, 0, 0, 1, 24, 0, 0,
+                                    loop + skipped, samples - 1 + skipped, 0, 0)),
+              (b'data', data)]
+    body = b'WAVE' + b''.join(name + struct.pack('<I', len(chunk)) + chunk for name, chunk in chunks)
+    return b'RIFF' + struct.pack('<I', len(body)) + body, samples, loop
+
+
+def convert_music(data):
+    """A music file (_L1G) with one KOVS track, or with a table (ATSL) of tracks and the parts to play."""
+    start, _, count, offset = struct.unpack_from('<4I', data, 12)
+    if count != 1 or start != 0x1c or offset != 0x1c:
+        raise Unsupported('unknown music layout')
+    table = data[offset:]
+    if table[:4] == b'KOVS':
+        out = music_track(table)[0]
+    elif table[:4] == b'ATSL':
+        tracks, entries, _, head = struct.unpack_from('<4I', table, 20)
+        out = bytearray(table[:head])
+        out[13] = 6  # platform
+        for k in range(tracks):
+            entry = entries + 40 * k
+            old, = struct.unpack_from('<I', table, entry + 4)
+            if table[old:old + 4] != b'KOVS':
+                raise Unsupported('unknown music layout')
+            riff, samples, loop = music_track(table[old:])
+            out += bytes(-len(out) % 16)
+            struct.pack_into('<6I', out, entry + 4, len(out), len(riff), 48000, samples, loop, samples - 1 - loop)
+            out += riff
+    else:
+        raise Unsupported('unknown music layout')
+    return data[:8] + struct.pack('<5I', 0x1c + len(out), 0x1c, 11, 1, 0x1c) + bytes(out)
+
+
 def convert(data, kind=None, gamedata=None):
     """The PS4 version of one DATA file; Unsupported when it cannot be converted yet.
     kind: which of SLOTS the game loads its textures into, None for any size."""
     parts = split(data)
     if parts and len(parts) == 2 and parts[0][:4] == b'_M1G' and parts[1][:4] == b'GT1G':
         return join(list(convert_model(*parts, kind)), data)
+    mp = model_parts(data)
+    if mp:
+        return join(list(convert_model(mp[0], mp[1], kind)) + mp[2:], data)
     if parts and [p[:4] for p in parts[1:]] == [b'MDLK', b'GT1G', b'GT1G']:
         return convert_building(parts, data)
-    if holds(data, (b'_A2G',)):
+    if holds(data, (b'_A2G',)) or any(holds(p, (b'_A2G',)) for p in (split_tolerant(data) or ())):
         return convert_motions(data)
+    if _has_aligned_magic(data, b'_A2G0300'):
+        raise Unsupported('unconverted _A2G motion in unknown container ' + describe_unknown_model(data))
     if data[:4] == b'GT1G':
         return convert_picture(data)
     if parts and len(parts) > 100 and all(p[:4] == b'GT1G' for p in parts):  # light of the map objects
         return join([convert_gt1g_platform(p) for p in parts], data)
+    if data[:4] == b'_L1G':
+        return convert_music(data)
     if holds(data, (b'_L1G', b'KOVS')):
-        raise Unsupported('music (Ogg Vorbis)')
+        raise Unsupported('music in an unknown container')
+    if stage_effects(data):
+        return convert_stage_effects(data, gamedata)
     if holds(data, (b'LHSK',)):
         return convert_stage(data, gamedata)
     if parts and len(parts) == 2 and parts[1][:4] == b'GT1G' and b'MDLK' in parts[0][:0x100] and b'_M1G' in parts[0]:
@@ -1669,16 +1931,26 @@ def item_files(item):
     return [struct.unpack_from('<I', files, 8 + 8 * k)[0] for k in range(count)]
 
 
+def item_number(item):
+    files = (split(item) or [b''])[0]
+    return struct.unpack_from('<I', files)[0] if len(files) >= 8 else -1
+
+
 def file_kinds(info):
     """{DATA file: which of SLOTS its item uses}"""
     result = {}
     for item in split(info) or ():
-        files = (split(item) or [b''])[0]
-        number = struct.unpack_from('<I', files)[0] if len(files) >= 8 else -1
+        number = item_number(item)
         for low, high, kind in ITEM_KINDS:
             if low <= number <= high:
                 result.update(dict.fromkeys(item_files(item), kind))
     return result
+
+
+def model_files(info):
+    """The DATA files the game loads as the model of an officer, mount or weapon: the first of each item."""
+    return {files[0] for files, number in ((item_files(item), item_number(item)) for item in split(info) or ())
+            if files and any(low <= number <= high for low, high, _ in ITEM_KINDS)}
 
 
 def data_numbers(info):
@@ -1722,42 +1994,108 @@ def stage_light_probe():
     return header + chunk + probe
 
 
-def with_stage_probes(info):
-    """Append missing PS4 PL1G light-probe files to stage entries in an INFO blob.
-    Returns (updated_info, [(local_file_number, pl1g_bytes), ...])."""
+def stage_effect_colours(stage_info):
+    """The 144-byte file with the effect colour of each of the 9 light presets of a stage, from its Steam
+    OFNI file. For the DLC stages the table of the PS4 game itself (LINKDATA entry 0x217e) mostly has
+    the ambient light of these presets. Without a usable OFNI file: the value of its unused entries."""
+    parts = split(stage_info or b'')
+    if parts and len(parts) == 3 and parts[0][:4] == b'OFNI' and len(parts[0]) >= 0x80:
+        pos, size = light_presets(parts[0])
+        if size == 9 * 0x1f0:
+            presets = [parts[0][pos + i * 0x1f0:pos + (i + 1) * 0x1f0] for i in range(9)]
+            return b''.join(preset[:12] + struct.pack('<f', 1.0) for preset in presets)
+    return struct.pack('<4f', 0.025, 0.025, 0.025, 1.0) * 9
+
+
+def stage_extra_files(number, read):
+    """[(DATA file, content)] that the PS4 game wants for a stage item and the Steam version does not have.
+    read(DATA file) gives a file of the Steam version or None. Without the effect colours the game
+    skips loading the textures of all effects on that stage (0x70e7c0: 0x70ef50 fails, 0x70f2a0 is
+    not called), so that no hit, element or musou effect can be seen."""
+    probe = stage_probe_number(number)
+    if probe is None:
+        return []
+    if number <= 0x60f:
+        colours, stage_info = number + 0x52ea, number + 0x13a2  # stage_id + 0x9630, + 0x56e8, - 0x3d9a
+    else:
+        colours, stage_info = number + 0x4685, number + 0x39c2  # stage_id + 0x95d6, + 0x8913, - 0x3d9a
+    return [(probe, stage_light_probe()), (colours, stage_effect_colours(read(stage_info)))]
+
+
+def with_stage_files(info, read=lambda number: None):
+    """Append the missing PS4 files (stage_extra_files) to the stage entries in an INFO blob.
+    Returns (updated_info, [(local_file_number, content), ...])."""
     items = split(info) or []
-    new_items, extra_files, changed = [], [], False
+    new_items, extra_files = [], []
     for item in items:
         parts = split(item)
-        if not parts or len(parts[0]) < 8:
-            new_items.append(item)
-            continue
-        item_number, file_count = struct.unpack_from('<II', parts[0], 0)
-        probe_num = stage_probe_number(item_number)
-        if (probe_num is not None and len(parts[0]) == 8 + 8 * file_count
-                and probe_num not in item_files(item)):
-            probe = stage_light_probe()
-            part0 = (struct.pack('<II', item_number, file_count + 1)
-                     + parts[0][8:8 + 8 * file_count]
-                     + struct.pack('<II', probe_num, len(probe)))
-            new_items.append(join([part0, *parts[1:]], item))
-            extra_files.append((probe_num, probe))
-            changed = True
-        else:
-            new_items.append(item)
-    return (join(new_items, info), extra_files) if changed else (info, [])
+        if parts and len(parts[0]) >= 8:
+            number, count = struct.unpack_from('<II', parts[0], 0)
+            present = item_files(item)
+            added = [(n, blob) for n, blob in stage_extra_files(number, read) if n not in present]
+            if added and len(parts[0]) == 8 + 8 * count:
+                files = (struct.pack('<II', number, count + len(added)) + parts[0][8:]
+                         + b''.join(struct.pack('<II', n, len(blob)) for n, blob in added))
+                item = join([files, *parts[1:]], item)
+                extra_files += added
+        new_items.append(item)
+    return (join(new_items, info), extra_files) if extra_files else (info, [])
+
+
+def model_parts(data):
+    """[_M1G, GT1G, ...] for a single-model container (allowing extra non-model parts and up to 64 bytes
+    of missing trailing padding on the last non-empty entry), or None."""
+    parts = split_tolerant(data)
+    if not parts or len(parts) < 2 or parts[0][:4] != b'_M1G' or parts[1][:4] != b'GT1G':
+        return None
+    if any(holds(p, (b'_M1G', b'GT1G')) for p in parts[2:]):
+        return None
+    return parts
+
+
+def describe_unknown_model(data):
+    text = '(%d bytes: %s)' % (len(data), data[:48].hex(' ', 4))
+    if len(data) >= 12:
+        count, = struct.unpack_from('<I', data)
+        if 1 <= count <= 16 and 4 + 8 * count <= len(data):
+            entries = []
+            for k in range(min(count, 6)):
+                offset, size = struct.unpack_from('<II', data, 4 + 8 * k)
+                magic = data[offset:offset + 4].hex() if 0 <= offset < len(data) else 'EOF'
+                entries.append('%d:@%d+%d(%s)' % (k, offset, size, magic))
+            text = text[:-1] + '; table=[%s])' % ', '.join(entries)
+    return text
+
+
+def check_model(data):
+    """Unsupported unless this is a pack of one model. The game crashes on anything else in its place, and
+    convert() copies what it does not know (GitHub #54: the mount of 316870, D03946). The start of
+    the file goes to the log, to tell what it is."""
+    if model_parts(data) is None:
+        raise Unsupported('unknown model format ' + describe_unknown_model(data))
 
 
 def convert_file(job):
     source, target, kind = job[:3]
     gamedata = job[3] if len(job) > 3 else None
     try:
-        data = convert(Path(source).read_bytes(), kind, gamedata)
+        data = Path(source).read_bytes()
+        if len(job) > 4 and job[4]:
+            check_model(data)
+        data = convert(data, kind, gamedata)
     except (Unsupported, OSError, struct.error, IndexError, ValueError, zlib.error) as error:
         return source, '%s: %s' % (type(error).__name__, error)
     if target:
         Path(target).write_bytes(data)
     return source, None
+
+
+def steam_file(source, language, number):
+    """One DATA file of a Steam RES folder, None when it is not there."""
+    try:
+        return (Path(source) / ('D%05d%s.bin' % (number, language))).read_bytes()
+    except OSError:
+        return None
 
 
 def info_files(source, language):
@@ -1808,7 +2146,7 @@ def main():
     parser.add_argument('--progress-file', type=Path,
                         help='write conversion progress as one JSON object here (for the launcher)')
     parser.add_argument('--gamedata', type=Path, default=None,
-                        help='PS4 GameData folder (source of the terrain _S2G shader containers)')
+                        help='PS4 GameData folder (source of the terrain shaders and stage effects)')
     args = parser.parse_args()
 
     def write_progress(done, total, summary=None, finished=False):
@@ -1827,21 +2165,21 @@ def main():
         args.output = check_output_dir(args.source, args.output)
     wanted = args.packs.split(',') if args.packs else None
     packs, jobs = [], []
+    gamedata = str(find_ps4_gamedata(args.gamedata) or '')
     for info in info_files(args.source, args.language):
         pack = info.stem[:-1]
         if wanted and pack not in wanted:
             continue
         target = args.output / (LABEL % int(pack)) / 'USRDIR' / 'DLC' if args.output else None
         data = info.read_bytes()
-        numbers, kinds = sorted(data_numbers(data)), file_kinds(data)
+        numbers, kinds, models = sorted(data_numbers(data)), file_kinds(data), model_files(data)
         if target:
             (target / 'DATA').mkdir(parents=True, exist_ok=True)
             (target / 'INFO' / (pack + '.bin')).unlink(missing_ok=True)  # of an earlier conversion
         packs.append((pack, data, target))
         jobs += [(str(args.source / ('D%05d%s.bin' % (n, args.language))),
-                  str(target / 'DATA' / ('%05d.bin' % n)) if target else None, kinds.get(n)) for n in numbers]
-    gamedata = find_ps4_gamedata(args.gamedata)
-    jobs = [job + (str(gamedata) if gamedata else '',) for job in jobs]
+                  str(target / 'DATA' / ('%05d.bin' % n)) if target else None, kinds.get(n),
+                  gamedata, n in models) for n in numbers]
     missing, stage_missing = set(), set()
     write_progress(0, len(jobs))
     if args.jobs <= 1:
@@ -1870,7 +2208,7 @@ def main():
         kept = without_items(data, missing, stage_missing)
         extra_files = []
         if kept:
-            kept, extra_files = with_stage_probes(kept)
+            kept, extra_files = with_stage_files(kept, partial(steam_file, args.source, args.language))
         total, left = len(split(data) or ()), len(split(kept) or ()) if kept else 0
         all_items += total
         kept_items += left

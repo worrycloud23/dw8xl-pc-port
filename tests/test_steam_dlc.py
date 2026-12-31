@@ -308,6 +308,60 @@ def test_models_are_never_copied_unconverted():
     assert dlc.convert(other) is other
 
 
+def test_item_without_a_known_model_is_left_out(tmp_path, monkeypatch):
+    """GitHub #54: the mount D03946 was copied as it is and the game crashed on it."""
+    def item(number, *files):
+        return dlc.join([struct.pack('<II', number, len(files)) + b''.join(struct.pack('<II', n, 4) for n in files)])
+    source, output = tmp_path / 'RES', tmp_path / 'out'
+    source.mkdir()
+    info = dlc.join([item(0x5ca, 3946, 3976), item(0x7f4, 4180, 8685), item(1, 1)])
+    assert dlc.model_files(info) == {3946, 4180}
+    model = dlc.join([b'_M1G' + bytes(12), dlc.write_textures([])])
+    dlc.check_model(model)
+    for other in (b'', b'XL13' + bytes(12), dlc.join([b'_M1G' + bytes(12)]), dlc.join([bytes(16), dlc.write_textures([])])):
+        with pytest.raises(dlc.Unsupported):
+            dlc.check_model(other)
+    # 08685, not the first file of its item, is no model and stays
+    for name, data in {'1T.bin': info, 'D03946T.bin': bytes(range(1, 60)), 'D03976T.bin': b'BGIR' + bytes(12),
+                       'D04180T.bin': model, 'D08685T.bin': b'_HWB' + bytes(12), 'D00001T.bin': b'XL13'}.items():
+        (source / name).write_bytes(data)
+    folder = output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC'
+    (folder / 'DATA').mkdir(parents=True)
+    (folder / 'DATA' / '03946.bin').write_bytes(b'copied by v0.2.11')
+    monkeypatch.setattr(dlc, 'convert_model', lambda model, textures, kind: (b'_M1Gdone', textures))
+    monkeypatch.setattr(sys, 'argv', ['steam_dlc.py', str(source), str(output), '--jobs', '1'])
+    assert dlc.main() == 0
+    assert dlc.data_numbers((folder / 'INFO' / '1.bin').read_bytes()) == {4180, 8685, 1}
+    assert not (folder / 'DATA' / '03946.bin').exists()
+    assert (folder / 'DATA' / '08685.bin').read_bytes() == b'_HWB' + bytes(12)
+
+
+def test_model_parts_handles_trailing_padding_and_extra_parts():
+    colour = (2, bytes.fromhex('1008220000102110'), bytes.fromhex('0c0000000000000001000000'),
+              alpha_block(255, 127, INDICES) + bytes(8))
+    model = eye_model()
+    g1t = dlc.write_textures([colour, dlc.plain_texture(0x1234)])
+    # Container claims 5 extra trailing padding bytes on GT1G (like D03946's non-aligned size).
+    padded = dlc.join([model, g1t + bytes(5)])[:-5]
+    assert dlc.split(padded) is None
+    dlc.check_model(padded)
+    out_model, out_g1t = dlc.split(dlc.convert(padded))
+    assert b'PBB-AN\0' in out_model and len(dlc.read_textures(out_g1t)) == 6
+    # Extra non-model part (e.g., XF1G effect) is preserved while _M1G/GT1G are converted.
+    extra = b'XF1G0000' + bytes(12)
+    three = dlc.join([model, g1t, extra])
+    dlc.check_model(three)
+    parts = dlc.split(dlc.convert(three))
+    assert len(parts) == 3 and b'PBB-AN\0' in parts[0] and parts[2] == extra
+    # Nested _M1G in an extra part is still rejected.
+    with pytest.raises(dlc.Unsupported):
+        dlc.check_model(dlc.join([model, g1t, model]))
+    # Unknown binary with a container-like table includes decoded table summary in the error.
+    unknown = dlc.join([b'XXXX' + bytes(12), b'YYYY' + bytes(12)])
+    with pytest.raises(dlc.Unsupported, match=r'table=\[0:@20\+16\(58585858\), 1:@36\+16\(59595959\)\]'):
+        dlc.check_model(unknown)
+
+
 def test_second_conversion_replaces_the_first(tmp_path, monkeypatch):
     def item(number, *files):
         return dlc.join([struct.pack('<II', number, len(files)) + b''.join(struct.pack('<II', n, 4) for n in files)])
@@ -355,10 +409,39 @@ def test_stage_items_stay_when_only_terrain_shader_pack_is_missing(tmp_path, mon
     monkeypatch.setattr(sys, 'argv', ['steam_dlc.py', str(source), str(output), '--jobs', '1'])
     assert dlc.main() == 0
     folder = output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC'
-    assert dlc.data_numbers((folder / 'INFO' / '1.bin').read_bytes()) == {6378, 6778, 11591}
+    assert dlc.data_numbers((folder / 'INFO' / '1.bin').read_bytes()) == {6378, 6778, 11591, 22738}
     assert (folder / 'DATA' / '06378.bin').read_bytes() == b'XL13' + bytes(12)
     assert (folder / 'DATA' / '11591.bin').read_bytes() == dlc.stage_light_probe()
     assert not (folder / 'DATA' / '06778.bin').exists()
+
+
+def test_stage_effects_get_the_ones_every_ps4_stage_has(tmp_path):
+    def effect(name, size=600_000):
+        return b'XF1G4200' + name.ljust(size, b'\0')
+
+    def pack(effects):
+        table = bytes(k in effects for k in range(dlc.EFFECT_TABLE))
+        return dlc.join([table, *(effects[k] for k in sorted(effects))])
+    # Two stages of the game with 0, 2 and 5, one of them with 9, and a file that is no stage.
+    stages = [pack({0: effect(b'ps0'), 2: effect(b'ps2', 16), 5: effect(b'ps5', 16)}),
+              pack({0: effect(b'ps0'), 2: effect(b'ps2', 16), 5: effect(b'ps5', 16), 9: effect(b'ps9', 16)}),
+              pack({7: effect(b'ps7')})]
+    index, archive = b'', b''
+    for stage in stages:
+        index += struct.pack('<4Q', len(archive), len(stage), len(stage), 0)
+        archive += stage
+    (tmp_path / 'LINKDATA1.IDX').write_bytes(index)
+    (tmp_path / 'LINKDATA1.BIN').write_bytes(archive)
+    steam = pack({0: effect(b'pc0', 16), 9: effect(b'pc9', 16), 11: effect(b'pc11', 16)})
+    out = dlc.convert(steam, None, str(tmp_path))
+    found = dlc.stage_effects(out)
+    assert {k: v[8:12].rstrip(b'\0') for k, v in found.items()} == {
+        0: b'ps0', 2: b'ps2', 5: b'ps5', 9: b'ps9', 11: b'pc11'}
+    assert dlc.convert(out, None, str(tmp_path)) == out
+    # without the game's archives, or with a few effects only (a base), the file stays as it is
+    assert dlc.convert(steam) is steam
+    few = pack({9: effect(b'pc9', 16)})
+    assert dlc.convert(few, None, str(tmp_path)) is few
 
 
 def test_convert_stage_builds_ps4_terrain_bundle(monkeypatch):
@@ -498,6 +581,82 @@ def test_main_jobs_one_writes_progress_file(tmp_path, monkeypatch):
     # music item 2 is dropped from INFO; unconverted DATA 00002 is not written
     assert dlc.data_numbers((output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC' / 'INFO' / '1.bin').read_bytes()) == {1}
     assert not (output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC' / 'DATA' / '00002.bin').exists()
+
+
+SINE = Path(__file__).parent / 'data' / 'sine.ogg'  # 6 s, 48 kHz stereo
+
+
+def kovs(ogg, loop):
+    return (b'KOVS' + struct.pack('<2I', len(ogg), loop) + bytes(20)
+            + bytes(b ^ k for k, b in enumerate(ogg[:256])) + ogg[256:])
+
+
+def music(content):
+    return b'_L1G0000' + struct.pack('<5I', 28 + len(content), 28, 0, 1, 28) + content
+
+
+def check_track(riff, ogg, loop):
+    """The RIFF file as 0xc82dc0 of the game reads it, and the Ogg pages where they are needed."""
+    chunks, at = {}, 12
+    assert riff[:4] == b'RIFF' and riff[8:12] == b'WAVE'
+    while at < 8 + struct.unpack_from('<I', riff, 4)[0]:
+        size, = struct.unpack_from('<I', riff, at + 4)
+        chunks[riff[at:at + 4]] = riff[at + 8:at + 8 + size]
+        at += 8 + size
+    fmt, data = chunks[b'fmt '], chunks[b'data']
+    tag, channels, rate, _, block = struct.unpack_from('<HHIIH', fmt)
+    assert (tag, channels, rate, struct.unpack_from('<H', fmt, 18)[0], fmt[24:40]) == (0xfffe, 2, 48000, 1024, dlc.ATRAC9)
+    assert fmt[44:48] == b'V\x02' + struct.pack('<H', block)
+    samples, _, skipped = struct.unpack('<3I', chunks[b'fact'])
+    assert struct.unpack_from('<2I', chunks[b'smpl'], 0x2c) == (loop + skipped, samples - 1 + skipped)
+    assert len(data) % block == 0 and (samples + skipped + 1023) // 1024 == len(data) // block
+    delay = skipped // 1024
+    heads = [struct.unpack_from('<IIHH', data, k) for k in range(0, len(data), block)]
+    assert [h[0] for h in heads] == list(range(len(heads))) and {h[1:] for h in heads} == {(heads[0][1], delay, 0)}
+    stream = b''.join(data[k + 12:k + block] for k in range(0, len(data), block))
+    end, before = 0, 0
+    for position, page in dlc.ogg_pages(ogg):
+        start = stream.index(page, end)
+        end = start + len(page)
+        assert (end - 1) // (block - 12) - before // 1024 <= delay  # there in time for its first sample
+        if before:  # and not too early for a start at the block of any of its samples
+            assert start // (block - 12) >= before // 1024
+        before = position
+    assert samples == before
+
+
+def test_music_becomes_blocks_the_ps4_game_reads():
+    ogg = SINE.read_bytes()
+    new = dlc.convert(music(kovs(ogg, 100_000)))
+    assert new[:8] == b'_L1G0000' and struct.unpack_from('<5I', new, 8) == (len(new), 28, 11, 1, 28)
+    check_track(new[28:], ogg, 100_000)
+
+
+def test_music_with_a_table_keeps_its_parts():
+    ogg = SINE.read_bytes()
+    tracks = [kovs(ogg, 100_000), kovs(ogg, 5)]
+    head, parts = 40 + 2 * 40 + 8, b'theparts'
+    first = head + len(tracks[0]) + 3
+    table = b'ATSL' + struct.pack('<I4s4s6I', 40, b'\x00\x03\x03\x01', b'\x00\x01\x02\x01', 1000, 2, 40, 0, head, 0)
+    for k, (offset, loop) in enumerate(((head, 100_000), (first, 5))):
+        table += struct.pack('<10I', k, offset, len(tracks[k]), 48000, 288_000, loop, 288_000 - loop, 0, 120, 1)
+    new = dlc.convert(music(table + parts + tracks[0] + bytes(3) + tracks[1]))[28:]
+    assert new[12:16] == b'\x00\x06\x02\x01' and new[120:128] == parts and new[16:40] == table[16:40]
+    for k, loop in enumerate((100_000, 5)):
+        number, offset, size, rate, samples, start, rest, *left = struct.unpack_from('<10I', new, 40 + 40 * k)
+        assert (number, rate, samples, start, rest, left) == (k, 48000, 288_000, loop, 288_000 - 1 - loop, [0, 120, 1])
+        check_track(new[offset:offset + size], ogg, loop)
+
+
+def test_unusable_music_is_left_out():
+    ogg = SINE.read_bytes()
+    for bad in (kovs(ogg, 288_000), kovs(ogg, 0)[:-1], kovs(b'x' * 1000, 0), b'RIFF' + bytes(400)):
+        with pytest.raises(dlc.Unsupported):
+            dlc.convert(music(bad))
+    mono = ogg.replace(b'\x01vorbis' + bytes(4) + b'\x02', b'\x01vorbis' + bytes(4) + b'\x01')
+    assert mono != ogg
+    with pytest.raises(dlc.Unsupported, match='48 kHz stereo'):
+        dlc.convert(music(kovs(mono, 0)))
 
 
 def test_main_refuses_output_inside_source(tmp_path, monkeypatch):
@@ -866,26 +1025,50 @@ def make_info_item(item_number, files, extra=b'meta'):
     return dlc.join([part0, extra])
 
 
-def test_with_stage_probes_registers_stage_items_idempotently():
+def stage_info(ambient):
+    """A small OFNI stage info file of the Steam version with one ambient colour per light preset."""
+    header = bytearray(0x80)
+    header[0:4] = b'OFNI'
+    struct.pack_into('<4I', header, 4, 1, 1, 1, 0)
+    presets = b''.join(struct.pack('<4f', *colour, 7.0) + bytes(0x1e0) for colour in ambient)
+    return dlc.join([bytes(header) + bytes(32 + 0x800 + 0x200) + presets + bytes(16), b'_COK' + bytes(12), b'x'])
+
+
+def test_with_stage_files_registers_stage_items_idempotently():
     info = dlc.join([
-        make_info_item(0x5e8, [(6338, 16)]),   # 316866 stage -> 11591
-        make_info_item(0x5fc, [(6358, 16)]),   # 316448 stage -> 11611
-        make_info_item(0x1229, [(9000, 16)]),  # second range -> 0x1229 + 0x3b7e = 19879
+        make_info_item(0x5e8, [(6338, 16)]),   # 316866 stage -> 11591, 22738
+        make_info_item(0x5fc, [(6358, 16)]),   # 316448 stage -> 11611, 22758
+        make_info_item(0x1229, [(9000, 16)]),  # second range -> 0x1229 + 0x3b7e = 19879, 22702
         make_info_item(0x5ce, [(3950, 16)]),   # mount, unchanged
         make_info_item(0x610, [(7652, 16)]),   # base/building, unchanged
     ])
-    updated, extras = dlc.with_stage_probes(info)
-    assert [(n, len(blob)) for n, blob in extras] == [(11591, 144), (11611, 144), (0x1229 + 0x3b7e, 144)]
+    asked = []
+    updated, extras = dlc.with_stage_files(info, asked.append)
+    assert asked == [6538, 6558, 19435]  # the stage info files
+    assert [(n, len(blob)) for n, blob in extras] == [
+        (11591, 144), (22738, 144), (11611, 144), (22758, 144), (0x1229 + 0x3b7e, 144), (22702, 144)]
     items = dlc.split(updated)
-    assert dlc.item_files(items[0]) == [6338, 11591]
-    assert struct.unpack_from('<II', dlc.split(items[0])[0], 8 + 8) == (11591, 144)
-    assert dlc.item_files(items[1]) == [6358, 11611]
-    assert dlc.item_files(items[2]) == [9000, 0x1229 + 0x3b7e]
+    assert dlc.item_files(items[0]) == [6338, 11591, 22738]
+    assert struct.unpack_from('<4I', dlc.split(items[0])[0], 8 + 8) == (11591, 144, 22738, 144)
+    assert dlc.item_files(items[1]) == [6358, 11611, 22758]
+    assert dlc.item_files(items[2]) == [9000, 0x1229 + 0x3b7e, 22702]
     assert dlc.item_files(items[3]) == [3950]
     assert dlc.item_files(items[4]) == [7652]
     assert dlc.split(items[0])[1] == b'meta'
-    again, extras2 = dlc.with_stage_probes(updated)
+    again, extras2 = dlc.with_stage_files(updated)
     assert again == updated and extras2 == []
+    # INFO files of v0.2.11 have the light probe already
+    older = dlc.join([make_info_item(0x5e8, [(6338, 16), (11591, 144)])])
+    assert [n for n, _ in dlc.with_stage_files(older)[1]] == [22738]
+
+
+def test_stage_effect_colours_are_the_ambient_light_of_the_presets():
+    ambient = [(k / 8, k / 16, 0.5) for k in range(9)]
+    colours = dlc.stage_effect_colours(stage_info(ambient))
+    assert list(struct.iter_unpack('<4f', colours)) == [(*colour, 1.0) for colour in ambient]
+    for unusable in (None, b'', stage_info(ambient)[:-0x40], dlc.join([b'OFNI', b'_COK', b'x'])):
+        colours = dlc.stage_effect_colours(unusable)
+        assert len(colours) == 144 and struct.unpack_from('<4f', colours) == pytest.approx((.025, .025, .025, 1))
 
 
 def test_main_writes_stage_probe_data_and_info(tmp_path, monkeypatch):
@@ -894,6 +1077,7 @@ def test_main_writes_stage_probe_data_and_info(tmp_path, monkeypatch):
     src.mkdir()
     (src / '316866T.bin').write_bytes(dlc.join([make_info_item(0x5e8, [(6338, 16)])]))
     (src / 'D06338T.bin').write_bytes(b'x' * 16)
+    (src / 'D06538T.bin').write_bytes(stage_info([(0.25, 0.5, 0.75)] * 9))
     monkeypatch.setattr('sys.argv', ['steam_dlc.py', str(src), str(out), '--language', 'T', '--jobs', '1'])
     assert dlc.main() == 0
     dlc_dir = out / 'DW8XLDLC00316866' / 'USRDIR' / 'DLC'
@@ -902,10 +1086,33 @@ def test_main_writes_stage_probe_data_and_info(tmp_path, monkeypatch):
     assert probe_path.read_bytes() == dlc.stage_light_probe()
     info = (dlc_dir / 'INFO' / '316866.bin').read_bytes()
     items = dlc.split(info)
-    assert len(items) == 1 and dlc.item_files(items[0]) == [6338, 11591]
+    assert len(items) == 1 and dlc.item_files(items[0]) == [6338, 11591, 22738]
+    assert (dlc_dir / 'DATA' / '22738.bin').read_bytes() == struct.pack('<4f', 0.25, 0.5, 0.75, 1.0) * 9
 
 
-def test_stage_info_ofni_converts_nine_presets_and_preserves_lights():
+def test_stage_lights_get_the_strength_of_the_ps4_version():
+    def fit(*colours):  # ambient, first, second, third lamp, factors for lamps and light map
+        ambient, sun, second, third, lamps, light_map = colours
+        rows = (ambient, sun, (34, 28.5, 0, 0), second, (60, -158, 0, 0), third, (-26, 138, 0, 0), lamps, light_map)
+        out = dlc.fit_lights(b''.join(struct.pack('<4f', *(*row, 1)[:4]) for row in rows))
+        assert len(out) == 0x90
+        got = [struct.unpack_from('<4f', out, 16 * i) for i in range(9)]
+        assert [got[i] for i in (2, 4, 6)] == [rows[2], rows[4], rows[6]]
+        assert all(got[i][3] == 1 for i in (0, 1, 3, 5, 7, 8))
+        return [pytest.approx(got[i][:3], rel=1e-5) for i in (0, 1, 3, 5, 7, 8)]
+
+    # Weak ambient light, a second and a third lamp brighter than the first: a map of the DLC.
+    assert fit((0.025, 0.025, 0.05), (2, 1.5, 1), (8, 9, 10), (4, 3, 2), (5, 5, 5), (10, 15, 20)) == [
+        (0.15, 0.15, 0.3), (2, 1.5, 1), (0.56, 0.63, 0.7), (1.5, 1.125, 0.75), (2.25, 2.25, 2.25), (4, 6, 8)]
+    # Lamps in proportion: the second at a fifth, the third as it is, the ambient light 2.5 times.
+    assert fit((0.4, 0.2, 0.2), (6, 5, 4), (5, 5, 5), (3, 2, 1), (1, 1, 1), (10, 10, 10)) == [
+        (1, 0.5, 0.5), (6, 5, 4), (1, 1, 1), (3, 2, 1), (0.45, 0.45, 0.45), (4, 4, 4)]
+    # Unused presets.
+    assert fit(*[(0, 0, 0)] * 6) == [(0, 0, 0)] * 6
+    assert fit((0, 0, 0), (0, 0, 0), (1, 1, 1), (2, 2, 2), (1, 1, 1), (1, 1, 1))[3] == (2, 2, 2)
+
+
+def test_stage_info_ofni_converts_nine_presets_and_keeps_the_rest():
     w, h, nlights, c1, c2 = 2, 2, 2, 1, 1
     header = bytearray(0x80)
     header[0:4] = b'OFNI'
@@ -943,12 +1150,14 @@ def test_stage_info_ofni_converts_nine_presets_and_preserves_lights():
 
     for i, sp in enumerate(steam_presets):
         pp = out_ofni[pos + i * 0x2f0:pos + (i + 1) * 0x2f0]
-        assert pp[0x000:0x00c] == sp[0x000:0x00c]
+        fitted = dlc.fit_lights(sp)
+        assert pp[0x000:0x00c] == fitted[0x000:0x00c]
         assert pp[0x00c:0x010] == b'\0\0\0\0'
         assert struct.unpack_from('<4f', pp, 0x010) == (1.0, 1.0, 1.0, 0.0)
-        assert pp[0x020:0x080] == sp[0x010:0x070]
+        assert pp[0x020:0x080] == fitted[0x010:0x070]
+        assert pp[0x020:0x040] == sp[0x010:0x030]
         assert pp[0x080:0x0a0] == bytes(32)
-        assert pp[0x0a0:0x0c0] == sp[0x070:0x090]
+        assert pp[0x0a0:0x0c0] == fitted[0x070:0x090]
         fr, fg, fb, fmax = struct.unpack_from('<4f', sp, 0x090)
         fnear, ffar = struct.unpack_from('<2f', sp, 0x0a0)
         expected_fog = struct.pack('<16f', fr, fg, fb, 0.0, fr, fg, fb, 0.0,
@@ -966,3 +1175,21 @@ def test_stage_info_ofni_converts_nine_presets_and_preserves_lights():
     bad_src = dlc.join([ofni[:-16], cok, sub])
     with pytest.raises(dlc.Unsupported):
         dlc.convert(bad_src)
+
+
+def test_a2g_motion_trimmed_padding_and_unknown_container_guard():
+    # Valid _A2G0300 inside a container missing 8 bytes of trailing alignment padding converts cleanly.
+    motion = struct.pack('<8sIfHHII', b'_A2G0300', 28, 30.0, 1, 0, 0, 0)
+    packed = dlc.join([b'HEAD' + bytes(12), motion])
+    assert packed.endswith(b'\x00' * 16) or len(packed) >= 32
+    padded = dlc.join([b'HEAD' + bytes(12), motion + bytes(16)])
+    trimmed = padded[:-8]
+    assert dlc.split(trimmed) is None
+    converted = dlc.convert(trimmed)
+    parts = dlc.split(converted)
+    assert parts and parts[1][:4] == b'_A1G'
+
+    # Unknown container holding aligned b'_A2G0300' must raise Unsupported instead of copying raw bytes.
+    unknown = b'XXXX' + bytes(12) + b'_A2G0300' + bytes(32)
+    with pytest.raises(dlc.Unsupported, match='unconverted _A2G motion'):
+        dlc.convert(unknown)

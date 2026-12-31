@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DW8XL PC Port mod.json",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Optional stable identifier used by requires/after/before."
+    },
+    "name": {
+      "type": "string",
+      "description": "Display name shown in the launcher Mods tab."
+    },
+    "author": {
+      "type": "string",
+      "description": "Author name or handle."
+    },
+    "version": {
+      "type": "string",
+      "description": "Mod version string, e.g. 1.0.0."
+    },
+    "description": {
+      "type": "string",
+      "description": "Short description displayed in the launcher details pane."
+    },
+    "url": {
+      "type": "string",
+      "pattern": "^https?://",
+      "description": "Optional homepage or download link (http:// or https://)."
+    },
+    "requires": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Mod IDs or folder names required to be enabled (loaded before this mod)."
+    },
+    "after": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional mod IDs or folder names to load before this mod when present."
+    },
+    "before": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional mod IDs or folder names to load after this mod when present."
+    }
+  },
+  "required": ["name"],
+  "additionalProperties": true
+}

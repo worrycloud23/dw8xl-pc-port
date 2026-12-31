@@ -35,6 +35,9 @@ public:
     /// buffer and the HUD at the post raster (the output's). One stage when both are the same.
     void EnterScene() { SetStage(false); }
     void EnterPost() { SetStage(true); }
+    /// Copies the scene stage's proxy of `id` up to the post stage's proxy (linear for
+    /// filterable color formats) when the post stage has a larger raster size.
+    void PromoteToPost(VideoCore::ImageId id);
     [[nodiscard]] bool InPost() const { return post_stage; }
     /// The raster size of the current stage: of the proxies of guest-size targets.
     SceneResolution::Size Size() const { return Geometry().raster; }

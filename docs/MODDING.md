@@ -1,0 +1,124 @@
+# DW8XL PC Port Modding Guide
+
+[简体中文](MODDING.zh-CN.md) · **English**
+
+Starting with **v0.3.0**, DW8XL PC Port includes a complete, non-destructive mod system. All overrides happen at launch and read time — **your original `GameData` and `UpdateData` files are never modified**, and mods can be toggled, reordered, or removed at any time in the launcher.
+
+---
+
+## 1. Using Mods (Launcher **Mods** Tab)
+
+1. Open `DW8XL.exe` and go to the **Mods** tab.
+2. Keep **Enable mods** checked (on by default).
+3. Click **Import mod…** and pick a `.zip` archive or mod folder — or drop folders/`.zip` files straight into `UserData\mods\` and click **Refresh**.
+4. Use **Enable / Disable** (or double-click) to toggle mods. **No manual sorting is required**: non-conflicting mods work together automatically, and author-declared dependencies (`requires` / `after` / `before` in `mod.json`) are ordered automatically.
+   - Only when two mods touch the same `LINKDATA` slot, texture hash, or loose file does the **Conflicts** column show `⚠` — click **Resolve conflicts…** to pick the winner per asset.
+5. State and per-asset conflict winners (`winners`) are saved in `UserData\mods.json`.
+
+---
+
+## 2. Mod Folder Layout
+
+A mod can combine any of the four asset types (an optional single wrapper folder is also accepted):
+
+```text
+my-mod/
+├── mod.json                           # Metadata (optional, recommended)
+├── README.md                          # Description (optional)
+├── preview.png                        # Thumbnail (preview / cover / screenshot)
+├── linkdata/                          # Virtual LINKDATA0..3 slot overrides
+│   ├── LINKDATA/123.bin
+│   ├── LINKDATA1/7602_ryoreiki.bin    # Decimal slot prefix + optional _label / -label
+│   ├── LINKDATA2/42.bin
+│   └── LINKDATA3/10.bin
+├── textures/                          # Runtime DDS texture overrides
+│   └── 8735cec612345678.dds           # Name must start with 16 hex digits
+├── patches/                           # Executable XML patches (same format as patches/DW8XL.xml)
+│   └── custom.xml
+└── PATCH/DATA/                        # Optional loose-file override (e.g. 1.04 updated models)
+    └── U081_Ryoreiki_00.bin.gz
+```
+
+> **Safety rules**: symlinks and Windows junctions are rejected, and direct loose-file replacement of `eboot.bin`, `sce_module`, or `sce_sys` is blocked (put executable changes in `patches/*.xml`).
+
+### `mod.json`
+
+```json
+{
+  "id": "example-mod",
+  "name": "Example Mod",
+  "author": "Your Name",
+  "version": "1.0.0",
+  "description": "Shown in the launcher details panel.",
+  "url": "https://example.com",
+  "requires": [],
+  "after": [],
+  "before": []
+}
+```
+
+### Precedence
+
+- **Automatic ordering**: `requires` / `after` / `before` in `mod.json` are resolved topologically — no manual sorting required.
+- **Loose files / `linkdata/` / textures**: an explicit per-asset choice in `mods.json` `winners` (set via **Resolve conflicts…**) always wins; otherwise the later mod in the resolved order wins.
+- **Textures (`textures/*.dds`)**: button icons → enabled mod `textures/` (conflicts follow `winners`) → `UserData\user\textures\` (personal overrides always win).
+
+---
+
+## 3. CLI Tool: `mod_tool` (Inspect, Convert, Pack & Validate)
+
+No extra dependencies required. Run with Python from the repo, or via `DW8XL.exe --mod-tool` in a packaged release:
+
+```bash
+# Inspect a LINKDATA slot (pass --json for scripts/AI agents)
+python scripts/mod_tool.py inspect D:\DW8XL\GameData LINKDATA1 7602 --json
+DW8XL.exe --mod-tool inspect D:\DW8XL\GameData LINKDATA1 7602 --json
+
+# Extract a slot (uncompressed by default; --raw keeps the stored blob)
+python scripts/mod_tool.py extract D:\DW8XL\GameData LINKDATA1 7602 -o work\7602.bin
+
+# Recompress into Koei chunked-zlib (level 9)
+python scripts/mod_tool.py pack-koei work\7602_edit.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --chunk 0x40000
+
+# Convert a single Steam/PC DW8XL asset to PS4 format
+python scripts/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+
+# Scaffold a new mod folder
+python scripts/mod_tool.py init UserData\mods\my-mod --name "My Mod" --author "You" --version "1.0"
+
+# Validate a mod folder or .zip (supports --json)
+python scripts/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
+
+# Convert loose PC model files (_M1G/.g1m + BC1/BC3 .dds) into a PS4 model pack
+python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+
+# List 1.04 UpdateData/PATCH/DATA files that shadow LINKDATA entries
+python scripts/mod_tool.py scan-update D:\DW8XL\UpdateData --filter Ryoreiki --json
+
+# Fast header scan over LINKDATA slots
+python scripts/mod_tool.py scan-slots D:\DW8XL\GameData LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
+
+# Report enabled mods and all conflicts (supports --json)
+python scripts/mod_tool.py conflicts UserData\mods --config UserData\mods.json --game D:\DW8XL\GameData --json
+```
+
+---
+
+## 4. Key DW8XL Gotchas
+
+1. **1.04 `UpdateData/PATCH/DATA/` shadows `LINKDATA*.BIN`**: 211 files in the 1.04 update (for example Lu Lingqi's `U081_Ryoreiki_00.bin.gz`) take precedence over `LINKDATA1.BIN`. If a file exists there, override it via `PATCH/DATA/<filename>` in your mod.
+2. **Fixed PS4 texture pools**: officers (6 textures), mounts (4), and weapons (4) load into preallocated GPU texture pools with no bounds checks. Always convert PC models with `convert-steam --kind officer|mount|weapon`.
+3. **Rigid vs. skinned submesh flag (`G1M 0x10008`)**: bit 1 (`0x02`) of `submesh[0]` selects rigid (`55`/`63`) vs. skinned (`53`/`61`). Meshes without `BLENDWEIGHT` (1) or `BLENDINDICES` (2) must have `0x02` set or they collapse invisibly.
+4. **Checking `UserData\run.log`**:
+   - `Mods: N LINKDATA slot override(s)`
+   - `Linkdata mods: LINKDATA1: N slot(s) overridden (...)`
+   - `Linkdata mod read LINKDATA1 <slot>` (logged on first read)
+   - `Texture replacements: N loaded`
+
+---
+
+## 5. AI-Assisted Modding (Built-In Agent Skill)
+
+The repository ships a portable Agent Skill at [`skills/dw8xl-modding/`](../skills/dw8xl-modding/SKILL.md) (with [format reference](../skills/dw8xl-modding/references/formats.md) and [`mod.json` schema](../skills/dw8xl-modding/references/mod-json-schema.json)).
+
+Copy `skills/dw8xl-modding` into your coding agent's skills directory (Claude Code, Antigravity, Cursor, Codex, etc.) so the AI can call `mod_tool.py --json` to inspect slots, port Steam/PC assets, validate mods, and diagnose `run.log`.

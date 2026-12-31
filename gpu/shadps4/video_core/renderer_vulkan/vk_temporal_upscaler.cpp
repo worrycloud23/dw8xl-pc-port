@@ -982,6 +982,11 @@ bool TemporalUpscaler::RunBeforePost() {
         if (Active() && (++missed == 120 || missed % 18000 == 0)) {
             std::printf("Upscaler: no DW8XL camera for %u scene frames (G-buffer not found)\n", missed);
         }
+        if (scene_targets.PostGeometry().Redirected() &&
+            scene_targets.PostGeometry().raster != scene_targets.Size()) {
+            scene_targets.PromoteToPost(scene_color);
+            scene_targets.EnterPost();
+        }
         return true;
     }
     if (camera_motion.TakeCut()) {
@@ -990,9 +995,12 @@ bool TemporalUpscaler::RunBeforePost() {
     const bool was_reset = reset;
     dispatched_last_frame = false;
     Run();
-    // From here on the post chain, display buffer and HUD use the post stage's proxies. Without
-    // a dispatch the scene stage is kept (RasterScaling: the post chain is native then).
+    // From here on the post chain, display buffer and HUD use the post stage's proxies.
     if (dispatched_last_frame) {
+        scene_targets.EnterPost();
+    } else if (scene_targets.PostGeometry().Redirected() &&
+               scene_targets.PostGeometry().raster != scene_targets.Size()) {
+        scene_targets.PromoteToPost(scene_color);
         scene_targets.EnterPost();
     }
     if (dispatched_last_frame) {

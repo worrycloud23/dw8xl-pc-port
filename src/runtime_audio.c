@@ -42,6 +42,7 @@ typedef struct {
 
 typedef struct {
     void *decoder;
+    VorbisBlocks *vorbis; /* instead of decoder: music of the Steam DLC (runtime_vorbis.c) */
     Atrac9CodecInfo info;
     unsigned char config[4];
 } AudiodecAt9;
@@ -67,7 +68,7 @@ static ABI int32_t audiodec_term(uint32_t codec) {
 static AudiodecAt9 *audiodec_slot(int32_t handle) {
     if (handle < 1 || (size_t)handle > sizeof(audiodec_slots) / sizeof(*audiodec_slots)) return NULL;
     AudiodecAt9 *slot = &audiodec_slots[handle - 1];
-    return slot->decoder ? slot : NULL;
+    return slot->decoder || slot->vorbis ? slot : NULL;
 }
 
 static ABI int32_t audiodec_create(const AudiodecControl *control, uint32_t codec) {
@@ -82,17 +83,26 @@ static ABI int32_t audiodec_create(const AudiodecControl *control, uint32_t code
 
     AudiodecAt9 entry = {0};
     memcpy(entry.config, control->param->config, sizeof(entry.config));
-    entry.decoder = Atrac9GetHandle();
-    if (!entry.decoder) return (int32_t)0x807f0000;
-    if (Atrac9InitDecoder(entry.decoder, entry.config) ||
-        Atrac9GetCodecInfo(entry.decoder, &entry.info)) {
-        Atrac9ReleaseHandle(entry.decoder);
-        return (int32_t)0x807f1000;
+    if (entry.config[0] == 'V' && entry.config[1] == 2) { /* ATRAC9 settings start with 0xfe */
+        entry.vorbis = runtime_vorbis_open();
+        if (!entry.vorbis) return (int32_t)0x807f0000;
+        entry.info = (Atrac9CodecInfo){.channels = 2, .samplingRate = 48000, .framesInSuperframe = 1,
+            .superframeSize = entry.config[2] | entry.config[3] << 8, .frameSamples = RUNTIME_VORBIS_SAMPLES};
+        static _Atomic int reported;
+        if (!atomic_exchange(&reported, 1)) puts("Runtime: Audiodec plays converted Steam DLC music (Vorbis)");
+    } else {
+        entry.decoder = Atrac9GetHandle();
+        if (!entry.decoder) return (int32_t)0x807f0000;
+        if (Atrac9InitDecoder(entry.decoder, entry.config) ||
+            Atrac9GetCodecInfo(entry.decoder, &entry.info)) {
+            Atrac9ReleaseHandle(entry.decoder);
+            return (int32_t)0x807f1000;
+        }
     }
 
     pthread_mutex_lock(&audiodec_lock);
     for (size_t i = 0; i < sizeof(audiodec_slots) / sizeof(*audiodec_slots); ++i) {
-        if (audiodec_slots[i].decoder) continue;
+        if (audiodec_slots[i].decoder || audiodec_slots[i].vorbis) continue;
         audiodec_slots[i] = entry;
         control->info[1] = (uint32_t)entry.info.channels;
         control->info[2] = (uint32_t)entry.info.samplingRate;
@@ -103,7 +113,8 @@ static ABI int32_t audiodec_create(const AudiodecControl *control, uint32_t code
         return (int32_t)i + 1;
     }
     pthread_mutex_unlock(&audiodec_lock);
-    Atrac9ReleaseHandle(entry.decoder);
+    if (entry.decoder) Atrac9ReleaseHandle(entry.decoder);
+    runtime_vorbis_close(entry.vorbis);
     return (int32_t)0x807f0000;
 }
 
@@ -111,8 +122,10 @@ static ABI int32_t audiodec_delete(int32_t handle) {
     pthread_mutex_lock(&audiodec_lock);
     AudiodecAt9 *slot = audiodec_slot(handle);
     if (slot) {
-        Atrac9ReleaseHandle(slot->decoder);
+        if (slot->decoder) Atrac9ReleaseHandle(slot->decoder);
+        runtime_vorbis_close(slot->vorbis);
         slot->decoder = NULL;
+        slot->vorbis = NULL;
     }
     pthread_mutex_unlock(&audiodec_lock);
     return slot ? 0 : (int32_t)0x807f000f;
@@ -122,7 +135,10 @@ static ABI int32_t audiodec_clear(int32_t handle) {
     pthread_mutex_lock(&audiodec_lock);
     AudiodecAt9 *slot = audiodec_slot(handle);
     int32_t result = (int32_t)0x807f000f;
-    if (slot) {
+    if (slot && slot->vorbis) {
+        runtime_vorbis_reset(slot->vorbis);
+        result = 0;
+    } else if (slot) {
         void *replacement = Atrac9GetHandle();
         result = (int32_t)0x807f0000;
         if (replacement && !Atrac9InitDecoder(replacement, slot->config)) {
@@ -143,6 +159,14 @@ static int32_t audiodec_decode_at9(AudiodecAt9 *slot, AudiodecBuffer *input, Aud
     const unsigned frame_bytes = slot->info.frameSamples * slot->info.channels * sizeof(int16_t);
     const unsigned pcm_bytes = frame_bytes * slot->info.framesInSuperframe;
     if (output->bytes < pcm_bytes) return (int32_t)0x807f0012;
+    if (slot->vorbis) {
+        int16_t block[RUNTIME_VORBIS_SAMPLES * 2];
+        runtime_vorbis_decode(slot->vorbis, input->data, (size_t)slot->info.superframeSize, block);
+        memcpy(output->data, block, sizeof(block));
+        input->bytes = (uint32_t)slot->info.superframeSize;
+        output->bytes = pcm_bytes;
+        return 0;
+    }
 
     unsigned char packet[8192 + 64] = {0};
     if ((size_t)slot->info.superframeSize > sizeof(packet) - 64) return (int32_t)0x807f0011;
@@ -321,12 +345,16 @@ static void pad_speaker_route(Port *p, int percent) {
         if (p->stream) { SDL_DestroyAudioStream(p->stream); p->stream=NULL; }
         const int changed=p->pad_device!=0 || !p->pad_routed;
         p->pad_device=0; p->pad_channels=0; p->pad_routed=1;
+        runtime_pad_set_speaker(0);
         if (changed)
             printf("Runtime: controller speaker sounds (port %d) -> muted (%s)\n",(int)(p-ports),
                    percent>0 ? "no USB controller speaker" : "off");
         return;
     }
-    if (p->stream && device==p->pad_device) return;
+    if (p->stream && device==p->pad_device) {
+        runtime_pad_set_speaker(device ? 1 : 0);
+        return;
+    }
     for (int attempt=0;attempt<2;++attempt) {
         int channels=p->channels;
         SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16,p->channels,48000};
@@ -342,6 +370,7 @@ static void pad_speaker_route(Port *p, int percent) {
             p->pad_device=p->stream ? device : 0;
             p->pad_channels=p->stream && device ? channels : 0;
             p->pad_routed=1;
+            runtime_pad_set_speaker(p->pad_device ? 1 : 0);
             if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
             printf("Runtime: controller speaker sounds (port %d) -> %s\n",(int)(p-ports),
                    p->pad_device ? name : p->stream ? "the PC's speakers" : "nothing (no audio device)");
@@ -350,6 +379,7 @@ static void pad_speaker_route(Port *p, int percent) {
         fprintf(stderr,"Runtime: controller audio device '%s' failed (%s)\n",name,SDL_GetError());
         if (!pad_speaker_pc_fallback()) {
             p->stream=NULL; p->pad_device=0; p->pad_channels=0; p->pad_routed=1;
+            runtime_pad_set_speaker(0);
             return;
         }
         device=0;

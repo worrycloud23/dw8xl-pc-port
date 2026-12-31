@@ -307,12 +307,17 @@ EN = {
     '下载源': 'Download from',
     '首次编译会自动下载便携版 MSYS2 编译工具链（约 1.5 GB，放在 UserData\\toolchain，'
     '不会安装到系统），然后用随附的源代码编译 dw8xl-runtime.exe 并安装到 Runtime\\bin。'
+    '后续更新只编译有改动的文件（增量编译），会快很多。'
     '在中国大陆下载很慢时，可把「下载源」改为清华或中科大镜像。':
         'The first build downloads a portable MSYS2 build toolchain (about 1.5 GB, kept in UserData\\toolchain, '
         'nothing is installed on the system), then builds dw8xl-runtime.exe from the included source and '
-        'installs it to Runtime\\bin. If downloads are slow in mainland China, set "Download from" to the '
-        'Tsinghua or USTC mirror.',
+        'installs it to Runtime\\bin. Later updates use incremental builds and only recompile changed files. '
+        'If downloads are slow in mainland China, set "Download from" to the Tsinghua or USTC mirror.',
     '运行时：{}': 'Runtime: {}',
+    '运行时：{}（与当前源代码一致，无需重新编译）':
+        'Runtime: {} (matches the current source, no rebuild needed)',
+    '运行时：{}（源代码已更新，可增量编译）':
+        'Runtime: {} (source updated, incremental rebuild available)',
     '未安装': 'not installed',
     '工具链：{}': 'Toolchain: {}',
     '已就绪 {}': 'ready, {}',
@@ -320,9 +325,14 @@ EN = {
     '源代码：{}': 'Source: {}',
     '未找到': 'not found',
     '找不到源代码（Source\\dw8xl-source.zip）。': 'The source code (Source\\dw8xl-source.zip) was not found.',
-    '将下载编译工具链（首次约 1.5 GB）并从源代码编译运行时，首次需要 15–40 分钟。继续？':
+    '当前已安装的运行时与源代码一致，通常无需重新编译。仍要重新检查并编译？':
+        'The installed runtime already matches the current source, so rebuilding is usually unnecessary. '
+        'Check and rebuild anyway?',
+    '将增量编译运行时（仅编译有改动的文件，通常只需几十秒至几分钟）。继续？':
+        'This runs an incremental build (only changed files are recompiled, usually seconds to a few minutes). Continue?',
+    '将下载编译工具链（首次约 1.5 GB）并从源代码编译运行时，首次约需 5–15 分钟，之后更新仅需增量编译。继续？':
         'This downloads the build toolchain (about 1.5 GB the first time) and builds the runtime from source; '
-        'the first build takes 15–40 minutes. Continue?',
+        'the first build takes about 5–15 minutes, and later updates are incremental. Continue?',
     '解压源代码 …': 'Extracting source …',
     '安装运行时 …': 'Installing runtime …',
     '编译失败，见下方日志': 'Build failed, see the log below',
@@ -511,7 +521,11 @@ EN = {
     '更新软件包数据库 …': 'Updating package database …',
     '安装编译工具与依赖库（约 1.5 GB）…': 'Installing build tools and libraries (about 1.5 GB) …',
     '工具链安装不完整': 'the toolchain installation is incomplete',
-    '编译运行时（首次约 15–30 分钟）…': 'Building the runtime (first build about 15–30 minutes) …',
+    '安装新增依赖库 …': 'Installing newly required libraries …',
+    '增量编译运行时 …': 'Incrementally building the runtime …',
+    '编译运行时（首次约 5–15 分钟）…': 'Building the runtime (first build about 5–15 minutes) …',
+    '编译运行时 … {done}/{total} ({pct}%)': 'Building the runtime … {done}/{total} ({pct}%)',
+    '源代码无改动，无需重新编译': 'Source unchanged, nothing to rebuild',
     '没有生成 dw8xl-runtime.exe': 'dw8xl-runtime.exe was not built',
     # DLSS model and setup (launcher, scripts/dlss_setup.py)
     'DLSS 模型': 'DLSS model',
@@ -604,19 +618,63 @@ EN = {
     '这个文件夹里没有找到 Steam 版 DLC 的 INFO 文件（形如 316440T.bin）。':
         'No Steam DLC INFO files (like 316440T.bin) were found in this folder.',
     '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
-    '不会修改 Steam 原文件。目前支持服装、坐骑、武器、基地建筑和地图；音乐还不能转换，对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
+    '不会修改 Steam 原文件。支持服装、坐骑、武器、基地建筑、地图和音乐；少数格式不明的模型不能转换，对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
         'Convert Steam DLC into PS4 add-on folders?\n\nSource: {src}\nLanguage: {lang} ({count} packs)\nOutput: {out}\n\n'
-        'Original Steam files are not changed. Costumes, mounts, weapons, base buildings and stages are supported; music '
-        'cannot be converted yet, and its items are left out. When finished the output folder is set and saved as the DLC folder.',
+        'Original Steam files are not changed. Costumes, mounts, weapons, base buildings, stages and music are '
+        'supported; a few models of an unknown format are not, and their items are left out. When finished the output folder is set and saved as the DLC folder.',
     '正在准备转换 Steam DLC…': 'Preparing Steam DLC conversion…',
     '正在转换 Steam DLC：{done} / {total} 个文件…': 'Converting Steam DLC: {done} / {total} files…',
     'Steam DLC 转换失败（退出代码 {code}），详情见 {log}': 'Steam DLC conversion failed (exit code {code}); see {log}',
     '转换程序没有写出结果汇总，详情见 {log}': 'The converter wrote no summary; see {log}',
     'Steam DLC 转换完成': 'Steam DLC conversion finished',
     'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
-    '已设为当前 DLC 目录并保存。音乐 DLC 尚未支持，对应道具未放入列表。':
+    '已设为当前 DLC 目录并保存。不能转换的道具未放入列表，原因见 steam-dlc-convert.log。':
         'Steam DLC conversion finished: {kept} / {total} items usable ({packs} packs).\n\n'
-        'The folder has been set and saved as the DLC folder. Music DLC is not supported yet, so its items are not listed.',
+        'The folder has been set and saved as the DLC folder. Items that could not be converted are not listed; steam-dlc-convert.log has the reasons.',
+    '模组': 'Mods',
+    '无需手动排序：无冲突自动生效；仅在多个模组改同一资源时点「解决冲突…」选择生效项。':
+        'No manual sorting needed: non-conflicting mods work together automatically. Use "Resolve conflicts…" only when two mods touch the same asset.',
+    '解决冲突…': 'Resolve conflicts…',
+    '解决模组冲突': 'Resolve mod conflicts',
+    '只需为发生冲突的资源选择哪个模组生效，不用调整整个列表顺序：':
+        'Pick which mod wins for each conflicting asset—no need to sort the whole list:',
+    '冲突资源（当前生效）：': 'Conflicting assets (active winner):',
+    '缺少前置模组：{pairs}': 'Missing required mod(s): {pairs}',
+    '取消': 'Cancel',
+    '保存': 'Save',
+    '启用模组': 'Enable mods',
+    '排在下面的模组优先级更高（支持 linkdata/、textures/、patches/、散文件及 .zip）':
+        'Later mods override earlier ones (supports linkdata/, textures/, patches/, loose files and .zip)',
+    '导入模组…': 'Import mod…',
+    '启用 / 禁用': 'Enable / Disable',
+    '上移': 'Move up',
+    '下移': 'Move down',
+    '刷新': 'Refresh',
+    '打开模组目录': 'Open mods folder',
+    '删除': 'Delete',
+    '启用': 'On',
+    '名称': 'Name',
+    '版本': 'Version',
+    '内容': 'Contents',
+    '冲突': 'Conflicts',
+    '模组详情': 'Mod details',
+    '未选择模组': 'No mod selected',
+    '槽位 {n}': 'Slots {n}',
+    '贴图 {n}': 'Textures {n}',
+    '补丁 {n}': 'Patches {n}',
+    '文件 {n}': 'Files {n}',
+    '共 {total} 个模组（已启用 {enabled} 个，{conflicts} 处冲突）· 目录：{path}':
+        '{total} mod(s) ({enabled} enabled, {conflicts} conflict(s)) · Folder: {path}',
+    '文件夹：{name}': 'Folder: {name}',
+    '作者：{author}': 'Author: {author}',
+    '版本：{version}': 'Version: {version}',
+    '冲突（后者优先）：': 'Conflicts (later wins):',
+    '  … 还有 {n} 处': '  … and {n} more',
+    '（预览失败）': '(preview failed)',
+    '选择模组 .zip（取消则选择文件夹）': 'Choose a mod .zip (Cancel to choose a folder)',
+    '选择模组文件夹': 'Choose a mod folder',
+    '已导入模组：{name}': 'Imported mod: {name}',
+    '删除模组「{name}」及其目录？此操作无法撤销。': 'Delete mod "{name}" and its folder? This cannot be undone.',
 }
 
 LANG = choose_language()

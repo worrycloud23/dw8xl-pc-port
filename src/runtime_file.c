@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_voice.h"
+#include "runtime_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,8 +49,9 @@ typedef struct {
 _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
-/* voice: VOICE_NONE, or a file runtime_voice.c serves (read at `offset`, not the host file's). */
-typedef struct { int used, host, voice; Listing *dir; size_t position; int64_t offset; char path[512]; } File;
+/* voice: VOICE_NONE, or a file runtime_voice.c serves (read at `offset`, not the host file's).
+ * models: MODEL_NONE, or a file whose reads pass through runtime_model.c. */
+typedef struct { int used, host, voice, models; Listing *dir; size_t position; int64_t offset; char path[512]; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -289,6 +291,29 @@ static int voice_kind(const char *guest) {
     pthread_once(&once,voice_paths);
     return runtime_voice_kind(guest);
 }
+/* The officers' models are in LINKDATA1.BIN, some again in the update; runtime_model.c corrects one of
+ * them (GitHub #32). */
+static const char *const model_files[]={NULL,"/app0/LINKDATA1.BIN","/app0/PATCH/DATA/U081_Ryoreiki_00.bin.gz"};
+static void model_paths(int file) {
+    char index[1024], bin[1024];
+    if (translate(model_files[file],bin,sizeof(bin))) return;
+    if (file==MODEL_ARCHIVE && translate("/app0/LINKDATA1.IDX",index,sizeof(index))) return;
+    const int i=file==MODEL_ARCHIVE ? open(index,host_flags(0)) : -1, b=open(bin,host_flags(0));
+    if (b>=0 && (i>=0 || file!=MODEL_ARCHIVE)) runtime_model_init(file,i,b);
+    if (i>=0) close(i);
+    if (b>=0) close(b);
+}
+static void archive_models(void) { model_paths(MODEL_ARCHIVE); }
+static void update_models(void) { model_paths(MODEL_UPDATE); }
+static int model_file(const char *guest) {
+    static pthread_once_t archive=PTHREAD_ONCE_INIT, update=PTHREAD_ONCE_INIT;
+    if (!game_path(guest)) return MODEL_NONE;
+    const char *name=strrchr(guest,'/');
+    name=name ? name+1 : guest;
+    if (!strcasecmp(name,strrchr(model_files[MODEL_ARCHIVE],'/')+1)) { pthread_once(&archive,archive_models); return MODEL_ARCHIVE; }
+    if (!strcasecmp(name,strrchr(model_files[MODEL_UPDATE],'/')+1)) { pthread_once(&update,update_models); return MODEL_UPDATE; }
+    return MODEL_NONE;
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (read_only_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
@@ -329,11 +354,12 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_guest_directory(guest,path);
 #endif
     const int voice=host>=0 ? voice_kind(guest) : VOICE_NONE;
+    const int models=host>=0 ? model_file(guest) : MODEL_NONE;
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
-    files[fd]=(File){.used=1,.host=host,.voice=voice,.dir=dir};
+    files[fd]=(File){.used=1,.host=host,.voice=voice,.models=models,.dir=dir};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -397,6 +423,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     touch_for_write(buffer,size);
     File *f=get(fd);
     ssize_t n;
+    const int64_t at=!f || !f->models ? -1 : f->voice ? f->offset : host_lseek(h,0,SEEK_CUR);
     if (f && f->voice) {
         n=(ssize_t)runtime_voice_pread(f->voice,h,buffer,size,(uint64_t)f->offset);
         if (n>0) f->offset+=n;
@@ -404,6 +431,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     } else {
         n=host_read(h,buffer,size);
     }
+    if (n>0 && at>=0) runtime_model_read(f->models,buffer,(uint64_t)n,(uint64_t)at);
     if (file_trace()) printf("File trace: read(fd %d, %llu into %p) -> %lld\n",fd,(unsigned long long)size,buffer,(long long)n);
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -422,6 +450,7 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     } else {
         n=pread(h,buffer,size,offset);
     }
+    if (n>0 && f && f->models) runtime_model_read(f->models,buffer,(uint64_t)n,(uint64_t)offset);
     if (file_trace()) printf("File trace: pread(fd %d, %llu @%lld into %p) -> %lld\n",fd,(unsigned long long)size,(long long)offset,buffer,(long long)n);
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);

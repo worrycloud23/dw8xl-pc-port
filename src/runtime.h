@@ -96,6 +96,13 @@ Mp3Decoder *runtime_mp3_open(void);
 void runtime_mp3_close(Mp3Decoder *decoder);
 void runtime_mp3_reset(Mp3Decoder *decoder);
 int runtime_mp3_decode(Mp3Decoder *decoder, const unsigned char *data, int size, float *pcm, int max_samples, int *channels);
+/* Vorbis music of the Steam DLC in blocks of 1024 stereo samples (runtime_vorbis.c). */
+#define RUNTIME_VORBIS_SAMPLES 1024
+typedef struct VorbisBlocks VorbisBlocks;
+VorbisBlocks *runtime_vorbis_open(void);
+void runtime_vorbis_close(VorbisBlocks *decoder);
+void runtime_vorbis_reset(VorbisBlocks *decoder);
+void runtime_vorbis_decode(VorbisBlocks *decoder, const unsigned char *block, size_t size, int16_t *pcm);
 uintptr_t runtime_videodec_resolve(const char *name);
 uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
@@ -110,6 +117,7 @@ void runtime_user_events(void);
 unsigned runtime_pad_seated(void); /* bit N: seat N (2..4) has a gamepad, with or without its profile */
 uint32_t runtime_pad_seat_device(int user); /* SDL joystick id of seat N's gamepad, 0: none */
 void runtime_pad_unseat(int user); /* seat N's gamepad waits for a button press again */
+void runtime_pad_set_speaker(int enable); /* DualSense USB built-in speaker HID routing (#56) */
 int runtime_dialog_busy(void); /* the game's save list or text dialog is open */
 /* Player profiles (runtime_profiles.c): a named save folder per seat (user 1..4). */
 #define RUNTIME_PROFILE_ID_SIZE 16

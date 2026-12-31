@@ -18,6 +18,9 @@ int64_t runtime_voice_pread(int kind,int fd,void *buffer,uint64_t size,uint64_t 
     (void)kind; (void)fd; (void)buffer; (void)size; (void)offset; return -1;
 }
 int runtime_voice_movie(const char *rest,char *out,size_t size) { (void)rest; (void)out; (void)size; return 0; }
+/* Nor the game's models. */
+void runtime_model_init(int file,int index,int bin) { (void)file; (void)index; (void)bin; }
+void runtime_model_read(int file,void *buffer,uint64_t size,uint64_t offset) { (void)file; (void)buffer; (void)size; (void)offset; }
 
 typedef struct { char label[17]; uint8_t pad[3]; uint32_t status; } Info;
 typedef int32_t (ABI *Module)(uint16_t);

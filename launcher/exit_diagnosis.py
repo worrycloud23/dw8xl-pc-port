@@ -87,7 +87,8 @@ RULES = [
      ['在「显示与画质」页降低渲染分辨率；放了替换贴图的话，先移走再试。',
       '关闭其他占用显卡的程序（浏览器、视频、其他游戏）。',
       ISSUE]),
-    (r'OutOfHostMemory|OUT_OF_HOST_MEMORY|std::bad_alloc|Cannot allocate|[Oo]ut of memory', set(),
+    (r'OutOfHostMemory|OUT_OF_HOST_MEMORY|std::bad_alloc|Cannot allocate|[Oo]ut of memory|'
+     r'STOP: cannot create \d+ MiB of guest memory', set(),
      '内存不足，游戏无法继续。',
      ['关闭其他占内存的程序后再试。',
       '确认 Windows 的虚拟内存（页面文件）没有被关闭。',

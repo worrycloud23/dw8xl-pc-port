@@ -48,6 +48,10 @@ def dispatch():
         sys.argv = ['steam_dlc.py'] + sys.argv[2:]
         import steam_dlc
         sys.exit(steam_dlc.main())
+    if len(sys.argv) > 1 and sys.argv[1] == '--mod-tool':
+        sys.argv = ['mod_tool.py'] + sys.argv[2:]
+        import mod_tool
+        sys.exit(mod_tool.main())
     if len(sys.argv) > 1 and sys.argv[1] == '--run':
         sys.argv = [str(RUNTIME / 'run.py')] + sys.argv[2:]
         runpy.run_path(sys.argv[0], run_name='__main__')
@@ -73,10 +77,13 @@ from i18n import tr                                    # noqa: E402
 import diagnostics                                     # noqa: E402
 import exit_diagnosis                                  # noqa: E402
 import dlss_setup                                      # noqa: E402
+import mods as mods_lib                                # noqa: E402
 
 TITLE = 'DW8XL Port'
 CONFIG = DATA / 'launcher.json'
 INI = DATA / 'dw8xl.ini'
+MODS_DIR = DATA / 'mods'
+MODS_CONFIG = DATA / 'mods.json'
 LOG = DATA / 'run.log'
 BUILD_LOG = DATA / 'build.log'   # the Build page's output of the last build (GitHub #5)
 TITLE_IDS = ('CUSA00159',)       # tested: HK / Asia, Chinese
@@ -86,6 +93,7 @@ SOURCE_ZIP = APP / 'Source' / 'dw8xl-source.zip'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'voice_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
+            'mods_enabled': True,
             'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'gpu_checkpoints': False, 'shared_memory': True,
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
 INI_DEFAULTS = {'display_mode': 'windowed', 'anisotropy': '16', 'fxaa': '0', 'rcas': '0',
@@ -576,6 +584,7 @@ class Launcher(tk.Tk):
             'addcont_dir': tk.StringVar(value=self.cfg['addcont_dir']),
             'voice_dir': tk.StringVar(value=self.cfg.get('voice_dir', '')), 'voice_status': tk.StringVar(),
             'use_update': tk.BooleanVar(value=bool(self.cfg['use_update'])),
+            'mods_enabled': tk.BooleanVar(value=bool(self.cfg.get('mods_enabled', True))),
             'vsync': tk.BooleanVar(value=bool(self.cfg['vsync'])),
             'gamma': tk.DoubleVar(value=float(self.cfg['gamma'])),
             'perf_stats': tk.BooleanVar(value=bool(self.cfg['perf_stats'])),
@@ -645,6 +654,8 @@ class Launcher(tk.Tk):
         self.page_display(self.add_tab(tr('显示与画质')))
         self.page_keys(self.add_tab(tr('键盘键位')))
         self.page_pad(self.add_tab(tr('手柄')))
+        self.mods_tab = self.add_tab(tr('模组'))
+        self.page_mods(self.mods_tab)
         self.build_tab = self.add_tab(tr('编译运行时'))
         self.page_build(self.build_tab)
         self.page_advanced(self.add_tab(tr('高级')))
@@ -806,14 +817,17 @@ class Launcher(tk.Tk):
         return label
 
     def page_game(self, page):
+        page.columnconfigure(0, weight=1)
         box = ttk.LabelFrame(page, text=tr('游戏目录（已解包的游戏，含 eboot.bin）'), padding=6)
         box.grid(row=0, column=0, sticky='ew')
-        ttk.Entry(box, textvariable=self.v['game_dir'], width=62).grid(row=0, column=0)
+        box.columnconfigure(0, weight=1)
+        ttk.Entry(box, textvariable=self.v['game_dir'], width=62).grid(row=0, column=0, sticky='ew')
         ttk.Button(box, text=tr('浏览…'), command=lambda: self.pick_dir('game_dir', self.check_game)).grid(row=0, column=1, padx=4)
         ttk.Label(box, textvariable=self.v['game_status'], foreground='#555').grid(row=1, column=0, columnspan=2, sticky='w')
         upd = ttk.LabelFrame(page, text=tr('更新补丁目录（可选）'), padding=6)
         upd.grid(row=1, column=0, sticky='ew', pady=(6, 0))
-        ttk.Entry(upd, textvariable=self.v['update_dir'], width=62).grid(row=0, column=0)
+        upd.columnconfigure(0, weight=1)
+        ttk.Entry(upd, textvariable=self.v['update_dir'], width=62).grid(row=0, column=0, sticky='ew')
         ttk.Button(upd, text=tr('浏览…'), command=lambda: self.pick_dir('update_dir')).grid(row=0, column=1, padx=4)
         self.update_label = ttk.Label(upd, textvariable=self.v['update_status'], foreground='#555',
                                       justify='left', wraplength=600)
@@ -823,8 +837,9 @@ class Launcher(tk.Tk):
             row=2, column=0, columnspan=2, sticky='w')
         dlc = ttk.LabelFrame(page, text=tr('DLC 文件夹（可选）'), padding=6)
         dlc.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+        dlc.columnconfigure(0, weight=1)
         dlc_entry = ttk.Entry(dlc, textvariable=self.v['addcont_dir'], width=62)
-        dlc_entry.grid(row=0, column=0)
+        dlc_entry.grid(row=0, column=0, sticky='ew')
         dlc_browse = ttk.Button(dlc, text=tr('浏览…'), command=lambda: self.pick_dir('addcont_dir', self.check_addcont))
         dlc_browse.grid(row=0, column=1, padx=4)
         for widget in (dlc_entry, dlc_browse):
@@ -846,8 +861,9 @@ class Launcher(tk.Tk):
         # Voices from another release (GitHub #36): its LINKDATA, read in place of the game's voices.
         voice = ttk.LabelFrame(page, text=tr('语音数据（可选）'), padding=6)
         voice.grid(row=3, column=0, sticky='ew', pady=(6, 0))
+        voice.columnconfigure(0, weight=1)
         voice_entry = ttk.Entry(voice, textvariable=self.v['voice_dir'], width=62)
-        voice_entry.grid(row=0, column=0)
+        voice_entry.grid(row=0, column=0, sticky='ew')
         voice_browse = ttk.Button(voice, text=tr('浏览…'), command=lambda: self.pick_dir('voice_dir', self.check_voice))
         voice_browse.grid(row=0, column=1, padx=4)
         for widget in (voice_entry, voice_browse):
@@ -1125,7 +1141,265 @@ class Launcher(tk.Tk):
         self.wrap_labels.append(explain)
         self.note(page, 4, tr('首次编译会自动下载便携版 MSYS2 编译工具链（约 1.5 GB，放在 UserData\\toolchain，'
                               '不会安装到系统），然后用随附的源代码编译 dw8xl-runtime.exe 并安装到 Runtime\\bin。'
+                              '后续更新只编译有改动的文件（增量编译），会快很多。'
                               '在中国大陆下载很慢时，可把「下载源」改为清华或中科大镜像。'))
+
+    def page_mods(self, page):
+        self.mod_order = []
+        self.mod_disabled = set()
+        self.mod_winners = {}
+        self.all_conflicts = []
+        self.mod_dep_issues = {'missing_requires': [], 'cycles': []}
+        self.mod_conflicts = {}
+        self.mod_preview_img = None
+        top = ttk.Frame(page)
+        top.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+        ttk.Checkbutton(top, variable=self.v['mods_enabled'], text=tr('启用模组'),
+                        command=self.save).pack(side='left')
+        ttk.Label(top, text=tr('无需手动排序：无冲突自动生效；仅在多个模组改同一资源时点「解决冲突…」选择生效项。'),
+                  foreground='#555').pack(side='left', padx=(12, 0))
+
+        bar = ttk.Frame(page)
+        bar.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+        ttk.Button(bar, text=tr('导入模组…'), command=self.import_mod_ui).pack(side='left')
+        ttk.Button(bar, text=tr('启用 / 禁用'), command=self.toggle_selected_mod).pack(side='left', padx=(6, 0))
+        self.mod_resolve_btn = ttk.Button(bar, text=tr('解决冲突…'), command=self.resolve_conflicts_dialog, state='disabled')
+        self.mod_resolve_btn.pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text=tr('刷新'), command=self.refresh_mods).pack(side='left', padx=(10, 0))
+        ttk.Button(bar, text=tr('打开模组目录'), command=self.open_mods_dir).pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text=tr('删除'), command=self.delete_selected_mod).pack(side='right')
+
+        list_frame = ttk.Frame(page)
+        list_frame.grid(row=2, column=0, sticky='nsew')
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+        cols = ('on', 'name', 'version', 'content', 'conflicts')
+        self.mod_tree = ttk.Treeview(list_frame, columns=cols, show='headings', height=10, selectmode='browse')
+        for col, label, width, anchor in (
+            ('on', tr('启用'), 52, 'center'),
+            ('name', tr('名称'), 240, 'w'),
+            ('version', tr('版本'), 80, 'center'),
+            ('content', tr('内容'), 210, 'w'),
+            ('conflicts', tr('冲突'), 70, 'center'),
+        ):
+            self.mod_tree.heading(col, text=label)
+            self.mod_tree.column(col, width=width, anchor=anchor, stretch=(col in ('name', 'content')))
+        scroll = ttk.Scrollbar(list_frame, orient='vertical', command=self.mod_tree.yview)
+        self.mod_tree.configure(yscrollcommand=scroll.set)
+        self.mod_tree.grid(row=0, column=0, sticky='nsew')
+        scroll.grid(row=0, column=1, sticky='ns')
+        self.mod_tree.bind('<<TreeviewSelect>>', self._on_mod_select)
+        self.mod_tree.bind('<Double-1>', lambda _e: self.toggle_selected_mod())
+
+        detail = ttk.LabelFrame(page, text=tr('模组详情'), padding=8)
+        detail.grid(row=3, column=0, sticky='ew', pady=(8, 0))
+        detail.columnconfigure(1, weight=1)
+        self.mod_preview_lbl = ttk.Label(detail, width=18, anchor='center')
+        self.mod_preview_lbl.grid(row=0, column=0, rowspan=3, padx=(0, 10), sticky='nw')
+        self.mod_detail_title = ttk.Label(detail, text=tr('未选择模组'), font=('TkDefaultFont', 10, 'bold'))
+        self.mod_detail_title.grid(row=0, column=1, sticky='w')
+        self.mod_detail_meta = ttk.Label(detail, text='', foreground='#555')
+        self.mod_detail_meta.grid(row=1, column=1, sticky='w', pady=(2, 4))
+        self.mod_detail_desc = ttk.Label(detail, text='', justify='left', wraplength=540)
+        self.mod_detail_desc.grid(row=2, column=1, sticky='nw')
+        self.wrap_labels.append(self.mod_detail_desc)
+        self.mod_status_lbl = ttk.Label(page, text='', foreground='#555', justify='left', wraplength=680)
+        self.mod_status_lbl.grid(row=4, column=0, sticky='w', pady=(6, 0))
+        self.wrap_labels.append(self.mod_status_lbl)
+
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(2, weight=1)
+        self.refresh_mods()
+
+    def _read_mod_settings(self):
+        try:
+            return mods_lib.read_config(MODS_CONFIG)
+        except (OSError, ValueError):
+            return [], [], {}
+
+    def _persist_mods(self):
+        mods_lib.save_config(MODS_CONFIG, self.mod_order, sorted(self.mod_disabled), self.mod_winners)
+
+    def _selected_mod_name(self):
+        sel = self.mod_tree.selection()
+        return sel[0] if sel else None
+
+    def refresh_mods(self, keep_selection=None):
+        if keep_selection is None:
+            keep_selection = self._selected_mod_name()
+        game = self.v['game_dir'].get().strip() or None
+        available = mods_lib.discover(MODS_DIR, game)
+        order, disabled, winners = self._read_mod_settings()
+        self.mod_winners = dict(winners)
+        chosen = list(dict.fromkeys(n for n in [*order, *available] if n in available))
+        self.mod_disabled = {n for n in disabled if n in available}
+        enabled_raw = [n for n in chosen if n not in self.mod_disabled]
+        enabled_names = mods_lib.resolve_order(MODS_DIR, enabled_raw, game)
+        self.mod_order = enabled_names + [n for n in chosen if n in self.mod_disabled]
+        self.mod_dep_issues = mods_lib.dependency_issues(MODS_DIR, enabled_names, game)
+        conflict_list = mods_lib.conflicts(MODS_DIR, enabled_names, game)
+        self.all_conflicts = conflict_list
+        self.mod_conflicts = {}
+        for path, owners in conflict_list:
+            winner = mods_lib.resolved_winner(path, owners, self.mod_winners)
+            for owner in owners:
+                self.mod_conflicts.setdefault(owner, []).append((path, winner))
+        self.mod_resolve_btn.config(state='normal' if conflict_list else 'disabled')
+        self.mod_tree.delete(*self.mod_tree.get_children())
+        for name in self.mod_order:
+            folder = MODS_DIR / name
+            info = mods_lib.mod_info(folder, game)
+            summary = mods_lib.mod_summary(folder, game)
+            parts = []
+            if summary['linkdata']:
+                parts.append(tr('槽位 {n}').format(n=summary['linkdata']))
+            if summary['textures']:
+                parts.append(tr('贴图 {n}').format(n=summary['textures']))
+            if summary['patches']:
+                parts.append(tr('补丁 {n}').format(n=summary['patches']))
+            if summary['files']:
+                parts.append(tr('文件 {n}').format(n=summary['files']))
+            c_count = len(self.mod_conflicts.get(name, ()))
+            self.mod_tree.insert('', 'end', iid=name, values=(
+                ' ' if name in self.mod_disabled else '✓',
+                info['name'],
+                info['version'],
+                ' · '.join(parts) or '-',
+                f'⚠ {c_count}' if c_count else '',
+            ))
+        if keep_selection and keep_selection in self.mod_order:
+            self.mod_tree.selection_set(keep_selection)
+        elif self.mod_order:
+            self.mod_tree.selection_set(self.mod_order[0])
+        self._on_mod_select()
+        status = tr('共 {total} 个模组（已启用 {enabled} 个，{conflicts} 处冲突）· 目录：{path}').format(
+            total=len(self.mod_order), enabled=len(enabled_names), conflicts=len(conflict_list), path=MODS_DIR)
+        missing = self.mod_dep_issues.get('missing_requires', [])
+        if missing:
+            pairs = ', '.join(f'{m}→{d}' for m, d in missing[:4])
+            status += '\n' + tr('缺少前置模组：{pairs}').format(pairs=pairs)
+        self.mod_status_lbl.config(text=status)
+
+    def _on_mod_select(self, _event=None):
+        name = self._selected_mod_name()
+        self.mod_preview_img = None
+        self.mod_preview_lbl.config(image='', text='')
+        if not name:
+            self.mod_detail_title.config(text=tr('未选择模组'))
+            self.mod_detail_meta.config(text='')
+            self.mod_detail_desc.config(text='')
+            return
+        game = self.v['game_dir'].get().strip() or None
+        info = mods_lib.mod_info(MODS_DIR / name, game)
+        self.mod_detail_title.config(text=info['name'])
+        meta = [tr('文件夹：{name}').format(name=name)]
+        if info['author']:
+            meta.append(tr('作者：{author}').format(author=info['author']))
+        if info['version']:
+            meta.append(tr('版本：{version}').format(version=info['version']))
+        self.mod_detail_meta.config(text='   |   '.join(meta))
+        desc = info['description']
+        conflicts = self.mod_conflicts.get(name, ())
+        if conflicts:
+            lines = [tr('冲突资源（当前生效）：')]
+            for path, winner in conflicts[:6]:
+                lines.append(f'  • {path} → {winner}')
+            if len(conflicts) > 6:
+                lines.append(tr('  … 还有 {n} 处').format(n=len(conflicts) - 6))
+            desc = (desc + '\n\n' if desc else '') + '\n'.join(lines)
+        self.mod_detail_desc.config(text=desc)
+        if info['image']:
+            try:
+                from PIL import Image, ImageTk
+                with Image.open(info['image']) as img:
+                    img.thumbnail((140, 100))
+                    self.mod_preview_img = ImageTk.PhotoImage(img.convert('RGBA'))
+                self.mod_preview_lbl.config(image=self.mod_preview_img)
+            except Exception:
+                self.mod_preview_lbl.config(text=tr('（预览失败）'))
+
+    def import_mod_ui(self):
+        source = filedialog.askopenfilename(title=tr('选择模组 .zip（取消则选择文件夹）'),
+                                            filetypes=[('ZIP', '*.zip'), (tr('所有文件'), '*.*')])
+        if not source:
+            source = filedialog.askdirectory(title=tr('选择模组文件夹'))
+        if not source:
+            return
+        try:
+            name = mods_lib.install_mod(source, MODS_DIR, self.v['game_dir'].get().strip() or None)
+        except (OSError, ValueError, RuntimeError) as error:
+            messagebox.showerror(TITLE, str(error))
+            return
+        self.refresh_mods(keep_selection=name)
+        self._persist_mods()
+        self.v['task'].set(tr('已导入模组：{name}').format(name=name))
+
+    def toggle_selected_mod(self):
+        name = self._selected_mod_name()
+        if not name:
+            return
+        if name in self.mod_disabled:
+            self.mod_disabled.remove(name)
+        else:
+            self.mod_disabled.add(name)
+        self._persist_mods()
+        self.refresh_mods(keep_selection=name)
+
+    def resolve_conflicts_dialog(self):
+        if not self.all_conflicts:
+            return
+        win = tk.Toplevel(self)
+        win.title(tr('解决模组冲突'))
+        win.transient(self)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.grid(sticky='nsew')
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(0, weight=1)
+        ttk.Label(frame, text=tr('只需为发生冲突的资源选择哪个模组生效，不用调整整个列表顺序：'),
+                  foreground='#555').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 8))
+        choices = {}
+        for i, (path, owners) in enumerate(self.all_conflicts, start=1):
+            ttk.Label(frame, text=path).grid(row=i, column=0, sticky='w', padx=(0, 12), pady=2)
+            cur = mods_lib.resolved_winner(path, owners, self.mod_winners)
+            var = tk.StringVar(value=cur)
+            box = ttk.Combobox(frame, textvariable=var, values=owners, state='readonly', width=28)
+            box.grid(row=i, column=1, sticky='ew', pady=2)
+            choices[path] = var
+        btns = ttk.Frame(frame)
+        btns.grid(row=len(self.all_conflicts) + 1, column=0, columnspan=2, sticky='e', pady=(10, 0))
+
+        def apply_choices():
+            for path, var in choices.items():
+                self.mod_winners[path.replace('\\', '/').casefold()] = var.get()
+            self._persist_mods()
+            self.refresh_mods()
+            win.destroy()
+
+        ttk.Button(btns, text=tr('取消'), command=win.destroy).pack(side='right')
+        ttk.Button(btns, text=tr('保存'), command=apply_choices).pack(side='right', padx=(0, 6))
+        frame.columnconfigure(1, weight=1)
+
+    def delete_selected_mod(self):
+        name = self._selected_mod_name()
+        if not name:
+            return
+        if not messagebox.askokcancel(TITLE, tr('删除模组「{name}」及其目录？此操作无法撤销。').format(name=name)):
+            return
+        target = MODS_DIR / name
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=False)
+        archive = MODS_DIR / f'{name}.zip'
+        if archive.is_file():
+            archive.unlink()
+        self.mod_order = [n for n in self.mod_order if n != name]
+        self.mod_disabled.discard(name)
+        self._persist_mods()
+        self.refresh_mods()
+
+    def open_mods_dir(self):
+        MODS_DIR.mkdir(parents=True, exist_ok=True)
+        open_path(MODS_DIR)
 
     def page_advanced(self, page):
         perf = ttk.Checkbutton(page, variable=self.v['perf_stats'], text=tr('每 10 秒写入日志'))
@@ -1290,7 +1564,7 @@ class Launcher(tk.Tk):
         lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
         if not messagebox.askokcancel(TITLE, tr(
                 '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
-                '不会修改 Steam 原文件。目前支持服装、坐骑、武器、基地建筑和地图；音乐还不能转换，'
+                '不会修改 Steam 原文件。支持服装、坐骑、武器、基地建筑、地图和音乐；少数格式不明的模型不能转换，'
                 '对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。').format(
                     src=res, lang=lang_names.get(lang, lang), count=count, out=out_dir)):
             return
@@ -1336,7 +1610,7 @@ class Launcher(tk.Tk):
             self.v['task'].set(tr('Steam DLC 转换完成'))
             messagebox.showinfo(TITLE, tr(
                 'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
-                '已设为当前 DLC 目录并保存。音乐 DLC 尚未支持，对应道具未放入列表。').format(
+                '已设为当前 DLC 目录并保存。不能转换的道具未放入列表，原因见 steam-dlc-convert.log。').format(
                     kept=self.dlc_summary.get('items_kept', 0), total=self.dlc_summary.get('items_total', 0),
                     packs=self.dlc_summary.get('packs', 0)))
 
@@ -1505,12 +1779,29 @@ class Launcher(tk.Tk):
             return RUNTIME
         return None
 
+    def set_build_progress(self, done, total):
+        def apply():
+            self.build_bar.stop()
+            self.build_bar.config(mode='determinate', maximum=max(1, total), value=done)
+        self.after(0, apply)
+
     def refresh_build_status(self):
         import toolchain
         exe = find_runtime_exe()
         tc = toolchain.Toolchain(TOOLCHAIN)
+        src_hash = toolchain.source_zip_hash(SOURCE_ZIP) if SOURCE_ZIP.is_file() else ''
+        built_hash = toolchain.runtime_source_hash(RUNTIME)
+        has_cache = toolchain.has_incremental_cache(BUILD_DIR)
+        if exe and src_hash and built_hash == src_hash:
+            runtime_text = tr('运行时：{}（与当前源代码一致，无需重新编译）').format(exe)
+        elif exe and src_hash and has_cache:
+            runtime_text = tr('运行时：{}（源代码已更新，可增量编译）').format(exe)
+        elif exe:
+            runtime_text = tr('运行时：{}').format(exe)
+        else:
+            runtime_text = tr('运行时：未安装')
         source = SOURCE_ZIP if SOURCE_ZIP.is_file() else (RUNTIME if self.source_dir() else tr('未找到'))
-        lines = [tr('运行时：{}').format(exe if exe else tr('未安装')),
+        lines = [runtime_text,
                  tr('工具链：{}').format(tr('已就绪 {}').format(TOOLCHAIN) if tc.ready() else tr('未下载（编译时自动下载）')),
                  tr('源代码：{}').format(source)]
         self.v['status'].set('\n'.join(lines))
@@ -1523,11 +1814,22 @@ class Launcher(tk.Tk):
         if not source:
             messagebox.showerror(TITLE, tr('找不到源代码（Source\\dw8xl-source.zip）。'))
             return
-        if not messagebox.askokcancel(TITLE, tr('将下载编译工具链（首次约 1.5 GB）并从源代码编译运行时，'
-                                                '首次需要 15–40 分钟。继续？')):
+        exe = find_runtime_exe()
+        tc = toolchain.Toolchain(TOOLCHAIN, self.cfg['mirror'])
+        src_hash = toolchain.source_zip_hash(SOURCE_ZIP) if SOURCE_ZIP.is_file() else ''
+        built_hash = toolchain.runtime_source_hash(RUNTIME)
+        has_cache = toolchain.has_incremental_cache(BUILD_DIR)
+        if exe and src_hash and built_hash == src_hash:
+            prompt = tr('当前已安装的运行时与源代码一致，通常无需重新编译。仍要重新检查并编译？')
+        elif tc.ready() and has_cache:
+            prompt = tr('将增量编译运行时（仅编译有改动的文件，通常只需几十秒至几分钟）。继续？')
+        else:
+            prompt = tr('将下载编译工具链（首次约 1.5 GB）并从源代码编译运行时，'
+                        '首次约需 5–15 分钟，之后更新仅需增量编译。继续？')
+        if not messagebox.askokcancel(TITLE, prompt):
             return
         self.save()
-        tc = toolchain.Toolchain(TOOLCHAIN, self.cfg['mirror'])
+        self.build_bar.config(mode='indeterminate', value=0)
         self.build_bar.start(12)
         self.build_button.config(state='disabled')
         self.build_tail.clear()
@@ -1543,12 +1845,16 @@ class Launcher(tk.Tk):
                 tc.install(self.log_build, self.set_task)
             else:
                 tc.set_mirror(self.log_build)
+                tc.ensure_packages(self.log_build, self.set_task)
             if source == BUILD_DIR:
                 self.set_task(tr('解压源代码 …'))
                 toolchain.unpack_source(SOURCE_ZIP, BUILD_DIR, self.log_build)
-            exe = toolchain.build(tc, source, self.log_build, self.set_task)
+            exe = toolchain.build(tc, source, self.log_build, self.set_task,
+                                  on_percent=self.set_build_progress)
             self.set_task(tr('安装运行时 …'))
             count, packages, _ = runtime_install.install_runtime(exe, RUNTIME, tc.clang_bin)
+            if src_hash:
+                toolchain.write_runtime_source_hash(RUNTIME, src_hash)
             self.log_build(f'Installed {RUNTIME / "bin" / "dw8xl-runtime.exe"} with {count} DLLs '
                            f'({packages} MSYS2 packages, licenses in Runtime\\licenses)')
             if dlss_setup.Setup(DATA).install(RUNTIME / 'bin', RUNTIME / 'licenses'):
@@ -1556,6 +1862,7 @@ class Launcher(tk.Tk):
 
         def done(error):
             self.build_bar.stop()
+            self.build_bar.config(mode='indeterminate', value=0)
             self.build_button.config(state='normal')
             self.refresh_build_status()
             if self.build_file:
@@ -1701,7 +2008,8 @@ class Launcher(tk.Tk):
         pad = {b: pad_codes[v.get()] for b, v in self.pad_vars.items() if pad_codes[v.get()] != PAD_SDL_DEFAULT[b]}
         self.cfg.update(game_dir=self.v['game_dir'].get().strip(), update_dir=self.v['update_dir'].get().strip(),
                         addcont_dir=self.v['addcont_dir'].get().strip(), voice_dir=self.v['voice_dir'].get().strip(),
-                        use_update=self.v['use_update'].get(), gamma=round(self.v['gamma'].get(), 2),
+                        use_update=self.v['use_update'].get(), mods_enabled=self.v['mods_enabled'].get(),
+                        gamma=round(self.v['gamma'].get(), 2),
                         vsync=self.v['vsync'].get(), keys={b: v.get() for b, v in self.key_vars.items()},
                         pad=pad, perf_stats=self.v['perf_stats'].get(), diagnostics=self.v['diagnostics'].get(),
                         gpu_checkpoints=self.v['gpu_checkpoints'].get(),
@@ -1771,6 +2079,9 @@ class Launcher(tk.Tk):
             env['SANCTUARY_VOICE_DIR'] = str(Path(voice_dir).resolve())
         # Particle buffers the CPU and GPU both write every frame (BufferCache shared regions).
         env['SANCTUARY_SHARED_BUFFERS'] = '1' if self.cfg.get('shared_memory', True) else '0'
+        env['SANCTUARY_MODS_ENABLED'] = '1' if self.cfg.get('mods_enabled', True) else '0'
+        env['SANCTUARY_MODS_DIR'] = str(MODS_DIR.resolve())
+        env['SANCTUARY_MODS_CONFIG'] = str(MODS_CONFIG.resolve())
         if self.cfg['perf_stats']:
             env.update(SANCTUARY_FRAME_STATS='1', SANCTUARY_PERF_DIAG='1', SANCTUARY_GPU_PROFILE='1')
         if self.cfg.get('gpu_checkpoints'):
@@ -1795,7 +2106,7 @@ class Launcher(tk.Tk):
                 problem=problem))
             return
         if not find_runtime_exe():
-            self.tabs.select(4)
+            self.tabs.select(self.build_tab)
             messagebox.showerror(TITLE, tr('还没有运行时程序（dw8xl-runtime.exe），请先在「编译运行时」页编译。'))
             return
         self.save()

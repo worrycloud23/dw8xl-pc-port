@@ -1031,3 +1031,57 @@ int runtime_pad_describe(void) {
     if (ready) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     return g!=NULL;
 }
+
+/* GitHub #56: on Windows USB, a DualSense routes ch 0-1 to the 3.5mm headphone jack by default
+ * and mutes the built-in speaker unless a HID effects state report enables audio_control (0x30)
+ * and sets ucSpeakerVolume. Restores 0x00 when controller speaker output is disabled. */
+void runtime_pad_set_speaker(int enable) {
+    static int ps5_speaker_active = 0;
+    static int ps5_error_logged = 0;
+    static SDL_JoystickID ps5_speaker_id = 0;
+    pthread_mutex_lock(&lock);
+    SDL_Gamepad *g = current_gamepad();
+    if (!g) {
+        ps5_speaker_active = 0;
+        ps5_speaker_id = 0;
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    if (SDL_GetGamepadType(g) != SDL_GAMEPAD_TYPE_PS5) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    SDL_JoystickID id = SDL_GetGamepadID(g);
+    if (enable) {
+        if (ps5_speaker_active && ps5_speaker_id == id) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        uint8_t state[47] = {0};
+        state[0] = 0x20 | 0x80; /* ucEnableBits1: speaker volume + audio control */
+        state[5] = 0x64;        /* ucSpeakerVolume: 100% (PCM gain already applied) */
+        state[7] = 0x30;        /* ucAudioEnableBits: built-in mono speaker */
+        if (SDL_SendGamepadEffect(g, state, (int)sizeof(state))) {
+            ps5_speaker_active = 1;
+            ps5_speaker_id = id;
+            ps5_error_logged = 0;
+            printf("Runtime: DualSense USB speaker routing -> built-in speaker\n");
+        } else if (!ps5_error_logged) {
+            ps5_error_logged = 1;
+            fprintf(stderr, "Runtime: DualSense speaker routing failed (%s)\n", SDL_GetError());
+        }
+    } else {
+        if (!ps5_speaker_active || ps5_speaker_id != id) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        uint8_t state[47] = {0};
+        state[0] = 0x80; /* ucEnableBits1: audio control */
+        state[7] = 0x00; /* ucAudioEnableBits: default 3.5mm headphone jack */
+        SDL_SendGamepadEffect(g, state, (int)sizeof(state));
+        ps5_speaker_active = 0;
+        ps5_speaker_id = 0;
+        printf("Runtime: DualSense USB speaker routing -> headphones (default)\n");
+    }
+    pthread_mutex_unlock(&lock);
+}

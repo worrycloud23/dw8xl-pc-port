@@ -1,6 +1,7 @@
+import sys
 import unittest
 
-import paths  # noqa: F401  (puts scripts/ on sys.path)
+import paths  # puts scripts/ on sys.path
 import guest_memory
 
 RAM_16_GB = 16303  # GlobalMemoryStatusEx on the reported 16 GB PC
@@ -47,6 +48,15 @@ class GuestMemoryTest(unittest.TestCase):
     def test_unknown_stream_memory_counts_as_cached(self):
         self.assertEqual(guest_memory.memory_warning('11200', RAM_16_GB, 'other'),
                          guest_memory.memory_warning('11200', RAM_16_GB, 'cached'))
+
+    def test_launcher_explains_refused_memory(self):
+        # The line of runtime_memory.c when Windows never gives the memory (exit code 21).
+        sys.path.insert(0, str(paths.ROOT / 'launcher'))
+        import exit_diagnosis
+        result = exit_diagnosis.diagnose(21, 'Runtime: no 6080 MiB of guest memory yet (error 1450), trying again\n'
+                                         'STOP: cannot create 6080 MiB of guest memory (error 1450, 40 tries); '
+                                         'is the page file large enough?\n')
+        self.assertEqual(result.reason, exit_diagnosis.tr('内存不足，游戏无法继续。'))
 
 
 if __name__ == '__main__':

@@ -246,15 +246,35 @@ static int host_protect(uintptr_t address, uint64_t size, int prot) {
 }
 /* Released pages read as zero when reused, like the memfd's punched holes. */
 static void host_discard(uint64_t phys, uint64_t size) { memset(backing_base+phys,0,size); }
-/* Direct memory occupies [0,POOL_SIZE) of the section, flexible memory [POOL_SIZE,+FLEX_SPAN). */
+/* Direct memory occupies [0,POOL_SIZE) of the section, flexible memory [POOL_SIZE,+FLEX_SPAN).
+ * Windows can refuse this much memory for a moment (error 1450, or 1455 while the page file grows)
+ * and give it right after. The game does not check its first allocations and crashes on a refused
+ * one (GitHub #57), so wait for the memory, and stop with the reason when it does not come. */
+#define POOL_TRIES 40
+#define POOL_RETRY_MS 250
 static int pool(void) {
     if (backing_base) return 0;
     runtime_memory_reserve();
     uint64_t bytes=POOL_SIZE+FLEX_SPAN;
-    section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
-    if (!section) { fprintf(stderr,"Runtime: cannot create %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",bytes>>20,GetLastError()); return -1; }
-    backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
-    return backing_base ? 0 : -1;
+    for (int tries=1;;++tries) {
+        section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
+        if (section) backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
+        if (backing_base) {
+            if (tries>1) fprintf(stderr,"Runtime: guest memory created on try %d\n",tries);
+            return 0;
+        }
+        DWORD error=GetLastError();
+        if (section) { CloseHandle(section); section=NULL; }
+        if (tries==1)
+            fprintf(stderr,"Runtime: no %" PRIu64 " MiB of guest memory yet (error %lu), trying again\n",bytes>>20,error);
+        if (tries==POOL_TRIES) {
+            fprintf(stderr,"STOP: cannot create %" PRIu64 " MiB of guest memory (error %lu, %d tries); is the page file large enough?\n",
+                    bytes>>20,error,tries);
+            runtime_log_drain();
+            _exit(21); /* no destructors: GPU threads are running */
+        }
+        Sleep(POOL_RETRY_MS);
+    }
 }
 #else
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */

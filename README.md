@@ -44,6 +44,7 @@ It builds on [SanctuaryPort](https://github.com/CaduGimenes/SanctuaryPort) (nati
   using motion vectors for the camera and for every character.
 - **Frame generation** with FSR 3 (60 → ~120 FPS on high refresh rate displays).
 - **In-game settings menu** (`Insert`), borderless / windowed / exclusive fullscreen, FXAA, RCAS sharpening.
+- **DLC & mod system**: unpacked PS4 DLC and launcher Steam DLC conversion (costumes, weapons, mounts, base buildings, maps, music); non-destructive mod manager (`LINKDATA0..3` slot overrides, `textures/*.dds`, `patches/*.xml`, loose files, conflict checks). See [docs/MODDING.md](docs/MODDING.md) and the AI Agent Skill at [`skills/dw8xl-modding/SKILL.md`](skills/dw8xl-modding/SKILL.md).
 
 ## Status
 

@@ -8,6 +8,7 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
     (void)table; (void)count; (void)name;
     return 0;
 }
+void runtime_pad_set_speaker(int enable) { (void)enable; }
 
 static int near(float a, float b) { return fabsf(a-b)<1e-3f; }
 
