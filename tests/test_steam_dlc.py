@@ -1296,10 +1296,14 @@ def test_conversion_meta_and_status(tmp_path, monkeypatch):
     dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', tmp_path / 'GameData')
     assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'current'
 
-    # Stale fingerprint is 'outdated'.
+    # Changing fingerprint alone (e.g. non-conversion helper edits) stays 'current',
+    # while an older converter_version is reported 'outdated'.
     stale_path = steam_out / dlc.STAMP_NAME
     stale = json.loads(stale_path.read_text(encoding='utf-8'))
     stale['converter_fingerprint'] = 'v1-000000000000'
+    stale_path.write_text(json.dumps(stale), encoding='utf-8')
+    assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'current'
+    stale['converter_version'] = dlc.CONVERTER_VERSION - 1
     stale_path.write_text(json.dumps(stale), encoding='utf-8')
     assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'outdated'
 
@@ -1452,3 +1456,145 @@ def test_dw8e_index_validation_and_fallback(tmp_path):
     assert dlc.conversion_status(steam_out, None, dw8e_dir=empty_dir) == 'current'
     dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', tmp_path / 'GameData', dw8e=root)
     assert dlc.conversion_status(steam_out, None, dw8e_dir=root) == 'current'
+
+
+def test_dw8e_split_bone_palettes_limits_to_32(tmp_path):
+    # Synthetic PS4 officer model with FM1G, a NUNO-style submesh 0 (pal 0) + unused partner
+    # palette (pal 1), and a 48-bone skinned submesh 1 (pal 2) with FLOAT3 weights, UBYTE4
+    # BLENDINDICES, 24 triangles spanning all 48 bones, and drawn + SHADOW groups.
+    num_bones = 48
+    orig_pal = [struct.pack('<3I', b, 0, b + 100) for b in range(num_bones)]
+    partner0 = struct.pack('<3I', 777, 1, 1)
+    partner1 = struct.pack('<3I', 888, 2, 2)
+    verts0 = [struct.pack('<3f3f3f4B2f', 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0)] * 3
+    verts = []
+    for vi in range(72):
+        b0 = vi % num_bones
+        b1 = (vi + 1) % num_bones
+        if vi % 2 == 0:
+            w = (0.75, 0.25, 0.0)
+            inds = (b0 * 3, b1 * 3, 99, 123)  # stale nonzero indices on 0-weight slots
+        else:
+            b2 = (vi + 2) % num_bones
+            b3 = (vi + 3) % num_bones
+            w = (0.4, 0.3, 0.2)  # implicit w3 = 0.1
+            inds = (b0 * 3, b1 * 3, b2 * 3, b3 * 3)
+        verts.append(struct.pack('<3f3f3f4B2f', float(vi), 0.0, 0.0, 0.0, 0.0, 1.0, *w, *inds, 0.5, 0.5))
+    stride = 48
+    vb0 = struct.pack('<4I', 0, stride, len(verts0), 0) + b''.join(verts0)
+    vb1 = struct.pack('<4I', 0, stride, len(verts), 0) + b''.join(verts)
+    attrs_raw = (struct.pack('<I', 5) +
+                 struct.pack('<4H', 0, 0, dlc.FLOAT3, 0) +
+                 struct.pack('<4H', 0, 12, dlc.FLOAT3, 3) +
+                 struct.pack('<4H', 0, 24, dlc.FLOAT3, 1) +
+                 struct.pack('<4H', 0, 36, 5, 2) +
+                 struct.pack('<4H', 0, 40, dlc.FLOAT2, 5))
+    layouts_raw = struct.pack('<I1I', 1, 0) + attrs_raw + struct.pack('<I1I', 1, 1) + attrs_raw
+    pal_bytes = (struct.pack('<I', 1) + partner0 +
+                 struct.pack('<I', 1) + partner1 +
+                 struct.pack('<I', num_bones) + b''.join(orig_pal))
+    ib0 = struct.pack('<3I', 3, 16, 0) + struct.pack('<3H', 0, 1, 2) + b'\x00\x00'
+    indices = tuple(range(72))
+    ib1 = struct.pack('<3I', len(indices), 16, 0) + struct.pack('<%dH' % len(indices), *indices)
+    sm0 = struct.pack('<14I', 53, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 3, 0, 3)
+    sm1 = struct.pack('<14I', 53, 1, 2, 0, 3, 0, 0, 1, 1, 3, 0, len(verts), 0, len(indices))
+    g0 = (struct.pack('<9I', 0, 0, 0, 2, 0, 0, 1, 0xffffffff, 0) +
+          b'PBAS-ACN'.ljust(16, b'\0') + struct.pack('<4I', 0, 0xffffffff, 1, 0) +
+          b'PBB-ANSss'.ljust(16, b'\0') + struct.pack('<4I', 0, 0xffffffff, 1, 1))
+    g1 = (struct.pack('<9I', 0, 1, 0, 2, 0, 0, 1, 0xffffffff, 0) +
+          b'SDCTH'.ljust(16, b'\0') + struct.pack('<4I', 0, 0xffffffff, 1, 0) +
+          b'SHADOW'.ljust(16, b'\0') + struct.pack('<4I', 0, 0xffffffff, 1, 1))
+    fm1g = bytearray(204)
+    fm1g[0:8] = b'FM1G3200'
+    struct.pack_into('<I', fm1g, 8, 204)
+    struct.pack_into('<11I', fm1g, 52, 2, 2, 2, 3, 50, 2, 2, 2, 2, 4, 4)
+    parts = [
+        section(0x10002, 1, struct.pack('<4I6H', 0, 1, 1, 0, 0, 0, 1, 4, 4, 4)),
+        section(0x10004, 2, vb0 + vb1),
+        section(0x10005, 2, layouts_raw),
+        section(0x10006, 3, pal_bytes),
+        section(0x10007, 2, ib0 + ib1),
+        section(0x10008, 2, sm0 + sm1),
+        section(0x10009, 2, g0 + g1),
+    ]
+    body = b'PS4\x00' + bytes(28) + struct.pack('<I', len(parts)) + b''.join(parts)
+    geom = b'GM1G4400' + struct.pack('<I', 12 + len(body)) + body
+    m1g = b'_M1G6300' + struct.pack('<4I', 24 + len(fm1g) + len(geom), 24, 0, 2) + bytes(fm1g) + geom
+    raw = dlc.join([m1g, _ps4_dummy_g1t('officer')], align=16)
+
+    path = tmp_path / 'e38010.bin'
+    path.write_bytes(raw)
+    out = dlc.load_dw8e_model(('file', str(path)), kind='officer')
+    out_m1g = dlc.model_parts(out)[0]
+    out_secs = dlc.model_sections(out_m1g)[1]
+    out_fm = next(s for s in out_secs if s[:4] == b'FM1G')
+    out_gm = next(s for s in out_secs if s[:4] == b'GM1G')
+    oparts, _ = dlc.split_geometry(out_gm)
+    opmap = {p[0]: p for p in oparts}
+
+    # Parse output palettes: partner palettes 0 & 1 stay untouched, and all palettes <= 32.
+    op_data = opmap[0x10006][2]
+    at, out_pals = 0, []
+    for _ in range(opmap[0x10006][1]):
+        cnt, = struct.unpack_from('<I', op_data, at)
+        at += 4
+        assert cnt <= dlc.MAX_PS4_BONES
+        out_pals.append([op_data[at + 12 * k:at + 12 * (k + 1)] for k in range(cnt)])
+        at += 12 * cnt
+    assert out_pals[0] == [partner0] and out_pals[1] == [partner1]
+    assert len(out_pals) >= 4
+
+    # Both drawn and SHADOW groups must keep submesh 0 at (0,) and expand submesh 1 identically.
+    og = opmap[0x10009][2]
+    gat, group_ids, mesh_cnt, id_sum = 0, [], 0, 0
+    for _ in range(opmap[0x10009][1]):
+        hdr = struct.unpack_from('<9I', og, gat)
+        gat += 36
+        for _ in range(hdr[3] + hdr[4]):
+            mesh_cnt += 1
+            num, = struct.unpack_from('<I', og, gat + 24)
+            ids = struct.unpack_from('<%dI' % num, og, gat + 28)
+            group_ids.append(ids)
+            id_sum += num
+            gat += 28 + 4 * num
+    assert group_ids[0] == (0,) and group_ids[2] == (0,)
+    assert group_ids[1] == group_ids[3] and len(group_ids[1]) >= 2
+
+    # FM1G[13:24] must match the rebuilt GM1G counts exactly.
+    obufs, olayouts = dlc.vertex_data(opmap)
+    oibs = dlc.index_buffers(opmap)
+    osubs = [struct.unpack_from('<14I', opmap[0x10008][2], 56 * k) for k in range(opmap[0x10008][1])]
+    expected_fm = (len(obufs), len(olayouts), sum(len(u) for u, _ in olayouts),
+                   len(out_pals), sum(len(p) for p in out_pals),
+                   len(oibs), len(osubs), len(osubs),
+                   opmap[0x10009][1], mesh_cnt, id_sum)
+    assert struct.unpack_from('<11I', out_fm, 52) == expected_fm
+
+    # Verify triangle count preserved and every vertex of split submesh 1 maps to orig_pal entries.
+    total_indices = 0
+    seen_orig_verts = set()
+    for sm_i, sm in enumerate(osubs):
+        if sm_i == 0:
+            assert sm[2] == 0
+            continue
+        pal = out_pals[sm[2]]
+        used, _attrs = olayouts[sm[1]]
+        hdr, vb_out = obufs[used[0]]
+        ib_out = oibs[sm[7]][sm[12]:sm[12] + sm[13]]
+        total_indices += len(ib_out)
+        for ni in ib_out:
+            pos_x = struct.unpack_from('<f', vb_out, hdr[1] * ni)[0]
+            vi = int(round(pos_x))
+            seen_orig_verts.add(vi)
+            w = struct.unpack_from('<3f', vb_out, hdr[1] * ni + 24)
+            ws = (w[0], w[1], w[2], max(0.0, 1.0 - sum(w)))
+            inds = struct.unpack_from('<4B', vb_out, hdr[1] * ni + 36)
+            expected_inds = (vi % num_bones * 3, (vi + 1) % num_bones * 3,
+                             (vi + 2) % num_bones * 3, (vi + 3) % num_bones * 3)
+            for k in range(4):
+                if ws[k] > 1e-5:
+                    assert inds[k] % 3 == 0 and inds[k] // 3 < len(pal)
+                    assert pal[inds[k] // 3] == orig_pal[expected_inds[k] // 3]
+                else:
+                    assert inds[k] == 0
+    assert total_indices == 72 and len(seen_orig_verts) == 72

@@ -86,8 +86,11 @@ python scripts/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\link
 # Scaffold a new mod folder
 python scripts/mod_tool.py init UserData\mods\my-mod --name "My Mod" --author "You" --version "1.0"
 
-# Validate a mod folder or .zip (supports --json)
+# Validate a mod folder or .zip (structure, DDS, XML, settings/Params cross-check, PS4 32-bone limit; supports --json)
 python scripts/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
+
+# Validate and pack into a distributable .zip (skips .git, __pycache__, *.pyc, etc.)
+python scripts/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
 
 # Convert loose PC model files (_M1G/.g1m + BC1/BC3 .dds) into a PS4 model pack
 python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer

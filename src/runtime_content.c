@@ -1,6 +1,9 @@
 /* Offline AppContent provider for the configured base-game profile.
  * Add-ons are unpacked folders the player chose, mounted read-only; no packages, downloads or
  * license emulation. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include "runtime.h"
 #include <pthread.h>

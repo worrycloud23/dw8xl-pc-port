@@ -66,7 +66,7 @@ def build_launcher(python, out):
         env['PATH'] = str(Path(base) / 'Library' / 'bin') + os.pathsep + env.get('PATH', '')
     subprocess.run([python, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
                     '--name', 'DW8XL', '--icon', str(ROOT / 'launcher' / 'dw8xl.ico'),
-                    '--paths', str(ROOT / 'scripts'), '--distpath', str(out), '--workpath', str(work / 'build'),
+                    '--paths', str(ROOT / 'scripts'), '--paths', str(ROOT / 'launcher'), '--distpath', str(out), '--workpath', str(work / 'build'),
                     '--specpath', str(work), *hidden, *collect,
                     str(ROOT / 'launcher' / 'dw8xl_launcher.pyw')], check=True, env=env)
 

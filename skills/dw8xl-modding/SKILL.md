@@ -71,12 +71,13 @@ python scripts/mod_tool.py pack-koei work/7602_edited.bin -o UserData/mods/my-mo
 ```
 `scripts/mods.py` automatically detects Koei chunked-zlib (`flags=1`) and reads the unpacked size from the header.
 
-### 5. Validate and check conflicts
+### 5. Validate, check conflicts, and pack for distribution
 ```bash
 python scripts/mod_tool.py validate UserData/mods/my-mod --game <GameData> --json
 python scripts/mod_tool.py conflicts UserData/mods --config UserData/mods.json --game <GameData> --json
+python scripts/mod_tool.py pack UserData/mods/my-mod -o dist/my-mod.zip --game <GameData>
 ```
-Fix every item in `errors` before asking the user to launch the game.
+`validate` also verifies `mod.json` `settings`/`requires`/`conflicts`/`preview`, cross-checks `settings` keys against `patches/*.xml` `Params=`, and rejects `_M1G` bone palettes exceeding the PS4 32-bone limit. Fix every item in `errors` before asking the user to launch the game. The launcher's **Mods** tab also provides search/filtering, right-click actions, **New mod…**, **Validate**, and **Export .zip…**.
 
 ## Critical DW8XL Pitfalls
 

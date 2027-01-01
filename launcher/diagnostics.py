@@ -114,35 +114,77 @@ def registry_values(path, names):
 
 
 def memory_gb():
-    if os.name != 'nt':
-        return None
-    import ctypes
+    if os.name == 'nt':
+        import ctypes
 
-    class Status(ctypes.Structure):
-        _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
-            (n, ctypes.c_ulonglong) for n in ('total', 'free', 'page_total', 'page_free', 'virtual_total',
-                                              'virtual_free', 'extended')]
-    status = Status(length=ctypes.sizeof(Status))
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return None
-    return status.total / 2 ** 30, status.free / 2 ** 30
+        class Status(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong) for n in ('total', 'free', 'page_total', 'page_free', 'virtual_total',
+                                                  'virtual_free', 'extended')]
+        status = Status(length=ctypes.sizeof(Status))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return status.total / 2 ** 30, status.free / 2 ** 30
+    try:
+        info = {}
+        for line in Path('/proc/meminfo').read_text(encoding='utf-8', errors='replace').splitlines():
+            key, sep, rest = line.partition(':')
+            if sep and key in ('MemTotal', 'MemAvailable', 'MemFree'):
+                parts = rest.split()
+                if parts and parts[0].isdigit():
+                    info[key] = int(parts[0]) * 1024
+        total = info.get('MemTotal')
+        free = info.get('MemAvailable', info.get('MemFree'))
+        if total:
+            return total / 2 ** 30, (free or 0) / 2 ** 30
+    except OSError:
+        pass
+    return None
+
+
+def _linux_os_name():
+    try:
+        for line in Path('/etc/os-release').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('PRETTY_NAME='):
+                return line.split('=', 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return platform.platform()
+
+
+def _linux_cpu_name():
+    try:
+        for line in Path('/proc/cpuinfo').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.lower().startswith('model name') and ':' in line:
+                return line.split(':', 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor()
 
 
 def pc_summary():
-    lines = [f'Windows: {platform.platform()}']
-    cpu = registry_values(r'HARDWARE\DESCRIPTION\System\CentralProcessor\0', ['ProcessorNameString'])
-    lines.append(f"CPU: {cpu[0]['ProcessorNameString'].strip() if cpu else platform.processor()}"
-                 f' ({os.cpu_count()} threads)')
+    if os.name == 'nt':
+        lines = [f'Windows: {platform.platform()}']
+        cpu = registry_values(r'HARDWARE\DESCRIPTION\System\CentralProcessor\0', ['ProcessorNameString'])
+        lines.append(f"CPU: {cpu[0]['ProcessorNameString'].strip() if cpu else platform.processor()}"
+                     f' ({os.cpu_count()} threads)')
+        memory = memory_gb()
+        if memory:
+            lines.append(f'Memory: {memory[0]:.1f} GB, {memory[1]:.1f} GB free')
+        for gpu in registry_values(r'SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}',
+                                   ['DriverDesc', 'DriverVersion', 'DriverDate', 'HardwareInformation.qwMemorySize']):
+            if 'DriverDesc' not in gpu:
+                continue
+            size = gpu.get('HardwareInformation.qwMemorySize')
+            lines.append(f"GPU: {gpu['DriverDesc']}, driver {gpu.get('DriverVersion', '?')} ({gpu.get('DriverDate', '?')})"
+                         + (f', {size / 2 ** 30:.1f} GB' if isinstance(size, int) and size else ''))
+        return lines
+    lines = [f'OS: {_linux_os_name()}']
+    cpu_name = _linux_cpu_name()
+    lines.append(f"CPU: {cpu_name or 'unknown'} ({os.cpu_count()} threads)")
     memory = memory_gb()
     if memory:
         lines.append(f'Memory: {memory[0]:.1f} GB, {memory[1]:.1f} GB free')
-    for gpu in registry_values(r'SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}',
-                               ['DriverDesc', 'DriverVersion', 'DriverDate', 'HardwareInformation.qwMemorySize']):
-        if 'DriverDesc' not in gpu:
-            continue
-        size = gpu.get('HardwareInformation.qwMemorySize')
-        lines.append(f"GPU: {gpu['DriverDesc']}, driver {gpu.get('DriverVersion', '?')} ({gpu.get('DriverDate', '?')})"
-                     + (f', {size / 2 ** 30:.1f} GB' if isinstance(size, int) and size else ''))
     return lines
 
 
@@ -183,10 +225,22 @@ def redactor(app, data, config):
     return Redactor(folders, users)
 
 
-def create(app, data, config, runtime_exe=None, now=None):
+def create(app, data, config, runtime_exe=None, now=None, version=None):
     """Writes <data>/diagnostics/DW8XL-diagnostics-<time>.zip and returns its path. A file that is
     missing or cannot be read is named in summary.txt instead of stopping the package."""
+    app = Path(app)
     data = Path(data)
+    if version is None:
+        try:
+            import sys
+            ver_root = app / 'Runtime' if (app / 'Runtime' / 'VERSION').is_file() else app
+            scripts_dir = str(ver_root / 'scripts')
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import port_version
+            version = port_version.get_version(ver_root)
+        except Exception:
+            version = 'unknown'
     redact = redactor(app, data, config)
     texts, notes = {}, []
 
@@ -210,6 +264,7 @@ def create(app, data, config, runtime_exe=None, now=None):
     now = now or time.localtime()
     first = texts.get('run.log', '').split('\n', 1)[0]
     summary = [f"DW8XL diagnostics, {time.strftime('%Y-%m-%d %H:%M:%S', now)}",
+               f"Version: {version}",
                f"Last run: {first or 'no log'}",
                f"Runtime: {'installed' if runtime_exe else 'not built yet'}", ''] + pc_summary() + ['']
     for key, name in FOLDERS:

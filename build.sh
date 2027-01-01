@@ -82,7 +82,11 @@ if ! { command -v pkg-config >/dev/null && pkg-config --exists vulkan sdl3 zlib 
     if [[ -z ${SANCTUARY_IN_NIX_SHELL:-} ]] && command -v nix-shell >/dev/null; then
         exec env SANCTUARY_IN_NIX_SHELL=1 nix-shell shell.nix --run "bash build.sh $*"
     fi
-    echo 'Need pkg-config with vulkan, sdl3 and zlib, cmake and ninja (see shell.nix).' >&2; exit 1
+    echo 'Need pkg-config with vulkan, sdl3 and zlib, cmake and ninja (see docs/LINUX.md or shell.nix).' >&2
+    echo '  SteamOS/Arch: pacman -S cmake ninja pkgconf vulkan-icd-loader vulkan-headers sdl3 fmt boost robin-map xxhash ffmpeg zydis glslang zlib' >&2
+    echo '  Ubuntu/Debian: apt install gcc g++ cmake ninja-build pkg-config glslang-tools libvulkan-dev libfmt-dev libboost-dev robin-map-dev libxxhash-dev libzydis-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev zlib1g-dev (+ SDL3)' >&2
+    echo '  Fedora: dnf install gcc gcc-c++ cmake ninja-build pkgconf-pkg-config glslang vulkan-headers vulkan-loader-devel fmt-devel boost-devel tsl-robin-map-devel xxhash-devel zydis-devel ffmpeg-free-devel zlib-devel SDL3-devel' >&2
+    exit 1
 fi
 read -r -a includes <<< "$(pkg-config --cflags vulkan sdl3 libavcodec libavutil libswscale zlib)"
 read -r -a libraries <<< "$(pkg-config --libs vulkan sdl3 libavcodec libavutil libswscale zlib)"
@@ -103,13 +107,46 @@ if [[ -e gpu/third_party/fsr-vulkan/.git ]]; then
         fi
     done
 fi
-cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANCTUARY_PGO="$pgo" \
-    -DSANCTUARY_LTO="${SANCTUARY_LTO:-ON}" -DSANCTUARY_PGO_DIR="$PWD/pgo" >/dev/null
-echo "GPU library: PGO $pgo, LTO ${SANCTUARY_LTO:-ON}"
+debug_info=${SANCTUARY_DEBUG_INFO:-OFF}
+lto=${SANCTUARY_LTO:-OFF}
+pch=${SANCTUARY_PCH:-ON}
+case "${debug_info,,}" in
+    on|1|true)
+        cmake_build_args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo)
+        build_type=RelWithDebInfo
+        ;;
+    *)
+        cmake_build_args=(-DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG")
+        build_type=Release
+        ;;
+esac
+CXX=${CXX:-$(command -v c++ || command -v g++ || true)}
+if [[ -z $CXX ]]; then echo 'Install G++/Clang++ or set CXX.' >&2; exit 1; fi
+cc_ver=$("$CC" --version 2>/dev/null | head -n1 || true)
+cfg_sig="type=${build_type};debug=${debug_info};pgo=${pgo};lto=${lto};pch=${pch};cc=${cc_ver}"
+cfg_file=out/gpu/.sanctuary-cmake-config
+if [[ ${SANCTUARY_RECONFIGURE:-0} == 1 || ! -f out/gpu/build.ninja || ! -f "$cfg_file" || "$(cat "$cfg_file" 2>/dev/null || true)" != "$cfg_sig" ]]; then
+    cmake -S gpu -B out/gpu -G Ninja "${cmake_build_args[@]}" -DSANCTUARY_PGO="$pgo" \
+        -DSANCTUARY_LTO="$lto" -DSANCTUARY_PCH="$pch" -DSANCTUARY_PGO_DIR="$PWD/pgo" >/dev/null
+    printf '%s\n' "$cfg_sig" > "$cfg_file"
+    echo "GPU library: ${build_type}, PGO ${pgo}, LTO ${lto}, PCH ${pch} (configured)"
+else
+    echo "GPU library: ${build_type}, PGO ${pgo}, LTO ${lto}, PCH ${pch} (incremental)"
+fi
+ninja_args=()
+if [[ -n ${SANCTUARY_JOBS:-} && ${SANCTUARY_JOBS} =~ ^[0-9]+$ && ${SANCTUARY_JOBS} -gt 0 ]]; then
+    ninja_args+=(-j "$SANCTUARY_JOBS")
+fi
 # A failed GPU build must stop here: an older libsanctuarygpu.so would otherwise be used silently.
-if ! ninja -C out/gpu sanctuarygpu > out/gpu-build.log 2>&1; then
-    grep -v '^\[' out/gpu-build.log | tail -40 >&2
-    echo 'GPU library build failed (full log: out/gpu-build.log)' >&2; exit 1
+if [[ ${SANCTUARY_BUILD_PROGRESS:-0} == 1 ]]; then
+    if ! NINJA_STATUS="[%f/%t] " ninja -C out/gpu "${ninja_args[@]}" sanctuarygpu 2>&1 | tee out/gpu-build.log; then
+        echo 'GPU library build failed (full log: out/gpu-build.log)' >&2; exit 1
+    fi
+else
+    if ! ninja -C out/gpu "${ninja_args[@]}" sanctuarygpu > out/gpu-build.log 2>&1; then
+        grep -v '^\[' out/gpu-build.log | tail -40 >&2
+        echo 'GPU library build failed (full log: out/gpu-build.log)' >&2; exit 1
+    fi
 fi
 # $ORIGIN/gpu: packaged copies keep the library next to the binary without patching it.
 gpu=(-Lout/gpu -lsanctuarygpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu" -rdynamic)
@@ -134,15 +171,19 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
 # NGS2 (C++, src/ngs2; CMake builds it on Windows): the probe links libstdc++ for it.
-CXX=${CXX:-$(command -v c++ || command -v g++ || true)}
 mkdir -p out/ngs2
 ngs2=()
 for source in src/ngs2/*.cpp; do
-    ngs2+=("out/ngs2/$(basename "${source%.cpp}").o")
-    "$CXX" -std=c++20 -O2 -g -Ithird_party/LibAtrac9/C/src -c "$source" -o "${ngs2[-1]}"
+    obj="out/ngs2/$(basename "${source%.cpp}").o"
+    ngs2+=("$obj")
+    if [[ ! -f "$obj" || "$source" -nt "$obj" ]]; then
+        "$CXX" -std=c++20 -O2 -g -Ithird_party/LibAtrac9/C/src -c "$source" -o "$obj"
+    fi
 done
 # isa_emulate runs inside guest code: no XMM/YMM.
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o out/isa_emulate.o
+if [[ ! -f out/isa_emulate.o || src/isa_emulate.c -nt out/isa_emulate.o ]]; then
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o out/isa_emulate.o
+fi
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" "${miniz_inc[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/cpu_check.c src/vulkan_smoke.c out/isa_emulate.o src/isa_rewrite.c "${ngs2[@]}" out/libatrac9.a "${miniz_lib[@]}" -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o out/dw8xl-runtime
 echo "Built $PWD/out/dw8xl-runtime"
 # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.

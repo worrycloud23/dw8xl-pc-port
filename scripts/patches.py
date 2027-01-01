@@ -599,6 +599,17 @@ def available_patches(xml, app_version):
     return {m.get('Name') for m in metas if not declared_params(m)} | set(patch_presets(metas))
 
 
+def parameterised_available(xml, app_version, params):
+    """Names of parameterised patches for this app version whose declared Params are all
+    supplied by `params` (e.g. from mod.json settings)."""
+    if not params:
+        return set()
+    supplied=set(params)
+    metas=[m for m in ET.parse(xml).getroot().iter('Metadata') if m.get('AppVer')==app_version]
+    return {m.get('Name') for m in metas
+            if declared_params(m) and set(declared_params(m))<=supplied}
+
+
 # A chosen resolution patch replaces a game's texture fix when it has one (both resize the video
 # arena: enable one, never both).
 EXCLUSIVE_PREFIX='Resolution Patch'

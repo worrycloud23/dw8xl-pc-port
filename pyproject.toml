@@ -1,0 +1,14 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+    ".git",
+    "build",
+    "dist",
+    "dump",
+    "gpu",
+    "out",
+    "third_party",
+    "toolchain",
+    "tools/local",
+    "user",
+]

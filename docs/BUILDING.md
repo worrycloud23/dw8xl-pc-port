@@ -1,6 +1,6 @@
 # 编译 / Building
 
-目前只支持 Windows 10/11 x64，使用 MSYS2 的 CLANG64 环境编译。
+Windows 10/11 x64 使用 MSYS2 CLANG64 环境编译；Linux / SteamOS（Steam Deck）实验性构建与使用说明请见 [LINUX.zh-CN.md](LINUX.zh-CN.md) / [LINUX.md](LINUX.md)。
 
 ## 1. 安装工具链
 

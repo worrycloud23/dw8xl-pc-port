@@ -9,6 +9,7 @@ for automation and AI coding agents.
 import argparse
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -21,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mods  # noqa: E402
+import slot_catalog  # noqa: E402
 import steam_dlc as dlc  # noqa: E402
 
 PACK_INDEX = {
@@ -301,25 +303,187 @@ def cmd_import_dw8e(args):
     return 0
 
 
-def cmd_init(args):
-    target = Path(args.mod_dir)
+def init_mod(mod_dir, name, author='', version='1.0', desc=''):
+    """Creates a clean mod directory scaffold and returns its Path."""
+    target = Path(mod_dir)
     if target.exists() and any(target.iterdir()):
         raise ValueError(f'{target} already exists and is not empty')
     for sub in ('linkdata/LINKDATA1', 'textures', 'patches'):
         (target / sub).mkdir(parents=True, exist_ok=True)
     meta = {
-        'name': args.name,
-        'author': args.author,
-        'version': args.version,
-        'description': args.desc,
+        'name': name,
+        'author': author,
+        'version': version,
+        'description': desc,
     }
     (target / 'mod.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2) + '\n',
                                       encoding='utf-8', newline='\n')
     (target / 'README.md').write_text(
-        f'# {args.name}\n\n{args.desc or "A DW8XL PC Port mod."}\n',
+        f'# {name}\n\n{desc or "A DW8XL PC Port mod."}\n',
         encoding='utf-8', newline='\n')
+    return target
+
+
+def cmd_init(args):
+    target = init_mod(args.mod_dir, args.name, args.author, args.version, args.desc)
     print(f'Created mod scaffold at {target}')
     return 0
+
+
+_PACK_SKIP_DIRS = {'.git', '__pycache__'}
+_PACK_SKIP_FILES = {'.ds_store', 'thumbs.db'}
+_PACK_SKIP_SUFFIXES = {'.pyc', '.pyo'}
+
+
+def pack_mod(mod_dir, output_zip, validate=True, game_dir=None):
+    """Validates (by default) and packs `mod_dir` into a distributable `<mod_name>/...` .zip.
+    Returns `(file_count, total_uncompressed_bytes)`."""
+    src = Path(mod_dir).resolve()
+    if not src.is_dir():
+        raise FileNotFoundError(f'Not a directory: {src}')
+    if validate:
+        report = _validate_folder(src, game_dir)
+        if not report['ok']:
+            raise ValueError('Mod validation failed:\n  - ' + '\n  - '.join(report['errors']))
+    out = Path(output_zip)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f'{out.name}.tmp.{os.getpid()}')
+    count = 0
+    total_bytes = 0
+    prefix = src.name
+    try:
+        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for directory, dirs, files in os.walk(src, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d.lower() not in _PACK_SKIP_DIRS)
+                dp = Path(directory)
+                for fname in sorted(files):
+                    low = fname.lower()
+                    if low in _PACK_SKIP_FILES or Path(fname).suffix.lower() in _PACK_SKIP_SUFFIXES:
+                        continue
+                    fp = dp / fname
+                    rel = fp.relative_to(src).as_posix()
+                    zf.write(fp, arcname=f'{prefix}/{rel}')
+                    count += 1
+                    total_bytes += fp.stat().st_size
+        os.replace(tmp, out)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return count, total_bytes
+
+
+def cmd_pack(args):
+    count, total = pack_mod(args.mod_dir, args.output, validate=not args.no_validate, game_dir=args.game)
+    print(f'Packed {args.mod_dir} ({count} file(s), {total} bytes) -> {args.output}')
+    return 0
+
+
+def _max_m1g_palette_bones(m1g):
+    """Returns the largest bone count found in any GM1G 0x10006 bone palette inside `m1g`."""
+    try:
+        _start, sections, _end = dlc.model_sections(m1g)
+    except Exception:
+        return 0
+    max_bones = 0
+    for sec in sections:
+        if sec[:4] != b'GM1G':
+            continue
+        try:
+            parts, _tail = dlc.split_geometry(sec)
+            pmap = {p[0]: p for p in parts}
+            if 0x10006 not in pmap:
+                continue
+            bp_data = pmap[0x10006][2]
+            at = 0
+            for _ in range(pmap[0x10006][1]):
+                if at + 4 > len(bp_data):
+                    break
+                cnt, = struct.unpack_from('<I', bp_data, at)
+                at += 4 + 12 * cnt
+                if cnt > max_bones:
+                    max_bones = cnt
+        except Exception:
+            continue
+    return max_bones
+
+
+def _validate_mod_json(folder, meta, errors, warnings):
+    """Validates mod.json metadata fields and returns declared `settings` keys."""
+    settings_keys = set()
+    if 'url' in meta and meta['url'] and not str(meta['url']).lower().startswith(('http://', 'https://')):
+        warnings.append('mod.json "url" should start with http:// or https://')
+    for list_field in ('requires', 'conflicts'):
+        if list_field in meta and meta[list_field] is not None:
+            val = meta[list_field]
+            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                errors.append(f'mod.json "{list_field}" must be a list of non-empty strings')
+    for img_field in ('image', 'preview'):
+        if img_field in meta and meta[img_field]:
+            rel = str(meta[img_field]).strip()
+            candidate = (folder / rel).resolve()
+            try:
+                candidate.relative_to(folder.resolve())
+                if not candidate.is_file():
+                    warnings.append(f'mod.json "{img_field}" file not found: {rel}')
+            except ValueError:
+                errors.append(f'mod.json "{img_field}" escapes mod directory: {rel}')
+    raw_settings = meta.get('settings')
+    if raw_settings is None:
+        return settings_keys
+    if not isinstance(raw_settings, list):
+        errors.append('mod.json "settings" must be a list')
+        return settings_keys
+    for idx, item in enumerate(raw_settings):
+        label = f'mod.json settings[{idx}]'
+        if not isinstance(item, dict):
+            errors.append(f'{label}: must be an object')
+            continue
+        key = item.get('key')
+        if not isinstance(key, str) or not key.strip():
+            errors.append(f'{label}: missing non-empty "key"')
+            continue
+        key = key.strip()
+        if key in settings_keys:
+            errors.append(f'{label}: duplicate key {key!r}')
+            continue
+        settings_keys.add(key)
+        kind = item.get('type')
+        if kind not in ('int', 'float', 'bool', 'choice'):
+            errors.append(f'{label} ({key}): invalid type {kind!r} (expected int, float, bool, or choice)')
+            continue
+        if kind in ('int', 'float'):
+            lo = item.get('min')
+            hi = item.get('max')
+            step = item.get('step')
+            if lo is not None and (isinstance(lo, bool) or not isinstance(lo, (int, float))):
+                errors.append(f'{label} ({key}): "min" must be a number')
+                lo = None
+            if hi is not None and (isinstance(hi, bool) or not isinstance(hi, (int, float))):
+                errors.append(f'{label} ({key}): "max" must be a number')
+                hi = None
+            if lo is not None and hi is not None and lo > hi:
+                errors.append(f'{label} ({key}): min ({lo}) > max ({hi})')
+            if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float)) or step <= 0):
+                errors.append(f'{label} ({key}): "step" must be > 0')
+            if 'default' in item:
+                default = item['default']
+                if isinstance(default, bool) or not isinstance(default, (int, float)):
+                    errors.append(f'{label} ({key}): "default" must be a number')
+                else:
+                    if lo is not None and default < lo:
+                        errors.append(f'{label} ({key}): default ({default}) < min ({lo})')
+                    if hi is not None and default > hi:
+                        errors.append(f'{label} ({key}): default ({default}) > max ({hi})')
+        elif kind == 'choice':
+            choices = item.get('choices')
+            if not isinstance(choices, list) or not choices:
+                errors.append(f'{label} ({key}): "choices" must be a non-empty list')
+            elif 'default' in item and str(item['default']) not in [str(c) for c in choices]:
+                errors.append(f'{label} ({key}): default {item["default"]!r} not in choices')
+        elif kind == 'bool':
+            if 'default' in item and not isinstance(item['default'], bool):
+                errors.append(f'{label} ({key}): "default" must be a boolean')
+    return settings_keys
 
 
 def _validate_folder(folder, game_dir=None):
@@ -329,18 +493,19 @@ def _validate_folder(folder, game_dir=None):
         return {'ok': False, 'errors': [f'Not a directory: {folder}'], 'warnings': [], 'summary': {}}
     roots = mods.data_roots(game_dir)
     # Check mod.json
+    settings_keys = set()
     meta_path = mods.child(folder, 'mod.json')
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding='utf-8'))
             if not isinstance(meta, dict):
                 errors.append('mod.json must be a JSON object')
-            elif 'url' in meta and meta['url'] and not str(meta['url']).lower().startswith(('http://', 'https://')):
-                warnings.append('mod.json "url" should start with http:// or https://')
+            else:
+                settings_keys = _validate_mod_json(folder, meta, errors, warnings)
         except (OSError, ValueError) as err:
             errors.append(f'Invalid mod.json: {err}')
     # Reject symlinks/junctions anywhere inside the mod
-    for directory, dirs, files in __import__('os').walk(folder, followlinks=False):
+    for directory, dirs, files in os.walk(folder, followlinks=False):
         dp = Path(directory)
         for name in [*dirs, *files]:
             entry = dp / name
@@ -368,13 +533,25 @@ def _validate_folder(folder, game_dir=None):
                     errors.append(f'textures/{tex.name}: missing DDS header magic')
         except OSError as err:
             errors.append(f'textures/{tex.name}: {err}')
-    # Check patches/*.xml
+    # Check patches/*.xml and collect parameterised patch params
     xml_files = mods.patch_files(folder)
+    patch_params = set()
+    preset_params = set()
     for xml in xml_files:
         try:
-            ET.parse(xml)
+            root = ET.parse(xml).getroot()
+            for meta_el in root.iter('Metadata'):
+                declared = (meta_el.get('Params') or '').split()
+                if declared:
+                    patch_params.update(declared)
+                    if list(meta_el.iter('Preset')):
+                        preset_params.update(declared)
         except (OSError, ET.ParseError) as err:
             errors.append(f'patches/{xml.name}: invalid XML: {err}')
+    for skey in sorted(settings_keys - patch_params):
+        warnings.append(f'mod.json setting {skey!r} is not referenced by any patches/*.xml Params=')
+    for pkey in sorted(patch_params - preset_params - settings_keys):
+        warnings.append(f'patches/*.xml param {pkey!r} has neither a <Preset> nor a mod.json settings entry')
     # Check linkdata slots
     ld_slots = []
     try:
@@ -407,10 +584,20 @@ def _validate_folder(folder, game_dir=None):
             else:
                 raw = path.read_bytes()
             parts = dlc.split(raw)
+            m1g_blob = None
             if parts and len(parts) >= 2 and parts[0][:4] == b'_M1G' and parts[1][:4] == b'GT1G':
+                m1g_blob = parts[0]
                 g1t = describe_g1t(parts[1])
                 if g1t and g1t['platform'] not in (0, 11):
                     warnings.append(f'linkdata/{pname}/{path.name}: unusual G1T platform={g1t["platform"]}')
+            elif raw[:4] == b'_M1G':
+                m1g_blob = raw
+            if m1g_blob is not None:
+                max_bones = _max_m1g_palette_bones(m1g_blob)
+                if max_bones > dlc.MAX_PS4_BONES:
+                    errors.append(
+                        f'linkdata/{pname}/{path.name}: bone palette has {max_bones} bones '
+                        f'(exceeds PS4 {dlc.MAX_PS4_BONES}-bone palette limit; re-import via mod_tool.py import-dw8e)')
         except (OSError, ValueError, struct.error) as err:
             errors.append(f'linkdata/{pname}/{path.name}: {err}')
     summary = mods.mod_summary(folder, game_dir)
@@ -638,6 +825,26 @@ def cmd_conflicts(args):
     return 0
 
 
+def cmd_lookup(args):
+    """Search the verified DW8XL officer & weapon LINKDATA slot catalog."""
+    hits = slot_catalog.search(args.query, kind=args.kind)
+    if args.json:
+        print(json.dumps({'query': args.query, 'kind': args.kind, 'count': len(hits), 'matches': hits},
+                         ensure_ascii=False, indent=2))
+    else:
+        if not hits:
+            print(f'No matches for {args.query!r}.')
+            return 0
+        for e in hits:
+            shadow = f'  [1.04 PATCH/DATA: {e["patch_104"]}]' if e['patch_104'] else ''
+            extra = ''
+            if len(e['all_slots']) > 1:
+                others = ', '.join(f'{s}({p})' for s, p in e['all_slots'][1:])
+                extra = f'  extra=[{others}]'
+            print(f'{e["code"]} {e["zh"]} ({e["en"]}) -> {e["pack"]} slot {e["slot"]}{extra}{shadow}')
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -687,6 +894,13 @@ def build_parser():
     p.add_argument('--desc', default='')
     p.set_defaults(func=cmd_init)
 
+    p = sub.add_parser('pack', help='Validate and pack a mod folder into a distributable .zip archive')
+    p.add_argument('mod_dir')
+    p.add_argument('-o', '--output', required=True)
+    p.add_argument('--no-validate', action='store_true', help='Skip validation before packing')
+    p.add_argument('--game', help='PS4 GameData folder (enables slot range checks during validation)')
+    p.set_defaults(func=cmd_pack)
+
     p = sub.add_parser('validate', help='Validate a mod folder or .zip archive')
     p.add_argument('mod')
     p.add_argument('--game', help='PS4 GameData folder (enables slot range checks)')
@@ -721,6 +935,12 @@ def build_parser():
     p.add_argument('--magic', help='Filter by 4-byte magic inside the first 64 unpacked bytes')
     p.add_argument('--json', action='store_true')
     p.set_defaults(func=cmd_scan_slots)
+
+    p = sub.add_parser('lookup', help='Look up officer/weapon LINKDATA slots by name, code, or slot number')
+    p.add_argument('query', nargs='?', default='', help='Name (zh/en), code (U081/W081), faction, or slot number')
+    p.add_argument('--kind', choices=('all', 'officer', 'weapon'), default='all')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_lookup)
 
     return parser
 

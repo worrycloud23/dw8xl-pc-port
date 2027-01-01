@@ -7,8 +7,10 @@ SANCTUARY_USER_DIR, ...). Extra arguments go to dw8xl-runtime.
 The in-game "Apply and restart" runs this script again through SANCTUARY_RESTART_COMMAND;
 `--after PID` waits for the previous game process to end first (its GPU device and memory).
 """
+import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import subprocess
@@ -117,20 +119,60 @@ def find_executable(name):
     return None
 
 
+def _dlc_tag(env):
+    addcont = env.get('SANCTUARY_ADDCONT_DIR', '')
+    if not addcont:
+        return 'none'
+    first_dir = Path(addcont.split(os.pathsep)[0])
+    meta_path = first_dir / '.steam-dlc-meta.json'
+    if not meta_path.is_file():
+        return 'ps4'
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        ver = meta.get('converter_version')
+        dw8e = (meta.get('summary') or {}).get('dw8e_used', 0) if isinstance(meta.get('summary'), dict) else 0
+        tag = f'v{ver}' if ver is not None else 'steam'
+        return f'{tag}+dw8e({dw8e})' if dw8e else tag
+    except (OSError, ValueError):
+        return 'steam'
+
+
+def top_health_line(env, graphics, enabled_mods=(), ini=None):
+    """Returns the unified top-of-log health line printed before preparation scripts run."""
+    os_name = f'{platform.system()}-{platform.release()}'
+    ini_map = ini if ini is not None else {}
+    res = graphics.get('render_resolution', 'native')
+    out_res = ini_map.get('output_res') or '1920x1080'
+    aa = ini_map.get('temporal_aa') or 'off'
+    upd = 'on' if env.get('SANCTUARY_PATCH_DIR') else 'off'
+    mods_list = list(enabled_mods)
+    mods_text = f'{len(mods_list)} ({", ".join(mods_list)})' if mods_list else '0'
+    return (f'Health: os={os_name} | res={res} out={out_res} aa={aa} | '
+            f'update={upd} | mods={mods_text} | dlc={_dlc_tag(env)}')
+
+
+def startup_summary(env, graphics, applied_patches=(), enabled_mods=(), ini=None):
+    """Returns a concise single-line launch health summary for run.log."""
+    os_name = f'{platform.system()}-{platform.release()}'
+    ini_map = ini if ini is not None else {}
+    res = graphics.get('render_resolution', 'native')
+    out_res = ini_map.get('output_res') or '1920x1080'
+    aa = ini_map.get('temporal_aa') or 'off'
+    fps = env.get('SANCTUARY_ENGINE_FPS') or graphics.get('engine_fps', '60')
+    mods_list = list(enabled_mods)
+    mods_text = f'{len(mods_list)} ({", ".join(mods_list)})' if mods_list else '0'
+    return (f'Summary: os={os_name} | res={res} out={out_res} aa={aa} fps={fps} | '
+            f'patches={len(list(applied_patches))} | mods={mods_text} | dlc={_dlc_tag(env)}')
+
+
 def port_version():
     """The release's tag (Runtime/VERSION, written by tools/make_release.py); from git in a
     source checkout."""
-    try:
-        return (PORT / 'VERSION').read_text(encoding='utf-8').strip() or 'unknown'
-    except OSError:
-        pass
-    try:
-        described = subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=PORT,
-                                   capture_output=True, text=True, timeout=5,
-                                   creationflags=no_console()).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        described = ''
-    return f'{described} (source)' if described else 'unknown (source)'
+    scripts_dir = str(PORT / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import port_version as pv
+    return pv.get_version(PORT, include_source_tag=True)
 
 
 def main():
@@ -217,6 +259,7 @@ def main():
     mods_game = env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00159')
     mod_patch_files = mods.enabled_patch_files(mods_dir, mods_config, mods_enabled, mods_game)
     mod_texture_dirs = []
+    enabled_mod_names = []
     mod_manifest = out / 'linkdata-mods.txt'
     if mods_enabled:
         _, _, mod_winners = mods.read_config(mods_config)
@@ -353,6 +396,8 @@ def main():
         game = run_mods(game)
         mod_view = game if game.resolve() != original_game else None
     try:
+        print(top_health_line(env, graphics, enabled_mod_names,
+                              graphics_options.read_ini(env['SANCTUARY_CONFIG'])), flush=True)
         run_script('prepare.py', game, '--out', out)
         run_script('link_libc.py', game, '--out', out)
         import game_profiles
@@ -406,6 +451,7 @@ def main():
         from patches import game_profile_for, patch_requirements, patch_status, selected_patches
         profile = game_profile_for(game)
         engine_fps, frame_rates = 60, False
+        applied = []
         # The window shows the game's icon (BMP: the format SDL loads without extra libraries); on
         # Linux the launcher's own icon (the AppImage ships the one chosen when it was built) and
         # an application id the desktop entry matches, so the shell shows the same icon.
@@ -426,6 +472,7 @@ def main():
         # anti-aliasing). Linear image readbacks fix its corrupted textures.
         env.setdefault('SANCTUARY_READBACK_LINEAR', '1')
         patch_xml = profile[1] if profile else None
+        mod_params = {}
         if profile and mod_patch_files:
             # The built-in patches plus the enabled mods' (the same file for the selection and the notes).
             patch_xml = patches.merge_patch_files(profile[1], mod_patch_files, out / 'patches-merged.xml')
@@ -463,7 +510,9 @@ def main():
                 names = graphics_options.steady_camera_names(names, dw8_ini)
                 names = graphics_options.fire_shadow_names(names, dw8_ini)
                 names = graphics_options.soldier_names(names, dw8_ini)
+            mod_params = mods.enabled_patch_params(mods_dir, mods_config, mods_enabled, mods_game)
             available = patches.available_patches(patch_xml, profile[2])
+            available |= patches.parameterised_available(patch_xml, profile[2], mod_params)
             frame_rates = any(n.startswith(graphics_options.FPS_PREFIX) for n in available)
             # A render size given freely in dw8xl.ini (render_resolution=1700x956) is the
             # parameterised patch with values from its formula.
@@ -483,7 +532,7 @@ def main():
         run_names = env.get('SANCTUARY_PATCHES', '')
         if profile:
             run_names, patch_values, chosen_as = graphics_options.with_values(names, presets)
-            for key, value in mods.enabled_patch_params(mods_dir, mods_config, mods_enabled, mods_game).items():
+            for key, value in mod_params.items():
                 patch_values.setdefault(key, value)
             run_names = ';'.join(run_names)
         (out / 'patch_status.json').unlink(missing_ok=True)
@@ -551,6 +600,8 @@ def main():
                    '--patches', str(out / 'patches.bin'), '--app0', str(game),
                    '--user', str(user_dir),
                    '--timeout', env.get('SANCTUARY_TIMEOUT', '0'), *isa_args, *args]
+        print(startup_summary(env, graphics, applied, enabled_mod_names,
+                              graphics_options.read_ini(env['SANCTUARY_CONFIG'])), flush=True)
         # No stdin: an inherited pipe (shells such as Git Bash) cost the game its console output.
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, creationflags=no_console())
         presence = None

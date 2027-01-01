@@ -33,12 +33,18 @@ def configured_language():
 
 
 def system_language():
-    """'zh' when the Windows UI language is Chinese (primary language id 0x04), else 'en'."""
-    try:
-        import ctypes
-        return 'zh' if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04 else 'en'
-    except (AttributeError, OSError):
-        return 'en'
+    """'zh' for Chinese system UI language / locale, else 'en'."""
+    if os.name == 'nt':
+        try:
+            import ctypes
+            return 'zh' if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04 else 'en'
+        except (AttributeError, OSError):
+            return 'en'
+    for var in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+        value = os.environ.get(var, '').strip().lower()
+        if value:
+            return 'zh' if value.startswith('zh') else 'en'
+    return 'en'
 
 
 def choose_language():
@@ -762,6 +768,94 @@ EN = {
     '大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」不画这些小物体的影子，老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能改。':
         'In large battles, shadows from distant soldiers and small props take significant CPU and GPU time. Medium and Low skip shadows on these small objects, which can help on older CPUs or lower-end GPUs without affecting nearby characters. Can also be changed in-game.',
     '运行时：未安装': 'Runtime: not installed',
+    '工具链：已就绪（{}）': 'Toolchain: ready ({})',
+    '工具链：缺少 {}（见 docs/LINUX.md）': 'Toolchain: missing {} (see docs/LINUX.md)',
+    '将使用系统编译工具（bash build.sh）从源代码编译运行时。首次约需 5–15 分钟，之后更新仅需增量编译。继续？':
+        'This will build the runtime from source using system build tools (bash build.sh). The first build takes about 5–15 minutes; updates are incremental. Continue?',
+    'Linux / SteamOS 下直接调用系统编译工具链（cmake、ninja、pkg-config、gcc/clang、vulkan、sdl3、ffmpeg、zlib 等，详见 docs/LINUX.md）执行 bash build.sh 编译 dw8xl-runtime，并安装到 Runtime/bin 与 Runtime/bin/gpu。FSR 3 可原生使用；DLSS 仅支持 Windows。':
+        'On Linux / SteamOS, this runs bash build.sh with the system toolchain (cmake, ninja, pkg-config, gcc/clang, vulkan, sdl3, ffmpeg, zlib, etc.; see docs/LINUX.md) and installs dw8xl-runtime into Runtime/bin and Runtime/bin/gpu. FSR 3 works natively; DLSS is Windows-only.',
+    '还没有运行时程序（{exe}），请先在「编译运行时」页编译。':
+        'No runtime executable yet ({exe}). Build it on the "Build runtime" page first.',
+    '通过 gamemoderun 启动游戏（需系统安装 GameMode）':
+        'Launch the game via gamemoderun (requires GameMode installed)',
+    '启用 MangoHud 性能叠层（MANGOHUD=1）':
+        'Enable MangoHud performance overlay (MANGOHUD=1)',
+    '找不到系统编译工具：{tools}。请参考 docs/LINUX.md 安装依赖后重试。':
+        'Missing system build tools: {tools}. See docs/LINUX.md to install dependencies and try again.',
+    '未找到 编译产物 {path}':
+        'Build output not found: {path}',
+    '全部': 'All',
+    '已启用': 'Enabled',
+    '有冲突': 'Conflicts',
+    '可调参数': 'Configurable',
+    '搜索：': 'Search:',
+    '导出 .zip…': 'Export .zip…',
+    '校验': 'Validate',
+    '新建模组…': 'New mod…',
+    '打开此模组目录': 'Open mod folder',
+    '校验模组': 'Validate mod',
+    '导出为 .zip…': 'Export as .zip…',
+    '新建模组': 'New Mod',
+    '文件夹名（英文/数字）：': 'Folder name (slug):',
+    '显示名称：': 'Display name:',
+    '作者：': 'Author:',
+    '版本：': 'Version:',
+    '简介：': 'Description:',
+    '请输入有效的文件夹名（不含路径符号）。': 'Enter a valid folder name (without path separators).',
+    '已创建模组模板：{path}\n\n现在打开该模组文件夹吗？':
+        'Mod scaffold created at {path}\n\nOpen the mod folder now?',
+    '取消': 'Cancel',
+    '创建': 'Create',
+    '错误（{n}）：': 'Errors ({n}):',
+    '警告（{n}）：': 'Warnings ({n}):',
+    '模组「{name}」校验通过，未发现错误或警告。':
+        'Mod "{name}" passed validation with no errors or warnings.',
+    '模组「{name}」校验通过，但有以下警告：\n\n{details}':
+        'Mod "{name}" passed validation with warnings:\n\n{details}',
+    '模组「{name}」校验未通过：\n\n{details}':
+        'Mod "{name}" failed validation:\n\n{details}',
+    '导出模组为 .zip': 'Export mod as .zip',
+    '已导出模组：{path}（{count} 个文件，{kb:.1f} KB）':
+        'Exported mod: {path} ({count} file(s), {kb:.1f} KB)',
+    '{title} {version}：非官方的 PS4 版《真三国无双7 猛将传》PC 运行时，GNU GPL v2。不包含任何游戏文件。基于 SanctuaryPort 与 shadPS4（见 NOTICE.md）。':
+        '{title} {version}: unofficial PC runtime for PS4 Dynasty Warriors 8: Xtreme Legends, GNU GPL v2. Contains no game files. Based on SanctuaryPort and shadPS4 (see NOTICE.md).',
+    '导入模型向导…': 'Import model wizard…',
+    '打包分享 .zip…': 'Pack & share .zip…',
+    '导入服装 / 转换模型向导': 'Import Costume / Convert Model Wizard',
+    'DW8E 原生 PS4 模型（e*.bin / .zip / 文件夹）': 'DW8E native PS4 model (e*.bin / .zip / folder)',
+    'Steam/PC 版 DW8XL 资源（.bin）': 'Steam/PC DW8XL asset (.bin)',
+    '散装 PC 模型（.g1m + .dds）': 'Loose PC model (.g1m + .dds)',
+    '未选择 .dds 贴图': 'No .dds textures selected',
+    '来源类型：': 'Source type:',
+    '源文件/目录：': 'Source file/folder:',
+    '文件…': 'File…',
+    '目录…': 'Folder…',
+    '压缩包条目：': 'Archive entry:',
+    '如 e39860.bin（仅 .zip/多文件时需填）': 'e.g. e39860.bin (only for .zip / multi-file folders)',
+    'PC DDS 贴图：': 'PC DDS textures:',
+    '已选 {n} 个 .dds': '{n} .dds selected',
+    '选择 .dds…': 'Pick .dds…',
+    '检索武将/武器：': 'Search officer/weapon:',
+    '支持中/英文、U081、W081、槽位号': 'Supports Chinese/English, U081, W081, or slot number',
+    '检测到 1.04 覆盖文件：{name}（已自动勾选同时写入 PATCH/DATA）':
+        '1.04 shadow file detected: {name} (auto-checked to write PATCH/DATA copy)',
+    '包：': 'Pack:',
+    '槽位：': 'Slot:',
+    '类型：': 'Kind:',
+    'Koei 压缩打包': 'Koei chunked-zlib compress',
+    '同时写入 1.04 PATCH/DATA 覆盖文件': 'Also write 1.04 PATCH/DATA override file',
+    '目标模组：': 'Target mod:',
+    '可选择已有或输入新文件夹名': 'Pick existing or enter a new folder slug',
+    '新模组显示名：': 'New mod display name:',
+    '请选择源文件或目录。': 'Please select a source file or folder.',
+    '请输入有效的目标模组文件夹名。': 'Please enter a valid target mod folder name.',
+    '槽位号必须是整数。': 'Slot number must be an integer.',
+    '模型转换/导入失败：{error}': 'Model conversion/import failed: {error}',
+    '校验通过': 'Validation passed',
+    '校验有错误：': 'Validation errors: ',
+    '已导入模型到 {path}（{kb:.1f} KB）{extra}\n{note}':
+        'Imported model to {path} ({kb:.1f} KB){extra}\n{note}',
+    '转换并导入': 'Convert & Import',
 }
 
 LANG = choose_language()

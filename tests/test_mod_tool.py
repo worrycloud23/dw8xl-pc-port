@@ -252,3 +252,70 @@ def test_import_pc_model_and_scanners(tmp_path, capsys):
     assert mod_tool.main(['scan-slots', str(gd), 'LINKDATA1', '--magic', '_M1G', '--json']) == 0
     scan_json = json.loads(capsys.readouterr().out)
     assert [m['slot'] for m in scan_json['matches']] == [1]
+
+
+def test_pack_mod_skips_junk_and_validates(tmp_path):
+    mod_dir = tmp_path / 'sample-mod'
+    (mod_dir / 'textures').mkdir(parents=True)
+    (mod_dir / '__pycache__').mkdir()
+    (mod_dir / '.git').mkdir()
+    (mod_dir / 'mod.json').write_text(json.dumps({'name': 'Sample', 'version': '1.0'}), encoding='utf-8')
+    (mod_dir / 'textures' / '0123456789abcdef.dds').write_bytes(b'DDS ' + bytes(124))
+    (mod_dir / '__pycache__' / 'helper.pyc').write_bytes(b'junk')
+    (mod_dir / '.git' / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
+    (mod_dir / 'Thumbs.db').write_bytes(b'junk')
+
+    out_zip = tmp_path / 'dist' / 'sample-mod.zip'
+    assert mod_tool.main(['pack', str(mod_dir), '-o', str(out_zip)]) == 0
+    with zipfile.ZipFile(out_zip) as zf:
+        names = sorted(zf.namelist())
+    assert names == ['sample-mod/mod.json', 'sample-mod/textures/0123456789abcdef.dds']
+
+    # Validation failure blocks pack unless --no-validate
+    bad_mod = tmp_path / 'bad-mod'
+    (bad_mod / 'textures').mkdir(parents=True)
+    (bad_mod / 'textures' / '0123456789abcdef.dds').write_bytes(b'NOTDDS')
+    bad_zip = tmp_path / 'bad.zip'
+    assert mod_tool.main(['pack', str(bad_mod), '-o', str(bad_zip)]) == 1
+    assert not bad_zip.exists()
+    assert mod_tool.main(['pack', str(bad_mod), '-o', str(bad_zip), '--no-validate']) == 0
+    assert bad_zip.is_file()
+
+
+def test_validate_settings_params_and_32_bone_limit(tmp_path):
+    mod_dir = tmp_path / 'cfg-mod'
+    (mod_dir / 'patches').mkdir(parents=True)
+    (mod_dir / 'linkdata' / 'LINKDATA1').mkdir(parents=True)
+    (mod_dir / 'mod.json').write_text(json.dumps({
+        'name': 'CfgMod',
+        'preview': 'missing.png',
+        'settings': [
+            {'key': 'bad_range', 'type': 'int', 'min': 20, 'max': 10, 'default': 15},
+            {'key': 'bad_type', 'type': 'str', 'default': 'x'},
+            {'key': 'unused_opt', 'type': 'bool', 'default': True},
+        ],
+    }), encoding='utf-8')
+    (mod_dir / 'patches' / 'p.xml').write_text(
+        '<Patch><Metadata Name="P" Params="missing_param" AppVer="01.00">'
+        '<PatchList><Line Type="bytes" Address="0x1000" Value="{param:missing_param:u8}"/></PatchList>'
+        '</Metadata></Patch>',
+        encoding='utf-8',
+    )
+    # Build minimal _M1G with a 33-bone 0x10006 palette
+    bp_payload = struct.pack('<I', 33) + (bytes(12) * 33)
+    bp_part = struct.pack('<3I', 0x10006, 12 + len(bp_payload), 1) + bp_payload
+    body = b'DX9\0' + bytes(28) + struct.pack('<I', 1) + bp_part
+    geom = b'GM1G4400' + struct.pack('<I', 12 + len(body)) + body
+    m1g = b'_M1G6300' + struct.pack('<4I', 24 + len(geom), 24, 0, 1) + geom
+    (mod_dir / 'linkdata' / 'LINKDATA1' / '100.bin').write_bytes(m1g)
+
+    report = mod_tool._validate_folder(mod_dir)
+    assert report['ok'] is False
+    errs = '\n'.join(report['errors'])
+    warns = '\n'.join(report['warnings'])
+    assert 'min (20) > max (10)' in errs
+    assert 'invalid type' in errs
+    assert '33 bones' in errs and '32-bone palette limit' in errs
+    assert 'missing.png' in warns
+    assert "'unused_opt'" in warns
+    assert "'missing_param'" in warns

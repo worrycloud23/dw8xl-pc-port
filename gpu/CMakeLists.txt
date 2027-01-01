@@ -57,7 +57,9 @@ find_package(tsl-robin-map REQUIRED)
 find_package(VulkanMemoryAllocator CONFIG QUIET)
 if (NOT VulkanMemoryAllocator_FOUND)
     # MSYS2 ships the header (include/vma/vk_mem_alloc.h) without a CMake package.
-    find_path(VMA_INCLUDE_DIR vk_mem_alloc.h PATH_SUFFIXES vma REQUIRED)
+    find_path(VMA_INCLUDE_DIR vk_mem_alloc.h
+        HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/vma/include"
+        PATH_SUFFIXES vma REQUIRED)
     add_library(VulkanMemoryAllocator INTERFACE)
     add_library(GPUOpen::VulkanMemoryAllocator ALIAS VulkanMemoryAllocator)
     target_include_directories(VulkanMemoryAllocator INTERFACE ${VMA_INCLUDE_DIR})
@@ -229,6 +231,7 @@ endif()
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against dw8xl-runtime.
 if (NOT WIN32)
     target_link_options(sanctuarygpu PRIVATE -Wl,--allow-shlib-undefined)
+    set_target_properties(sanctuarygpu PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 target_link_libraries(sanctuarygpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan)
 target_link_libraries(sanctuarygpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum

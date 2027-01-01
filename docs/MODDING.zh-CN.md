@@ -100,8 +100,11 @@ python scripts/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\link
 # 新建标准模组骨架
 python scripts/mod_tool.py init UserData\mods\my-mod --name "我的模组" --author "你" --version "1.0"
 
-# 校验模组目录或 .zip（检查结构、DDS、XML、槽位范围与压缩流，支持 --json）
+# 校验模组目录或 .zip（检查结构、DDS、XML、settings 与 Params 交叉引用、PS4 32 骨骼上限、槽位范围与压缩流，支持 --json）
 python scripts/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
+
+# 校验并打包为可分发的 .zip（自动跳过 .git / __pycache__ / *.pyc 等杂项）
+python scripts/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
 
 # 把散装 PC 模型（_M1G/.g1m + BC1/BC3 .dds）直接转成 PS4 模型包
 python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer

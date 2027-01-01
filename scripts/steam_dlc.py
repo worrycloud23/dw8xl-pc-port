@@ -27,9 +27,21 @@ from operator import itemgetter
 from pathlib import Path
 
 from game_profiles import game_language
+from koei_format import (  # noqa: E402, F401
+    FLOAT2, FLOAT3, FLOAT4, ITEM_KINDS, MAX_PS4_BONES, PS4_SHADERS, SLOTS,
+    Unsupported, check_numbers, drawn_meshes, holds, index_buffers, join,
+    join_geometry, join_model, linkdata_unpack, model_parts, model_sections,
+    pack_sets, read_textures, split, split_geometry, split_tolerant,
+    texture_sets, unpack_koei, vertex_data, write_textures,
+)
+from dw8e_models import (  # noqa: E402, F401
+    DW8E_BIN_RE, DW8E_DIR_RE, DW8E_MOUNT_MAP, _dw8e_id_from_member,
+    _dw8e_pair_id, _index_dw8e_zip, dw8e_number_for, index_dw8e_source,
+    load_dw8e_model, split_bone_palettes, summarize_dw8e_source,
+    validate_ps4_model,
+)
 
 LABEL = 'DW8XLDLC%08d'  # the runtime lists folders with a 16-character name only
-FLOAT2, FLOAT3, FLOAT4 = 1, 2, 3
 GRID = 256  # cells per side of the map (4x4 BC1 block resolution for 1024x1024 textures)
 NORMAL, UV, TANGENT, FACE_BLEND = 3, 5, 6, 0x10a
 OPAQUE = b'\xff\xff' + bytes(6)
@@ -58,30 +70,6 @@ def specular_colours(start, end):
 SPECULAR = {name: specular_colours(*ends) for name, ends in SURFACES.items()}
 
 
-# The game loads these packs into textures it made beforehand and checks nothing: another size,
-# number of levels or number of textures breaks its memory (a crash or a freeze, often later).
-# (log2 of the width, log2 of the height, levels) of each texture, as in all of its own packs.
-SLOTS = {
-    'officer': ((11, 11, 10), (11, 11, 10), (10, 10, 9), (11, 11, 10), (10, 9, 1), (10, 10, 9)),
-    'mount': ((11, 11, 10),) * 4,
-    'weapon': ((9, 9, 8),) * 4,
-}
-# Native PS4 shaders verified present in both DW8XL 1.00 and 1.04 eboots.
-PS4_SHADERS = frozenset((
-    'PBB-AN', 'PBAS-AN', 'PBB-ANbSss', 'PBB-ANSss',
-    'PBB-ACN', 'PBAS-ACN', 'PBB-ACcrNbSss',
-))
-# Verified 1-to-1 mapping from Steam mount DATA numbers to DW8E PS4 e*.bin numbers.
-DW8E_MOUNT_MAP = {
-    3950: 17990, 3951: 17980, 3952: 17984, 3953: 17982,
-    3954: 17988, 3955: 17994, 3956: 17986, 3957: 17992,
-}
-DW8E_BIN_RE = re.compile(r'^e(\d+)\.bin$', re.IGNORECASE)
-DW8E_DIR_RE = re.compile(r'^e(\d+)$', re.IGNORECASE)
-# Item numbers of the INFO files whose models go there; the other models may have any size.
-ITEM_KINDS = ((0xfa, 0x5c9, 'officer'), (0xa65, 0x1214, 'officer'),
-              (0x5ca, 0x5e7, 'mount'), (0x1215, 0x1228, 'mount'),
-              (0x776, 0x935, 'weapon'), (0x1447, 0x17b3, 'weapon'))
 WALLPAPERS = ((0x624, 0x775, 'wallpaper'), (0x125d, 0x1446, 'wallpaper'))
 
 
@@ -96,79 +84,7 @@ SCENERY = {
 }
 
 
-class Unsupported(Exception):
-    pass
-
-
-def split(data):
-    """The parts of a container (count, then offset and size of each), or None."""
-    if len(data) < 12:
-        return None
-    count, = struct.unpack_from('<I', data)
-    if not 0 < count < 5000 or 4 + 8 * count > len(data):
-        return None
-    parts, end = [], 4 + 8 * count
-    for k in range(count):
-        offset, size = struct.unpack_from('<II', data, 4 + 8 * k)
-        if size and (offset < end or offset + size > len(data)):
-            return None
-        parts.append(data[offset:offset + size])
-        end = offset if size else end
-    return parts
-
-
-def join(parts, like=None, align=None):
-    """A container of these parts. like: the container they come from; when all its parts start at
-    multiples of 16, so do the new ones (the game reads some of them with aligned instructions).
-    align: explicit alignment step (e.g. 16)."""
-    step = align if align is not None else 1
-    if align is None and like is not None:
-        count, = struct.unpack_from('<I', like)
-        table = [struct.unpack_from('<II', like, 4 + 8 * k) for k in range(count)]
-        if all(offset % 16 == 0 for offset, size in table if size):
-            step = 16
-    at = 4 + 8 * len(parts)
-    table, body = [struct.pack('<I', len(parts))], []
-    for part in parts:
-        gap = -at % step if part else 0
-        body += [bytes(gap), part]
-        table.append(struct.pack('<II', at + gap, len(part)))
-        at += gap + len(part)
-    return b''.join(table + body)
-
-
 # Textures (G1T)
-
-def read_textures(g1t):
-    """[(flag word, 8-byte header, extra header, pixels)]"""
-    size, table, count, platform = struct.unpack_from('<4I', g1t, 8)
-    if platform:
-        raise Unsupported('textures are not in the PC layout')
-    offsets = [table + o for o in struct.unpack_from('<%dI' % count, g1t, table)] + [size]
-    result = []
-    for k in range(count):
-        start = offsets[k]
-        extra = struct.unpack_from('<I', g1t, start + 8)[0] if g1t[start + 7] & 0x10 else 0
-        result.append((struct.unpack_from('<I', g1t, 28 + 4 * k)[0], g1t[start:start + 8],
-                       g1t[start + 8:start + 8 + extra], g1t[start + 8 + extra:offsets[k + 1]]))
-    return result
-
-
-def write_textures(textures, platform=0):
-    """platform 0: rows of blocks, which the game rearranges; 11: already arranged (see fit)."""
-    count = len(textures)
-    # One record for each texture whose header asks for it (the normal maps).
-    records = bytes.fromhex('030002000100000001000000') * sum(t[1][3] >> 4 for t in textures)
-    table = 28 + 4 * count
-    offset, offsets, body = 4 * count + len(records), [], [records]
-    for _, header, extra, pixels in textures:
-        offsets.append(offset)
-        body += [header, extra, pixels]
-        offset += len(header) + len(extra) + len(pixels)
-    return b''.join([b'GT1G0600', struct.pack('<5I', table + offset, table, count, platform, len(records)),
-                     struct.pack('<%dI' % count, *(t[0] for t in textures)),
-                     struct.pack('<%dI' % count, *offsets)] + body)
-
 
 @lru_cache(None)
 def tile_order(columns, rows, side=8):
@@ -472,55 +388,6 @@ def tangent(x, y, z):
     return struct.pack('<4f', a / length, b / length, c / length, 1.0)
 
 
-def split_geometry(section):
-    """[[number, entries, data]] of a GM1G section, and what follows them."""
-    parts, at = [], 48
-    for _ in range(struct.unpack_from('<I', section, 44)[0]):
-        number, size, entries = struct.unpack_from('<III', section, at)
-        parts.append([number, entries, section[at + 12:at + size]])
-        at += size
-    return parts, section[at:]
-
-
-def join_geometry(section, parts, tail):
-    """The PS4 section with these parts; section: the original one, for its start."""
-    out = bytearray(section[:44] + struct.pack('<I', len(parts)) + b''.join(
-        struct.pack('<III', number, 12 + len(data), entries) + data for number, entries, data in parts) + tail)
-    struct.pack_into('<I', out, 8, len(out))
-    out[12:16] = b'PS4\0'
-    return bytes(out)
-
-
-def texture_sets(part):
-    """The textures of each set: [(number, coordinates, use, layer, 4, 4)]"""
-    blocks, at, data = [], 0, part[0x10002][2]
-    for _ in range(part[0x10002][1]):
-        number, = struct.unpack_from('<I', data, at + 4)
-        blocks.append([struct.unpack_from('<6H', data, at + 16 + 12 * k) for k in range(number)])
-        at += 16 + 12 * number
-    return blocks
-
-
-def pack_sets(sets):
-    return b''.join(struct.pack('<4I', 0, len(entries), 1, 1) +
-                    b''.join(struct.pack('<6H', *e) for e in entries) for entries in sets)
-
-
-def drawn_meshes(part):
-    """[(offset of the shader name, name, submeshes)] of the mesh groups; not the shadow passes."""
-    groups, at, result = part[0x10009][2], 0, []
-    for _ in range(part[0x10009][1]):
-        header = struct.unpack_from('<9I', groups, at)
-        at += 36
-        for _ in range(header[3] + header[4]):
-            name = bytes(groups[at:at + 16]).split(b'\0')[0].decode('latin1')
-            number, = struct.unpack_from('<I', groups, at + 24)
-            if name not in ('SHADOW', 'SDCTH'):
-                result.append((at, name, struct.unpack_from('<%dI' % number, groups, at + 28)))
-            at += 28 + 4 * max(number, 1)
-    return result
-
-
 def convert_geometry(section, textures, kind=None):
     """GM1G section and G1T textures -> the same for the PS4 shaders; kind: one of SLOTS or None."""
     parts, tail = split_geometry(section)
@@ -633,45 +500,6 @@ def convert_geometry(section, textures, kind=None):
         part[0x10008][2][56 * len(submeshes):]
     part[0x10009][2] = bytes(groups)
     return join_geometry(section, parts, tail), new
-
-
-def vertex_data(part):
-    """[(header, vertices)] and [(buffers used, [(buffer, offset, type, semantic)])]"""
-    buffers, at, data = [], 0, part[0x10004][2]
-    for _ in range(part[0x10004][1]):
-        header = struct.unpack_from('<4I', data, at)
-        size = header[1] * header[2]
-        buffers.append([header, data[at + 16:at + 16 + size]])
-        at += 16 + size
-    layouts, at, data = [], 0, part[0x10005][2]
-    for _ in range(part[0x10005][1]):
-        number, = struct.unpack_from('<I', data, at)
-        used = struct.unpack_from('<%dI' % number, data, at + 4)
-        at += 4 + 4 * number
-        number, = struct.unpack_from('<I', data, at)
-        layouts.append((used, [struct.unpack_from('<4H', data, at + 4 + 8 * k) for k in range(number)]))
-        at += 4 + 8 * number
-    return buffers, layouts
-
-
-def index_buffers(part):
-    """Parsed index buffers of part[0x10007], or None when the section has no index buffer part."""
-    if 0x10007 not in part:
-        return None
-    buffers, at, data = [], 0, part[0x10007][2]
-    for _ in range(part[0x10007][1]):
-        count, bitwidth, _ = struct.unpack_from('<3I', data, at)
-        if bitwidth == 16:
-            fmt = '<%dH' % count
-        elif bitwidth == 32:
-            fmt = '<%dI' % count
-        else:
-            raise Unsupported('index buffer bit width %d' % bitwidth)
-        buffers.append(struct.unpack_from(fmt, data, at + 12))
-        at += 12 + count * (bitwidth // 8)
-        if at % 4:
-            at += 4 - (at % 4)
-    return buffers
 
 
 def rasterize_owner_maps(part, submeshes, used, uses, normals, pairs):
@@ -839,39 +667,6 @@ def add_vertex_data(part, wanted, submeshes):
     part[0x10005][2] = b''.join(
         struct.pack('<I%dII' % len(used), len(used), *used, len(attributes)) +
         b''.join(struct.pack('<4H', *a) for a in attributes) for used, attributes in layouts)
-
-
-def check_numbers(section, count):
-    """The game does not check texture numbers: one past the end of the pack is a crash."""
-    at = 48
-    for _ in range(struct.unpack_from('<I', section, 44)[0]):
-        kind, size, entries = struct.unpack_from('<III', section, at)
-        if kind == 0x10002:
-            block = at + 12
-            for _ in range(entries):
-                number, = struct.unpack_from('<I', section, block + 4)
-                for k in range(number):
-                    if struct.unpack_from('<H', section, block + 16 + 12 * k)[0] >= count:
-                        raise ValueError('a texture number past the end of the pack')
-                block += 16 + 12 * number
-        at += size
-
-
-def model_sections(model):
-    """The sections of a _M1G model, and what is around them."""
-    start, count = struct.unpack_from('<I', model, 12)[0], struct.unpack_from('<I', model, 20)[0]
-    sections, at = [], start
-    for _ in range(count):
-        size, = struct.unpack_from('<I', model, at + 8)
-        sections.append(model[at:at + size])
-        at += size
-    return model[:start], sections, model[at:]
-
-
-def join_model(start, sections, end):
-    out = bytearray(start + b''.join(sections) + end)
-    struct.pack_into('<I', out, 8, len(out))
-    return bytes(out)
 
 
 def alpha_strength(texture):
@@ -1131,12 +926,6 @@ def convert_model(model, g1t, kind=None):
     return join_model(start, sections, end), write_textures(textures, 11 if kind else 0)
 
 
-def holds(data, magics, depth=0):
-    """Whether the file, or a part of it, starts with one of these."""
-    return data[:4] in magics or depth < 3 and any(
-        holds(p, magics, depth + 1) for p in split(data) or ())
-
-
 # Motions (_A2G → _A1G). The PS4 version plays _A1G only: curves of quaternions, one cubic piece per
 # segment and channel. The Steam DLC of the new weapon kinds has _A2G: curves of rotation vectors.
 
@@ -1265,41 +1054,6 @@ def convert_motion(data):
     start = struct.pack('<8sIIfI8xI12xHH', b'_A1G2400', (heads + len(keys)) // 16, 0x12100, seconds,
                         heads // 16, 1, len(tracks), max(bones, default=0)) + table
     return start + bytes(-len(start) % 16) + head + keys
-
-
-def split_tolerant(data, max_overshoot=64):
-    """Splits a container like split(), allowing up to `max_overshoot` bytes of missing trailing
-    alignment padding on the last non-empty entry (seen in some Steam DLC packs, e.g. D03946T)."""
-    parts = split(data)
-    if parts is not None:
-        return parts
-    if len(data) < 20:
-        return None
-    count, = struct.unpack_from('<I', data)
-    if not (2 <= count <= 16 and 4 + 8 * count <= len(data)):
-        return None
-    table = [struct.unpack_from('<II', data, 4 + 8 * k) for k in range(count)]
-    end = 4 + 8 * count
-    last = max((k for k, (_, size) in enumerate(table) if size), default=-1)
-    if last < 1:
-        return None
-    for k, (offset, size) in enumerate(table):
-        if not size:
-            continue
-        if offset < end or offset >= len(data):
-            return None
-        overshoot = offset + size - len(data)
-        if overshoot > 0 and (k != last or overshoot > max_overshoot):
-            return None
-        end = offset
-    raw = []
-    for offset, size in table:
-        if not size:
-            raw.append(b'')
-        else:
-            chunk = data[offset:min(offset + size, len(data))]
-            raw.append(chunk + bytes(size - len(chunk)))
-    return raw
 
 
 def _has_aligned_magic(data, magic):
@@ -1557,28 +1311,6 @@ def convert_picture(g1t, item_kind=None):
 
 
 STAGE_UNSUPPORTED = 'stage with DirectX shaders'
-
-
-def linkdata_unpack(blob, size, flag):
-    if not flag:
-        return blob[:size]
-    if len(blob) < 12:
-        return None
-    _, count, total = struct.unpack_from('<3I', blob, 0)
-    if not (0 < count < 200000 and total == size):
-        return None
-    sizes = struct.unpack_from('<%dI' % count, blob, 12)
-    at = (12 + 4 * count + 0x7f) & ~0x7f
-    out = []
-    for stored in sizes:
-        chunk = blob[at:at + stored]
-        try:
-            out.append(zlib.decompress(chunk[4:]))
-        except zlib.error:
-            out.append(chunk)
-        at = (at + stored + 0x7f) & ~0x7f
-    data = b''.join(out)
-    return data if len(data) == size else None
 
 
 @lru_cache(None)
@@ -2247,17 +1979,6 @@ def with_stage_files(info, read=lambda number: None):
     return (join(new_items, info), extra_files) if extra_files else (info, [])
 
 
-def model_parts(data):
-    """[_M1G, GT1G, ...] for a single-model container (allowing extra non-model parts and up to 64 bytes
-    of missing trailing padding on the last non-empty entry), or None."""
-    parts = split_tolerant(data)
-    if not parts or len(parts) < 2 or parts[0][:4] != b'_M1G' or parts[1][:4] != b'GT1G':
-        return None
-    if any(holds(p, (b'_M1G', b'GT1G')) for p in parts[2:]):
-        return None
-    return parts
-
-
 def describe_unknown_model(data):
     text = '(%d bytes: %s)' % (len(data), data[:48].hex(' ', 4))
     if len(data) >= 12:
@@ -2278,224 +1999,6 @@ def check_model(data):
     the file goes to the log, to tell what it is."""
     if model_parts(data) is None:
         raise Unsupported('unknown model format ' + describe_unknown_model(data))
-
-
-def dw8e_number_for(steam_num, kind):
-    """Return the DW8E PS4 e<num>.bin ID matching a Steam DW8XL DATA file number, or None."""
-    if kind == 'mount':
-        return DW8E_MOUNT_MAP.get(steam_num)
-    if kind == 'officer':
-        if 250 <= steam_num <= 4096:
-            return steam_num * 2 + 35078
-        if steam_num >= 11000:
-            return steam_num * 2 + 14780
-    return None
-
-
-def unpack_koei(blob):
-    """Decompress a Koei chunked-zlib model blob, or return an already-uncompressed model container."""
-    if model_parts(blob) is not None:
-        return blob
-    if len(blob) < 12:
-        raise Unsupported('invalid Koei compressed model')
-    chunk_size, count, total = struct.unpack_from('<3I', blob, 0)
-    if chunk_size not in (0x10000, 0x40000) or not (0 < count < 200000) or not (0 < total < 200_000_000):
-        raise Unsupported('invalid Koei compressed model')
-    unpacked = linkdata_unpack(blob, total, 1)
-    if unpacked is None:
-        raise Unsupported('invalid Koei compressed model')
-    return unpacked
-
-
-def _dw8e_id_from_member(name):
-    norm = name.replace('\\', '/').rstrip('/')
-    base = norm.rsplit('/', 1)[-1]
-    match = DW8E_BIN_RE.match(base)
-    if match:
-        return int(match.group(1))
-    return None
-
-
-def _dw8e_pair_id(rel_path):
-    parts = [p for p in rel_path.replace('\\', '/').split('/') if p]
-    if len(parts) < 2:
-        return None
-    for parent in reversed(parts[:-1]):
-        match = DW8E_DIR_RE.match(parent)
-        if match:
-            return int(match.group(1))
-    return None
-
-
-def _index_dw8e_zip(zip_path, found, priorities):
-    try:
-        with zipfile.ZipFile(zip_path) as zf:
-            pair_map = {}
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                member = info.filename
-                low = member.lower()
-                dw8e_id = _dw8e_id_from_member(member)
-                if dw8e_id is not None:
-                    if priorities.get(dw8e_id, 99) > 2:
-                        found[dw8e_id] = ('zip', str(zip_path), member)
-                        priorities[dw8e_id] = 2
-                    continue
-                if low.endswith('.g1m') or low.endswith('.g1t'):
-                    pid = _dw8e_pair_id(member)
-                    if pid is not None:
-                        ext = '.g1m' if low.endswith('.g1m') else '.g1t'
-                        pair_map.setdefault(pid, {}).setdefault(ext, []).append(member)
-            for pid, items in pair_map.items():
-                if len(items.get('.g1m', ())) == 1 and len(items.get('.g1t', ())) == 1:
-                    if priorities.get(pid, 99) > 4:
-                        found[pid] = ('zip_pair', str(zip_path), items['.g1m'][0], items['.g1t'][0])
-                        priorities[pid] = 4
-    except (OSError, zipfile.BadZipFile):
-        return
-
-
-def index_dw8e_source(path):
-    """Index a DW8E PS4 DLC extraction folder or .zip into {dw8e_num: picklable_locator}.
-
-    Locator priority (highest first):
-      1. ('file', bin_path)
-      2. ('zip', zip_path, bin_member)
-      3. ('pair', g1m_path, g1t_path)
-      4. ('zip_pair', zip_path, g1m_member, g1t_member)
-    """
-    if not path:
-        return {}
-    root = Path(path)
-    if not root.exists():
-        return {}
-    found = {}
-    priorities = {}
-    if root.is_file():
-        if root.suffix.lower() == '.zip':
-            _index_dw8e_zip(root, found, priorities)
-        else:
-            match = DW8E_BIN_RE.match(root.name)
-            if match:
-                dw8e_id = int(match.group(1))
-                found[dw8e_id] = ('file', str(root))
-        return found
-
-    scan_dirs = [root]
-    try:
-        for entry in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
-            if entry.is_dir():
-                scan_dirs.append(entry)
-    except OSError:
-        return found
-
-    for folder in scan_dirs:
-        try:
-            entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.is_file():
-                low = entry.name.lower()
-                if low.endswith('.zip'):
-                    _index_dw8e_zip(entry, found, priorities)
-                else:
-                    match = DW8E_BIN_RE.match(entry.name)
-                    if match:
-                        dw8e_id = int(match.group(1))
-                        if priorities.get(dw8e_id, 99) > 1:
-                            found[dw8e_id] = ('file', str(entry))
-                            priorities[dw8e_id] = 1
-            elif entry.is_dir():
-                match = DW8E_DIR_RE.match(entry.name)
-                if not match:
-                    continue
-                dw8e_id = int(match.group(1))
-                if priorities.get(dw8e_id, 99) <= 3:
-                    continue
-                try:
-                    sub_files = [p for p in entry.iterdir() if p.is_file()]
-                except OSError:
-                    continue
-                g1ms = [p for p in sub_files if p.suffix.lower() == '.g1m']
-                g1ts = [p for p in sub_files if p.suffix.lower() == '.g1t']
-                if len(g1ms) == 1 and len(g1ts) == 1:
-                    found[dw8e_id] = ('pair', str(g1ms[0]), str(g1ts[0]))
-                    priorities[dw8e_id] = 3
-    return found
-
-
-def summarize_dw8e_source(path):
-    """Fast count summary of a DW8E PS4 DLC source folder or .zip."""
-    idx = index_dw8e_source(path)
-    costumes = sum(1 for k in idx if k >= 30000)
-    mounts = sum(1 for k in idx if k < 30000)
-    return {'total': len(idx), 'costumes': costumes, 'mounts': mounts}
-
-
-def validate_ps4_model(data, kind=None, allow_any_shader=False):
-    """Validate that a [_M1G, GT1G] container is native PS4 format compatible with DW8XL."""
-    parts = model_parts(data)
-    if parts is None:
-        raise Unsupported('not a single-model container')
-    m1g, g1t = parts[0], parts[1]
-    if len(g1t) < 28 or g1t[:4] != b'GT1G':
-        raise Unsupported('missing GT1G texture pack')
-    _size, table, count, platform = struct.unpack_from('<4I', g1t, 8)
-    if platform != 11:
-        raise Unsupported('G1T platform %d != 11' % platform)
-    if count > 256 or table + 4 * count > len(g1t):
-        raise Unsupported('invalid G1T texture table')
-    if kind in SLOTS:
-        expected = SLOTS[kind]
-        if count != len(expected):
-            raise Unsupported('G1T slot count %d != %d' % (count, len(expected)))
-        for k, exp in enumerate(expected):
-            rel, = struct.unpack_from('<I', g1t, table + 4 * k)
-            off = table + rel
-            if off + 8 > len(g1t):
-                raise Unsupported('truncated G1T texture header')
-            hdr = g1t[off:off + 8]
-            got = (hdr[2] & 0x0f, hdr[2] >> 4, hdr[0] >> 4)
-            if got != exp:
-                raise Unsupported('G1T slot %d layout %s != %s' % (k, got, exp))
-    _, sections, _ = model_sections(m1g)
-    gm_count = 0
-    for sec in sections:
-        if sec[:4] != b'GM1G':
-            continue
-        gm_count += 1
-        if len(sec) < 48 or sec[12:16] != b'PS4\x00':
-            raise Unsupported('GM1G is not PS4 platform')
-        check_numbers(sec, count)
-        gparts, _ = split_geometry(sec)
-        pmap = {p[0]: p for p in gparts}
-        if not allow_any_shader and 0x10009 in pmap:
-            for _, shader, _ in drawn_meshes(pmap):
-                if shader not in PS4_SHADERS:
-                    raise Unsupported('unsupported PS4 shader ' + shader)
-    if gm_count == 0:
-        raise Unsupported('missing GM1G section')
-    return data
-
-
-def load_dw8e_model(locator, kind=None, allow_any_shader=False):
-    """Load, unpack (if needed), assemble, and validate a native PS4 DW8E model from a locator."""
-    tag = locator[0]
-    if tag == 'file':
-        data = unpack_koei(Path(locator[1]).read_bytes())
-    elif tag == 'zip':
-        with zipfile.ZipFile(locator[1]) as zf:
-            data = unpack_koei(zf.read(locator[2]))
-    elif tag == 'pair':
-        data = join([Path(locator[1]).read_bytes(), Path(locator[2]).read_bytes()], align=16)
-    elif tag == 'zip_pair':
-        with zipfile.ZipFile(locator[1]) as zf:
-            data = join([zf.read(locator[2]), zf.read(locator[3])], align=16)
-    else:
-        raise Unsupported('unknown DW8E locator type %r' % (tag,))
-    return validate_ps4_model(data, kind=kind, allow_any_shader=allow_any_shader)
 
 
 def _convert_job(job):
@@ -2575,7 +2078,7 @@ def check_output_dir(source, output):
     return o
 
 
-CONVERTER_VERSION = 8
+CONVERTER_VERSION = 10
 STAMP_NAME = '.steam-dlc-meta.json'
 _FINGERPRINT_CACHE = {}
 
@@ -2653,7 +2156,7 @@ def conversion_status(folder, game_dir=None, dw8e_dir=None):
     if not folder or not looks_like_steam_dlc_dir(folder):
         return 'not_steam'
     meta = read_conversion_meta(folder)
-    if not meta or meta.get('converter_fingerprint') != converter_fingerprint():
+    if not meta or meta.get('converter_version') != CONVERTER_VERSION:
         return 'outdated'
     if not meta.get('has_gamedata') and game_dir and find_ps4_gamedata(game_dir):
         return 'missing_gamedata'

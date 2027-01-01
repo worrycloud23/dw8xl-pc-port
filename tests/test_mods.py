@@ -593,3 +593,26 @@ class ModSettingsTest(unittest.TestCase):
             )
             self.assertEqual(skipped, [], f'Skipped on {label}: {skipped}')
             self.assertEqual(len(writes), 10, f'Unexpected write count on {label}')
+
+    def test_parameterised_mod_patch_survives_restrict_to_available(self):
+        import graphics_options
+        import patches
+        repo_root = Path(__file__).resolve().parents[1]
+        bundled_mods = repo_root / 'mods'
+        mods.seed_bundled_mods(bundled_mods, self.mods_dir, self.config)
+        mods.save_config(self.config, ['soldier-crowd-spawn'], [])
+        params = mods.enabled_patch_params(self.mods_dir, self.config, True)
+        xml_files = mods.enabled_patch_files(self.mods_dir, self.config, True)
+        defaults = patches.default_enabled(xml_files, '01.00')
+        merged = patches.merge_patch_files(repo_root / 'patches' / 'DW8XL.xml', xml_files, self.root / 'merged.xml')
+
+        # Without parameterised_available(), both patches were falsely dropped.
+        plain_avail = patches.available_patches(merged, '01.00')
+        self.assertEqual(graphics_options.restrict_to_available(defaults, plain_avail), [])
+
+        # With parameterised_available(), both patches survive and stay intact through with_values().
+        full_avail = plain_avail | patches.parameterised_available(merged, '01.00', params)
+        kept = graphics_options.restrict_to_available(defaults, full_avail)
+        self.assertEqual(kept, ['Soldier Crowd', 'Soldier Spawn Rate'])
+        run_names, _vals, _chosen = graphics_options.with_values(kept, patches.preset_choices(merged, '01.00'))
+        self.assertEqual(run_names, ['Soldier Crowd', 'Soldier Spawn Rate'])

@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: pip install pytest cryptography pillow iced-x86
+      - name: Run repository checks and pytest
+        run: |
+          python tools/check_repo.py
+          bash -n build.sh packaging/linux/DW8XL.sh
+
+  linux-build:
+    runs-on: ubuntu-24.04
+    env:
+      SDL3_VERSION: 3.2.8
+      SDL3_PREFIX: ${{ github.workspace }}/.local/sdl3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ cmake ninja-build pkg-config patchelf curl ca-certificates \
+            glslang-tools libvulkan-dev libfmt-dev libboost-dev robin-map-dev \
+            libxxhash-dev libzydis-dev zlib1g-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
+      - name: Cache SDL3
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SDL3_PREFIX }}
+          key: sdl3-${{ runner.os }}-${{ env.SDL3_VERSION }}
+      - name: Build SDL3
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o /tmp/sdl3.tar.gz
+          tar -xzf /tmp/sdl3.tar.gz -C /tmp
+          cmake -S "/tmp/SDL3-${SDL3_VERSION}" -B /tmp/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${SDL3_PREFIX}" \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
+          cmake --build /tmp/sdl3-build --target install
+          rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-build "/tmp/SDL3-${SDL3_VERSION}"
+      - name: Build DW8XL runtime
+        env:
+          PKG_CONFIG_PATH: ${{ env.SDL3_PREFIX }}/lib/pkgconfig
+          CMAKE_PREFIX_PATH: ${{ env.SDL3_PREFIX }}
+          SANCTUARY_BUILD_PROGRESS: '1'
+        run: bash build.sh
+      - name: Verify binary and run headless C tests
+        env:
+          LD_LIBRARY_PATH: ${{ env.SDL3_PREFIX }}/lib
+        run: |
+          out/dw8xl-runtime --cpu-features || test $? -eq 20
+          CC=cc
+          CFLAGS="-std=c11 -O2 -g -Wall -Wextra -Werror -I. -Isrc"
+          mkdir -p out/ci-tests
+          $CC $CFLAGS -pthread tests/test_file_mods.c -o out/ci-tests/file-mods-test && out/ci-tests/file-mods-test
+          $CC $CFLAGS -pthread tests/test_app0_layers.c -o out/ci-tests/app0-layers-test && out/ci-tests/app0-layers-test
+          $CC -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/ci-tests/content-test && out/ci-tests/content-test
+          $CC -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_addons.c src/runtime_content.c -o out/ci-tests/addons-test && out/ci-tests/addons-test
+          $CC -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_json.c src/runtime_json.c -o out/ci-tests/json-test && out/ci-tests/json-test
+          $CC $CFLAGS tests/test_rtc_filetime.c -o out/ci-tests/rtc-filetime-test && out/ci-tests/rtc-filetime-test
+          $CC $CFLAGS -pthread tests/test_services.c -o out/ci-tests/services-test && out/ci-tests/services-test
+          $CC $CFLAGS -pthread tests/test_net.c -o out/ci-tests/net-test && out/ci-tests/net-test
+          $CC $CFLAGS -pthread tests/test_profiles.c -o out/ci-tests/profiles-test && out/ci-tests/profiles-test
+          $CC $CFLAGS -mbmi -mlzcnt -mmovbe tests/test_isa_emulate.c out/isa_emulate.o -o out/ci-tests/isa-emulate-test && out/ci-tests/isa-emulate-test
+          $CC $CFLAGS -c src/isa_rewrite.c -o out/isa_rewrite.o
+          $CC $CFLAGS -mbmi -mlzcnt tests/test_isa_stub.c out/isa_rewrite.o out/isa_emulate.o -o out/ci-tests/isa-stub-test && out/ci-tests/isa-stub-test tests/data/isa_fixture.bin
+          read -r -a incs <<< "$(pkg-config --cflags vulkan sdl3 libavcodec libavutil libswscale zlib)"
+          read -r -a libs <<< "$(pkg-config --libs vulkan sdl3 libavcodec libavutil libswscale zlib)"
+          $CC $CFLAGS -pthread "${incs[@]}" tests/test_mp3.c src/runtime_mp3.c out/libatrac9.a -lm "${libs[@]}" -o out/ci-tests/mp3-test && out/ci-tests/mp3-test tests/data/sine.mp3
+          $CC $CFLAGS -pthread "${incs[@]}" tests/test_videodec.c "${libs[@]}" -o out/ci-tests/videodec-test && out/ci-tests/videodec-test tests/data/tiny.h264
+      - name: Package portable Linux x86-64 bundle
+        env:
+          LD_LIBRARY_PATH: ${{ env.SDL3_PREFIX }}/lib
+        run: |
+          python3 tools/make_linux_release.py --out dist/DW8XL-linux --archive dist/DW8XL-PC-Port-linux-x86_64.tar.gz
+      - name: Upload Linux bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DW8XL-PC-Port-linux-x86_64
+          path: dist/DW8XL-PC-Port-linux-x86_64.tar.gz

@@ -8,6 +8,9 @@
  * size of each chunk) and its chunks at multiples of 0x80, each a u32 (bytes of the stream) and a zlib
  * stream. The new stream takes the place of the old one, so it must not be longer: zlib at its highest
  * level, as the game's own streams are (miniz packs a little worse and does not fit). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "runtime.h"
 #include "runtime_model.h"
 #include <stdio.h>
