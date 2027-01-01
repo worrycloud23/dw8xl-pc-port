@@ -1,0 +1,78 @@
+{
+  "id": "soldier-crowd-spawn",
+  "name": "同屏小兵数量与刷新率",
+  "author": "DW8XL Port",
+  "version": "1.0.0",
+  "description": "可调节战场同屏小兵活跃上限（引擎安全上限 200 人）、距离分级保留阈值、分队减员开关与每帧刷出上限。启用后点「模组设置…」调整数值，下次启动游戏生效。",
+  "settings": [
+    {
+      "key": "soldier_budget",
+      "label": "同屏活跃上限（人）",
+      "label_en": "Active soldier budget",
+      "description": "战场动态可见小兵总上限（引擎 D-table 安全上限 200 人）。调低可提升帧率。",
+      "description_en": "Maximum active soldier actors on screen (safe engine D-table limit: 200). Lower to improve FPS.",
+      "type": "int",
+      "min": 60,
+      "max": 200,
+      "step": 10,
+      "default": 200
+    },
+    {
+      "key": "tier_close",
+      "label": "近距满员范围（×512）",
+      "label_en": "Close full-density radius (×512)",
+      "description": "原版为 4（2048 单位）。调大后更多小兵进入最高优先级保留桶。",
+      "description_en": "Vanilla: 4 (2048 units). Larger values keep more soldiers in the highest-priority bucket.",
+      "type": "int",
+      "min": 4,
+      "max": 24,
+      "step": 1,
+      "default": 12
+    },
+    {
+      "key": "tier_mid",
+      "label": "中距显示范围（×512）",
+      "label_en": "Mid visibility radius (×512)",
+      "description": "原版为 19（9728 单位）。调大后中远处小兵更不容易被裁剪。",
+      "description_en": "Vanilla: 19 (9728 units). Larger values reduce mid-distance culling.",
+      "type": "int",
+      "min": 12,
+      "max": 60,
+      "step": 2,
+      "default": 36
+    },
+    {
+      "key": "tier_far",
+      "label": "最远显示范围（×512）",
+      "label_en": "Far cull radius (×512)",
+      "description": "原版为 22（11264 单位）。超出该距离的小兵会被隐藏。",
+      "description_en": "Vanilla: 22 (11264 units). Soldiers beyond this distance are culled.",
+      "type": "int",
+      "min": 16,
+      "max": 80,
+      "step": 2,
+      "default": 48
+    },
+    {
+      "key": "no_thinning",
+      "label": "禁用分队强制减员（2/3 与 3/5 缩减）",
+      "label_en": "Disable forced 2/3 & 3/5 squad thinning",
+      "description": "关闭引擎中无条件的分队减员分支，保留 200 人比例缩放防越界保护。",
+      "description_en": "Skips unconditional 2/3 and 3/5 squad thinning while keeping the proportional 200-actor cap.",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "spawn_per_frame",
+      "label": "小兵刷新率（人/帧）",
+      "label_en": "Soldier spawn rate (/frame)",
+      "description": "原版每帧最多刷出 30 人（范围 10–127）。调高可减少进入据点时的渐入延迟。",
+      "description_en": "Vanilla: 30 soldiers spawned per frame (range 10–127). Higher values reduce pop-in when entering bases.",
+      "type": "int",
+      "min": 10,
+      "max": 127,
+      "step": 5,
+      "default": 90
+    }
+  ]
+}

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "video_core/amdgpu/pixel_format.h"
 
 namespace AmdGpu {
@@ -74,7 +76,7 @@ std::string_view NameOf(DataFormat fmt) {
     case DataFormat::FormatBc7:
         return "FormatBc7";
     default:
-        UNREACHABLE();
+        return "Unknown";
     }
 }
 
@@ -107,7 +109,7 @@ std::string_view NameOf(NumberFormat fmt) {
     case NumberFormat::Ubscaled:
         return "Unscaled";
     default:
-        UNREACHABLE();
+        return "Unknown";
     }
 }
 
@@ -157,8 +159,22 @@ static constexpr std::array NUM_COMPONENTS = {
 };
 
 u32 NumComponents(DataFormat format) {
+    if (format == DataFormat::FormatInvalid) {
+        return 0;
+    }
     const u32 index = static_cast<u32>(format);
-    ASSERT_MSG(index < NUM_COMPONENTS.size(), "Invalid data format = {}", format);
+    if (index >= NUM_COMPONENTS.size() || NUM_COMPONENTS[index] == 0) {
+        static std::array<std::atomic<bool>, 64> warned{};
+        static std::atomic<bool> warned_oob{false};
+        const bool first = index < warned.size()
+                               ? !warned[index].exchange(true, std::memory_order_relaxed)
+                               : !warned_oob.exchange(true, std::memory_order_relaxed);
+        if (first) {
+            LOG_WARNING(Render, "Unknown data format {} in NumComponents, falling back to 4",
+                        index);
+        }
+        return 4;
+    }
     return NUM_COMPONENTS[index];
 }
 
@@ -208,8 +224,22 @@ static constexpr std::array BITS_PER_BLOCK = {
 };
 
 u32 NumBitsPerBlock(DataFormat format) {
+    if (format == DataFormat::FormatInvalid) {
+        return 0;
+    }
     const u32 index = static_cast<u32>(format);
-    ASSERT_MSG(index < BITS_PER_BLOCK.size(), "Invalid data format = {}", format);
+    if (index >= BITS_PER_BLOCK.size() || BITS_PER_BLOCK[index] < 0) {
+        static std::array<std::atomic<bool>, 64> warned{};
+        static std::atomic<bool> warned_oob{false};
+        const bool first = index < warned.size()
+                               ? !warned[index].exchange(true, std::memory_order_relaxed)
+                               : !warned_oob.exchange(true, std::memory_order_relaxed);
+        if (first) {
+            LOG_WARNING(Render, "Unknown data format {} in NumBitsPerBlock, falling back to 32",
+                        index);
+        }
+        return 32;
+    }
     return BITS_PER_BLOCK[index];
 }
 
@@ -259,8 +289,22 @@ static constexpr std::array BITS_PER_ELEMENT = {
 };
 
 u32 NumBitsPerElement(DataFormat format) {
+    if (format == DataFormat::FormatInvalid) {
+        return 0;
+    }
     const u32 index = static_cast<u32>(format);
-    ASSERT_MSG(index < BITS_PER_ELEMENT.size(), "Invalid data format = {}", format);
+    if (index >= BITS_PER_ELEMENT.size() || BITS_PER_ELEMENT[index] < 0) {
+        static std::array<std::atomic<bool>, 64> warned{};
+        static std::atomic<bool> warned_oob{false};
+        const bool first = index < warned.size()
+                               ? !warned[index].exchange(true, std::memory_order_relaxed)
+                               : !warned_oob.exchange(true, std::memory_order_relaxed);
+        if (first) {
+            LOG_WARNING(Render, "Unknown data format {} in NumBitsPerElement, falling back to 32",
+                        index);
+        }
+        return 32;
+    }
     return BITS_PER_ELEMENT[index];
 }
 

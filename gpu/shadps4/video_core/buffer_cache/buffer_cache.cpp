@@ -123,20 +123,27 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
                        reqs.memoryTypeBits)
             .value();
-    // sanctuary (GitHub #61): SANCTUARY_ARENA_SYSTEM_MEMORY=1 keeps the buffer arenas (guest
-    // memory the GPU reads, ~400 MiB in the world, never freed) in system memory, for cards with
-    // little VRAM. Not the default: on a discrete card every vertex, index and constant read then
-    // crosses the bus. Measured only on an integrated GPU, where both are the same RAM.
-    if (const char* env = std::getenv("SANCTUARY_ARENA_SYSTEM_MEMORY"); env && *env == '1') {
+    {
         const auto& props = instance.GetMemoryProperties();
         for (u32 i = 0; i < props.memoryTypeCount; ++i) {
             const auto heap = props.memoryTypes[i].heapIndex;
             if (((reqs.memoryTypeBits >> i) & 1) &&
                 !(props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
-                arena_memory_type_index = i;
-                std::printf("GPU: buffer arenas in system memory (memory type %u)\n", i);
+                arena_fallback_memory_type_index = i;
                 break;
             }
+        }
+    }
+    // sanctuary (GitHub #61): SANCTUARY_ARENA_SYSTEM_MEMORY=1 keeps the buffer arenas (guest
+    // memory the GPU reads, ~400 MiB in the world, never freed) in system memory, for cards with
+    // little VRAM. Not the default: on a discrete card every vertex, index and constant read then
+    // crosses the bus. Measured only on an integrated GPU, where both are the same RAM.
+    if (const char* env = std::getenv("SANCTUARY_ARENA_SYSTEM_MEMORY"); env && *env == '1') {
+        if (arena_fallback_memory_type_index.has_value()) {
+            arena_memory_type_index = *arena_fallback_memory_type_index;
+            arena_fallback_memory_type_index.reset();
+            std::printf("GPU: buffer arenas in system memory (memory type %u)\n",
+                        arena_memory_type_index);
         }
     }
 
@@ -1121,11 +1128,26 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     SanctuaryStats::Timer timer{SanctuaryStats::t_resident};
 
-    const vk::MemoryAllocateInfo alloc_info = {
+    vk::MemoryAllocateInfo alloc_info = {
         .allocationSize = resident_blocks << block_shift,
         .memoryTypeIndex = arena_memory_type_index,
     };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    auto alloc_res = instance.GetDevice().allocateMemory(alloc_info);
+    if ((alloc_res.result == vk::Result::eErrorOutOfDeviceMemory ||
+         alloc_res.result == vk::Result::eErrorOutOfHostMemory) &&
+        arena_fallback_memory_type_index.has_value()) {
+        static bool logged_arena_fallback = false;
+        if (!logged_arena_fallback) {
+            logged_arena_fallback = true;
+            LOG_WARNING(Render_Vulkan,
+                        "VRAM exhausted during sparse arena allocation ({} bytes); falling back "
+                        "to system memory (type {})",
+                        alloc_info.allocationSize, *arena_fallback_memory_type_index);
+        }
+        alloc_info.memoryTypeIndex = *arena_fallback_memory_type_index;
+        alloc_res = instance.GetDevice().allocateMemory(alloc_info);
+    }
+    const auto device_memory = Vulkan::Check(alloc_res);
     resident_bytes += alloc_info.allocationSize;
     GrowBdaPageTable(last_block + 1);
 

@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace Vulkan {
 class Instance;
@@ -44,6 +46,31 @@ inline float CpuPercent(uint64_t process_delta, uint64_t wall_delta, unsigned co
     }
     return std::clamp(float(double(process_delta) * 100.0 / (double(wall_delta) * cores)), 0.0f, 100.0f);
 }
+
+/// The busiest GPU engine of this process, 0 to 100, from Windows' "GPU Engine" counters (one
+/// instance per process, adapter and engine: pid_1_luid_0x0_0x1_phys_0_eng_9_engtype_Graphics_1).
+/// Which engine a game's drawing counts on is up to the driver: NVIDIA 610 puts Vulkan on
+/// "Graphics_1" and leaves "3D" at 0. As Task Manager, the busiest one is the process' use. Negative
+/// when the process has no instance.
+class EngineUse {
+public:
+    explicit EngineUse(unsigned long pid) : prefix{L"pid_" + std::to_wstring(pid) + L"_"} {}
+    void Add(std::wstring_view instance, double percent) {
+        if (!instance.starts_with(prefix)) {
+            return;
+        }
+        // An instance can come twice (one per GPU process node): the engine's shares add up.
+        busiest = std::max(busiest, engines[std::wstring{instance}] += percent);
+    }
+    float Percent() const {
+        return engines.empty() ? -1.0f : std::clamp(float(busiest), 0.0f, 100.0f);
+    }
+
+private:
+    std::wstring prefix;
+    std::unordered_map<std::wstring, double> engines;
+    double busiest = 0.0;
+};
 
 /// The overlay text for the items in `mask`: one line each, or one line when `row`.
 inline std::string Format(const Sample& s, unsigned mask, bool row) {

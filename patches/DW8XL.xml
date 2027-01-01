@@ -227,6 +227,18 @@
             <Line Type="bytes" Address="0x00d73a58" Value="17b7d138" Pattern="c7 42 2c 00 00 00 00 c7 42 30 35 fa 0e 3c" At="10"/>
         </PatchList>
     </Metadata>
+    <!-- Fire shadows (GitHub #55). Up to five fires cast shadows, each drawn into the six faces of a cube.
+         Eboot 0xc10fa0 (1.04: 0xc30ba0) begins a face; it skips the clear when this cube's own record says
+         that the face was left empty the last time. But all cubes share one depth buffer, which holds
+         whatever face was drawn before. Two fires about equally far from the camera swap places in the
+         list every few frames; then a face is drawn against another fire's depth, parts of the shadow are
+         missing and it flickers. The patch removes the jump over the clear flags: every drawn face is
+         cleared. -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Fire Shadow Clear" Note="Shadows of fires no longer flicker where two fires are equally far away (dw8xl.ini fire_shadow_fix, run.py)." Author="DW8XL Port" PatchVer="0.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x01011152" Value="9090" Pattern="45 31 c9 8b 45 bc 41 85 c7 49 8b 96 58 01 00 00 74 04 45 8b 4e 0c" At="16"/>
+        </PatchList>
+    </Metadata>
     <!-- Soldier detail (GitHub #43). A common soldier's model has two detail levels; the second is one
          low mesh without the separate armour and helmet parts. Eboot 0x5c0210 (1.04: 0x5c4560) picks the
          second beyond 2000 units from the camera: a plain constant, or one of a pair (2000, 1000) in some

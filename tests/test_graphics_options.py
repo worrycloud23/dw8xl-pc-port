@@ -296,6 +296,13 @@ class FreeValuesTest(unittest.TestCase):
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '1'}), ['A', name])
         self.assertEqual(g.steady_camera_names(['A', name], {'camera_steady': '0'}), ['A'])
 
+    def test_fire_shadow(self):
+        name = g.FIRE_SHADOW_PATCH
+        self.assertIn(name, patches.available_patches(self.XML, '01.00'))
+        self.assertEqual(g.fire_shadow_names(['A'], {}), ['A', name])
+        self.assertEqual(g.fire_shadow_names(['A', name], {'fire_shadow_fix': '1'}), ['A', name])
+        self.assertEqual(g.fire_shadow_names(['A', name], {'fire_shadow_fix': '0'}), ['A'])
+
     def test_soldiers(self):
         available = patches.available_patches(self.XML, '01.00')
         for key, patch, choices in (('soldier_detail', g.SOLDIER_DETAIL_PATCH, g.SOLDIER_DETAILS),

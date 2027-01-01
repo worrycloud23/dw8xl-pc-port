@@ -152,7 +152,6 @@ add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shadps4/shader_recompiler/*.cpp)
-list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 set(COMMON
     shadps4/common/decoder.cpp shadps4/common/error.cpp
     shadps4/common/io_file.cpp shadps4/common/native_clock.cpp shadps4/common/number_utils.cpp
@@ -491,6 +490,11 @@ add_executable(perf-overlay-test EXCLUDE_FROM_ALL ../tests/test_perf_overlay.cpp
     shim/sanctuary_settings.cpp)
 target_include_directories(perf-overlay-test PRIVATE shim)
 target_compile_options(perf-overlay-test PRIVATE -UNDEBUG)
+add_executable(cache-robustness-test EXCLUDE_FROM_ALL ../tests/test_cache_robustness.cpp
+    shadps4/video_core/amdgpu/pixel_format.cpp shim/common/logging/log.cpp shim/common/assert.cpp)
+target_include_directories(cache-robustness-test PRIVATE shim shadps4)
+target_link_libraries(cache-robustness-test PRIVATE fmt::fmt)
+target_compile_options(cache-robustness-test PRIVATE -UNDEBUG)
 add_executable(signatures-test EXCLUDE_FROM_ALL ../tests/test_signatures.cpp)
 target_compile_options(signatures-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_executable(readback-queue-test EXCLUDE_FROM_ALL ../tests/test_readback_queue.cpp)

@@ -18,6 +18,7 @@
 #include <time.h>
 #include <math.h>
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_hidapi.h>
 #include <sys/stat.h>
 
 #define ERR_INVALID_ARG ((int32_t)0x80920001)
@@ -1032,56 +1033,141 @@ int runtime_pad_describe(void) {
     return g!=NULL;
 }
 
-/* GitHub #56: on Windows USB, a DualSense routes ch 0-1 to the 3.5mm headphone jack by default
- * and mutes the built-in speaker unless a HID effects state report enables audio_control (0x30)
- * and sets ucSpeakerVolume. Restores 0x00 when controller speaker output is disabled. */
+/* GitHub #56: on Windows USB, a DualShock 4 routes ch 0-1 to the 3.5mm headphone jack by default
+ * and mutes the built-in speaker unless USB Output Report 0x05 updates the volume registers:
+ * report[1] = 0x10 (L) | 0x20 (R) | 0x80 (speaker), report[19..20] = L/R, report[22] = speaker.
+ * Returns 1 if sent, 0 if not connected over USB (e.g. Bluetooth), -1 on HID error. */
+static int ds4_send_speaker_usb(SDL_Gamepad *g, int enable) {
+    const unsigned short vid = SDL_GetGamepadVendor(g);
+    const unsigned short pid = SDL_GetGamepadProduct(g);
+    const char *gpath = SDL_GetGamepadPath(g);
+    struct SDL_hid_device_info *devs = SDL_hid_enumerate(vid, pid);
+    if (!devs) return 0;
+    const char *match = NULL;
+    if (gpath && gpath[0]) {
+        for (struct SDL_hid_device_info *it = devs; it; it = it->next) {
+            if (it->path && strcmp(it->path, gpath) == 0 &&
+                it->bus_type != SDL_HID_API_BUS_BLUETOOTH) {
+                match = it->path;
+                break;
+            }
+        }
+    }
+    if (!match) {
+        for (struct SDL_hid_device_info *it = devs; it; it = it->next) {
+            if (it->path && it->bus_type == SDL_HID_API_BUS_USB &&
+                it->usage_page == 0x0001 && it->usage == 0x0005) {
+                match = it->path;
+                break;
+            }
+        }
+    }
+    if (!match) {
+        for (struct SDL_hid_device_info *it = devs; it; it = it->next) {
+            if (it->path && it->bus_type == SDL_HID_API_BUS_USB) {
+                match = it->path;
+                break;
+            }
+        }
+    }
+    if (!match) {
+        SDL_hid_free_enumeration(devs);
+        return 0;
+    }
+    SDL_hid_device *dev = SDL_hid_open_path(match);
+    SDL_hid_free_enumeration(devs);
+    if (!dev) return -1;
+    uint8_t report[32] = {0};
+    report[0] = 0x05;               /* USB output report ID */
+    report[1] = 0x10 | 0x20 | 0x80; /* update headphone L/R + speaker volume only (keep rumble/LED) */
+    if (enable) {
+        report[19] = 0x00; /* ucVolumeLeft (3.5mm jack muted) */
+        report[20] = 0x00; /* ucVolumeRight (3.5mm jack muted) */
+        report[22] = 0x4F; /* ucVolumeSpeaker (built-in mono speaker max; PCM gain already applied) */
+    } else {
+        report[19] = 0x4F; /* restore 3.5mm jack left */
+        report[20] = 0x4F; /* restore 3.5mm jack right */
+        report[22] = 0x00; /* mute built-in speaker */
+    }
+    int wrote = SDL_hid_write(dev, report, sizeof(report));
+    SDL_hid_close(dev);
+    return wrote == (int)sizeof(report) ? 1 : -1;
+}
+
+/* GitHub #56: on Windows USB, DualSense and DualShock 4 route ch 0-1 to the 3.5mm headphone jack
+ * by default and mute the built-in speaker until a HID report enables speaker routing. Restores
+ * default headphone routing when controller speaker output is disabled. */
 void runtime_pad_set_speaker(int enable) {
-    static int ps5_speaker_active = 0;
-    static int ps5_error_logged = 0;
-    static SDL_JoystickID ps5_speaker_id = 0;
+    static int speaker_active = 0;
+    static int error_logged = 0;
+    static SDL_JoystickID speaker_id = 0;
+    static SDL_GamepadType speaker_type = SDL_GAMEPAD_TYPE_UNKNOWN;
     pthread_mutex_lock(&lock);
     SDL_Gamepad *g = current_gamepad();
     if (!g) {
-        ps5_speaker_active = 0;
-        ps5_speaker_id = 0;
+        speaker_active = 0;
+        speaker_id = 0;
+        speaker_type = SDL_GAMEPAD_TYPE_UNKNOWN;
         pthread_mutex_unlock(&lock);
         return;
     }
-    if (SDL_GetGamepadType(g) != SDL_GAMEPAD_TYPE_PS5) {
+    SDL_GamepadType type = SDL_GetGamepadType(g);
+    if (type != SDL_GAMEPAD_TYPE_PS5 && type != SDL_GAMEPAD_TYPE_PS4) {
         pthread_mutex_unlock(&lock);
         return;
     }
     SDL_JoystickID id = SDL_GetGamepadID(g);
     if (enable) {
-        if (ps5_speaker_active && ps5_speaker_id == id) {
+        if (speaker_active && speaker_id == id && speaker_type == type) {
             pthread_mutex_unlock(&lock);
             return;
         }
-        uint8_t state[47] = {0};
-        state[0] = 0x20 | 0x80; /* ucEnableBits1: speaker volume + audio control */
-        state[5] = 0x64;        /* ucSpeakerVolume: 100% (PCM gain already applied) */
-        state[7] = 0x30;        /* ucAudioEnableBits: built-in mono speaker */
-        if (SDL_SendGamepadEffect(g, state, (int)sizeof(state))) {
-            ps5_speaker_active = 1;
-            ps5_speaker_id = id;
-            ps5_error_logged = 0;
-            printf("Runtime: DualSense USB speaker routing -> built-in speaker\n");
-        } else if (!ps5_error_logged) {
-            ps5_error_logged = 1;
-            fprintf(stderr, "Runtime: DualSense speaker routing failed (%s)\n", SDL_GetError());
+        if (type == SDL_GAMEPAD_TYPE_PS5) {
+            uint8_t state[47] = {0};
+            state[0] = 0x20 | 0x80; /* ucEnableBits1: speaker volume + audio control */
+            state[5] = 0x64;        /* ucSpeakerVolume: 100% (PCM gain already applied) */
+            state[7] = 0x30;        /* ucAudioEnableBits: built-in mono speaker */
+            if (SDL_SendGamepadEffect(g, state, (int)sizeof(state))) {
+                speaker_active = 1;
+                speaker_id = id;
+                speaker_type = type;
+                error_logged = 0;
+                printf("Runtime: DualSense USB speaker routing -> built-in speaker\n");
+            } else if (!error_logged) {
+                error_logged = 1;
+                fprintf(stderr, "Runtime: DualSense speaker routing failed (%s)\n", SDL_GetError());
+            }
+        } else {
+            int res = ds4_send_speaker_usb(g, 1);
+            if (res > 0) {
+                speaker_active = 1;
+                speaker_id = id;
+                speaker_type = type;
+                error_logged = 0;
+                printf("Runtime: DualShock 4 USB speaker routing -> built-in speaker\n");
+            } else if (res < 0 && !error_logged) {
+                error_logged = 1;
+                fprintf(stderr, "Runtime: DualShock 4 speaker routing failed (%s)\n", SDL_GetError());
+            }
         }
     } else {
-        if (!ps5_speaker_active || ps5_speaker_id != id) {
+        if (!speaker_active || speaker_id != id || speaker_type != type) {
             pthread_mutex_unlock(&lock);
             return;
         }
-        uint8_t state[47] = {0};
-        state[0] = 0x80; /* ucEnableBits1: audio control */
-        state[7] = 0x00; /* ucAudioEnableBits: default 3.5mm headphone jack */
-        SDL_SendGamepadEffect(g, state, (int)sizeof(state));
-        ps5_speaker_active = 0;
-        ps5_speaker_id = 0;
-        printf("Runtime: DualSense USB speaker routing -> headphones (default)\n");
+        if (type == SDL_GAMEPAD_TYPE_PS5) {
+            uint8_t state[47] = {0};
+            state[0] = 0x80; /* ucEnableBits1: audio control */
+            state[7] = 0x00; /* ucAudioEnableBits: default 3.5mm headphone jack */
+            SDL_SendGamepadEffect(g, state, (int)sizeof(state));
+            printf("Runtime: DualSense USB speaker routing -> headphones (default)\n");
+        } else {
+            ds4_send_speaker_usb(g, 0);
+            printf("Runtime: DualShock 4 USB speaker routing -> headphones (default)\n");
+        }
+        speaker_active = 0;
+        speaker_id = 0;
+        speaker_type = SDL_GAMEPAD_TYPE_UNKNOWN;
     }
     pthread_mutex_unlock(&lock);
 }

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdio>
+#include <cstring>
+#include <xxhash.h>
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
+#include "common/serdes.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 
@@ -30,6 +33,63 @@ std::mutex m_request{};
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
+
+struct BlobTrailer {
+    u64 magic;
+    u64 hash;
+};
+static_assert(sizeof(BlobTrailer) == 16);
+constexpr u64 BLOB_TRAILER_MAGIC = 0x5343484B30303031ULL; // "SCHK0001"
+
+thread_local std::filesystem::path last_loaded_blob_path{};
+
+bool IsValidSpirv(const u32* words, size_t count) {
+    if (count < 5 || words[0] != 0x07230203u) {
+        return false;
+    }
+    size_t i = 5;
+    while (i < count) {
+        const size_t wc = words[i] >> 16;
+        if (wc == 0 || i + wc > count) {
+            return false;
+        }
+        i += wc;
+    }
+    return i == count;
+}
+
+bool VerifyAndStripTrailer(Storage::BlobType type, std::vector<u8>& raw) {
+    if (raw.empty()) {
+        return false;
+    }
+    if (raw.size() >= sizeof(BlobTrailer)) {
+        BlobTrailer trailer{};
+        std::memcpy(&trailer, raw.data() + raw.size() - sizeof(BlobTrailer), sizeof(BlobTrailer));
+        if (trailer.magic == BLOB_TRAILER_MAGIC) {
+            const size_t payload_size = raw.size() - sizeof(BlobTrailer);
+            if (XXH3_64bits(raw.data(), payload_size) != trailer.hash) {
+                return false;
+            }
+            raw.resize(payload_size);
+            if (type == Storage::BlobType::ShaderBinary) {
+                if ((payload_size % sizeof(u32)) != 0 ||
+                    !IsValidSpirv(reinterpret_cast<const u32*>(raw.data()),
+                                  payload_size / sizeof(u32))) {
+                    return false;
+                }
+            }
+            return !raw.empty();
+        }
+    }
+    // Legacy file written without an integrity trailer: keep existing caches valid.
+    if (type == Storage::BlobType::ShaderBinary) {
+        if ((raw.size() % sizeof(u32)) != 0 ||
+            !IsValidSpirv(reinterpret_cast<const u32*>(raw.data()), raw.size() / sizeof(u32))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 } // namespace
 
@@ -194,7 +254,14 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                 temp += ".tmp";
                 {
                     const auto file = IOFile{temp, FileAccessMode::Create};
-                    if (!file.IsOpen() || file.Write(v) != v.size()) {
+                    const size_t payload_bytes = v.size() * sizeof(T);
+                    const BlobTrailer trailer{BLOB_TRAILER_MAGIC,
+                                              XXH3_64bits(v.data(), payload_bytes)};
+                    const bool ok_payload = file.IsOpen() && file.Write(v) == v.size();
+                    const bool ok_trailer =
+                        ok_payload &&
+                        file.WriteRaw<u8>(&trailer, sizeof(trailer)) == sizeof(trailer);
+                    if (!ok_trailer) {
                         if (++failures_in_row == 16) {
                             std::printf("Shader cache: cannot write to %s; shaders are not cached "
                                         "and are compiled again at every start (move the game "
@@ -237,9 +304,36 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
         v.resize(stat.m_uncomp_size / sizeof(T));
         mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0);
     } else {
-        const auto file = IOFile{path, FileAccessMode::Read};
-        v.resize(file.GetSize() / sizeof(T));
-        file.Read(v);
+        std::vector<u8> raw;
+        bool exists = false;
+        bool valid = false;
+        {
+            const auto file = IOFile{path, FileAccessMode::Read};
+            if (!file.IsOpen()) {
+                return;
+            }
+            exists = true;
+            const size_t size = file.GetSize();
+            if (size > 0) {
+                raw.resize(size);
+                if (file.Read(raw) == size && VerifyAndStripTrailer(type, raw) &&
+                    (raw.size() % sizeof(T)) == 0) {
+                    valid = true;
+                }
+            }
+        }
+        if (exists && !valid) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            LOG_WARNING(Render, "Shader cache: removed corrupted blob {}", path.string());
+            v.clear();
+            return;
+        }
+        v.resize(raw.size() / sizeof(T));
+        if (!raw.empty()) {
+            std::memcpy(v.data(), raw.data(), raw.size());
+        }
+        last_loaded_blob_path = path;
     }
 }
 
@@ -320,21 +414,62 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                 mz_zip_reader_file_stat(&zip_ar, index, &stat);
                 std::vector<u8> data(stat.m_uncomp_size);
                 mz_zip_reader_extract_to_mem(&zip_ar, index, data.data(), data.size(), 0);
-                func(std::move(data));
+                try {
+                    func(std::move(data));
+                } catch (const Serialization::CorruptedArchive& e) {
+                    std::printf("Shader cache: corrupted entry (%s); skipping remaining preload "
+                                "and scheduling rebuild\n",
+                                e.what());
+                    std::fflush(stdout);
+                    MarkInvalid();
+                    return;
+                }
             }
         }
     } else {
-        for (const auto& file_name : std::filesystem::directory_iterator{cache_path}) {
+        std::error_code ec;
+        for (const auto& file_name : std::filesystem::directory_iterator{cache_path, ec}) {
             if (stop && stop()) {
                 return;
             }
             if (file_name.path().extension().string().ends_with(ext)) {
                 using namespace Common::FS;
-                const auto& file = IOFile{file_name, FileAccessMode::Read};
-                if (file.IsOpen()) {
-                    std::vector<u8> data(file.GetSize());
-                    file.Read(data);
+                std::vector<u8> data;
+                bool valid = false;
+                {
+                    const auto file = IOFile{file_name, FileAccessMode::Read};
+                    if (!file.IsOpen()) {
+                        continue;
+                    }
+                    const size_t size = file.GetSize();
+                    if (size > 0) {
+                        data.resize(size);
+                        valid = file.Read(data) == size && VerifyAndStripTrailer(type, data);
+                    }
+                }
+                if (!valid) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(file_name.path(), rm_ec);
+                    LOG_WARNING(Render, "Shader cache: removed corrupted blob {}",
+                                file_name.path().string());
+                    continue;
+                }
+                last_loaded_blob_path.clear();
+                try {
                     func(std::move(data));
+                } catch (const Serialization::CorruptedArchive& e) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(file_name.path(), rm_ec);
+                    if (!last_loaded_blob_path.empty()) {
+                        std::filesystem::remove(last_loaded_blob_path, rm_ec);
+                        last_loaded_blob_path.clear();
+                    }
+                    std::printf("Shader cache: corrupted entry (%s); skipping remaining preload "
+                                "and scheduling rebuild\n",
+                                e.what());
+                    std::fflush(stdout);
+                    MarkInvalid();
+                    return;
                 }
             }
         }

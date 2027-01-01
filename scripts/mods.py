@@ -14,6 +14,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 
 # A module flag, not os.name at call time: tests simulate Windows by patching this alone (patching
@@ -664,7 +665,7 @@ def conflicts(root, names, game=None):
 def mod_summary(folder, game=None):
     """Counts of each asset kind inside a mod folder."""
     folder = Path(folder)
-    counts = {'files': 0, 'patches': 0, 'textures': 0, 'linkdata': 0}
+    counts = {'files': 0, 'patches': 0, 'textures': 0, 'linkdata': 0, 'settings': 0}
     try:
         counts['files'] = sum(1 for _ in mod_files(folder, game))
     except (OSError, ValueError):
@@ -681,19 +682,283 @@ def mod_summary(folder, game=None):
         counts['linkdata'] = len(linkdata_slots(folder))
     except (OSError, ValueError):
         pass
+    try:
+        counts['settings'] = len(mod_settings_schema(folder, game))
+    except (OSError, ValueError):
+        pass
     return counts
 
 
-def save_config(config_path, order, disabled, winners=None):
-    """Atomically write mods.json with load order, disabled mods, and per-asset winners."""
+def _read_config_raw(config_path):
+    if not config_path or not Path(config_path).is_file():
+        return {}
+    try:
+        data = json.loads(Path(config_path).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_config_raw(config_path, payload):
     config_path = Path(config_path)
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {'order': list(order), 'disabled': list(disabled)}
-    if winners:
-        payload['winners'] = dict(sorted(winners.items()))
     tmp = config_path.with_suffix(config_path.suffix + '.tmp')
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
     os.replace(tmp, config_path)
+
+
+def _read_mod_json(folder, game=None):
+    folder = Path(folder)
+    layout = content_root(folder, data_roots(game))
+    places = list(dict.fromkeys([folder, layout[0] if layout else folder]))
+    for place in places:
+        if not place.is_dir():
+            continue
+        meta = child(place, 'mod.json')
+        if meta.is_file() and not meta.is_symlink():
+            try:
+                fields = json.loads(meta.read_text(encoding='utf-8'))
+                return fields if isinstance(fields, dict) else {}
+            except (OSError, ValueError):
+                return {}
+    return {}
+
+
+def mod_settings_schema(folder, game=None):
+    """Normalized list of configurable settings declared in mod.json's 'settings' array."""
+    fields = _read_mod_json(folder, game)
+    raw_list = fields.get('settings')
+    if not isinstance(raw_list, list):
+        return []
+    schema = []
+    seen = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        key = item.get('key')
+        kind = item.get('type')
+        if not isinstance(key, str) or not key.strip() or key.strip() in seen:
+            continue
+        key = key.strip()
+        if kind not in ('int', 'float', 'bool', 'choice'):
+            continue
+        spec = {
+            'key': key,
+            'type': kind,
+            'label': str(item.get('label') or key).strip(),
+            'label_en': str(item.get('label_en') or item.get('label') or key).strip(),
+            'description': str(item.get('description') or '').strip(),
+            'description_en': str(item.get('description_en') or item.get('description') or '').strip(),
+        }
+        if kind == 'int':
+            lo = item.get('min')
+            hi = item.get('max')
+            step = item.get('step')
+            spec['min'] = int(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) else None
+            spec['max'] = int(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) else None
+            spec['step'] = int(step) if isinstance(step, (int, float)) and not isinstance(step, bool) and int(step) > 0 else 1
+            raw_def = item.get('default', spec['min'] if spec['min'] is not None else 0)
+            spec['default'] = coerce_setting_value(spec, raw_def, fallback=0)
+        elif kind == 'float':
+            lo = item.get('min')
+            hi = item.get('max')
+            step = item.get('step')
+            spec['min'] = float(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) else None
+            spec['max'] = float(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) else None
+            spec['step'] = float(step) if isinstance(step, (int, float)) and not isinstance(step, bool) and float(step) > 0 else 0.1
+            raw_def = item.get('default', spec['min'] if spec['min'] is not None else 0.0)
+            spec['default'] = coerce_setting_value(spec, raw_def, fallback=0.0)
+        elif kind == 'bool':
+            spec['default'] = bool(item.get('default', False))
+        elif kind == 'choice':
+            raw_choices = item.get('choices')
+            if not isinstance(raw_choices, list) or not raw_choices:
+                continue
+            choices = [str(c) for c in raw_choices]
+            spec['choices'] = choices
+            raw_def = str(item.get('default', choices[0]))
+            spec['default'] = raw_def if raw_def in choices else choices[0]
+        seen.add(key)
+        schema.append(spec)
+    return schema
+
+
+def coerce_setting_value(spec, raw, fallback=None):
+    """Validates and clamps a single setting value according to its schema spec."""
+    default = spec.get('default', fallback)
+    kind = spec.get('type')
+    if kind == 'bool':
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ('1', 'true', 'yes', 'on'):
+                return True
+            if low in ('0', 'false', 'no', 'off'):
+                return False
+        return bool(default)
+    if kind == 'int':
+        try:
+            val = int(round(float(raw)))
+        except (TypeError, ValueError):
+            val = int(default) if default is not None else 0
+        if spec.get('min') is not None:
+            val = max(spec['min'], val)
+        if spec.get('max') is not None:
+            val = min(spec['max'], val)
+        return val
+    if kind == 'float':
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = float(default) if default is not None else 0.0
+        if spec.get('min') is not None:
+            val = max(spec['min'], val)
+        if spec.get('max') is not None:
+            val = min(spec['max'], val)
+        return val
+    if kind == 'choice':
+        text = str(raw) if raw is not None else ''
+        choices = spec.get('choices', [])
+        if text in choices:
+            return text
+        return default if default in choices else (choices[0] if choices else '')
+    return default
+
+
+def effective_mod_settings(folder, saved=None, game=None):
+    """Returns {key: validated_value} combining mod.json defaults with saved overrides."""
+    schema = mod_settings_schema(folder, game)
+    saved = saved if isinstance(saved, dict) else {}
+    result = {}
+    for spec in schema:
+        key = spec['key']
+        result[key] = coerce_setting_value(spec, saved[key]) if key in saved else spec['default']
+    return result
+
+
+def read_mod_settings(config_path):
+    """Reads the optional 'settings' mapping ({mod_name: {key: value}}) from mods.json."""
+    raw = _read_config_raw(config_path).get('settings', {})
+    if not isinstance(raw, dict):
+        return {}
+    return {k: dict(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def save_mod_settings(config_path, mod_name, values):
+    """Atomically updates one mod's settings in mods.json while preserving all other fields."""
+    payload = _read_config_raw(config_path)
+    payload.setdefault('order', [])
+    payload.setdefault('disabled', [])
+    settings = payload.get('settings')
+    settings = dict(settings) if isinstance(settings, dict) else {}
+    if values:
+        settings[mod_name] = dict(values)
+    else:
+        settings.pop(mod_name, None)
+    if settings:
+        payload['settings'] = dict(sorted(settings.items()))
+    else:
+        payload.pop('settings', None)
+    _write_config_raw(config_path, payload)
+
+
+def _declared_xml_params(xml_files):
+    declared = set()
+    for xml_path in xml_files:
+        try:
+            root = ET.parse(xml_path).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        for meta in root.iter('Metadata'):
+            raw = meta.get('Params', '')
+            declared.update(p for p in raw.split() if p)
+    return declared
+
+
+def enabled_patch_params(root, config, enabled=True, game=None):
+    """Collects {param_key: str_value} from enabled mods' mod.json settings, emitting only
+    keys declared in each mod's own patches/*.xml Params attribute."""
+    if not enabled:
+        return {}
+    root = Path(root)
+    saved_all = read_mod_settings(config)
+    params = {}
+    for name in selected(root, config, game):
+        folder = root / name
+        xmls = patch_files(folder)
+        if not xmls:
+            continue
+        schema = mod_settings_schema(folder, game)
+        if not schema:
+            continue
+        declared = _declared_xml_params(xmls)
+        if not declared:
+            continue
+        effective = effective_mod_settings(folder, saved_all.get(name), game)
+        for spec in schema:
+            key = spec['key']
+            if key not in declared:
+                continue
+            val = effective[key]
+            if spec['type'] == 'bool':
+                params[key] = '1' if val else '0'
+            else:
+                params[key] = str(val)
+    return params
+
+
+def seed_bundled_mods(bundled_dir, mods_dir, config_path, game=None):
+    """Copies bundled mods into `mods_dir` once (starting disabled so vanilla is untouched).
+    Records seeded names in mods.json so deleted bundled mods are never re-created."""
+    bundled_dir = Path(bundled_dir)
+    if not bundled_dir.is_dir():
+        return []
+    mods_dir = Path(mods_dir)
+    roots = data_roots(game)
+    candidates = sorted((p.name for p in bundled_dir.iterdir() if _is_mod_dir(p, roots)),
+                        key=lambda n: (n.casefold(), n))
+    if not candidates:
+        return []
+    payload = _read_config_raw(config_path)
+    seeded = payload.get('seeded') if isinstance(payload.get('seeded'), list) else []
+    seeded_set = {s for s in seeded if isinstance(s, str)}
+    disabled = payload.get('disabled') if isinstance(payload.get('disabled'), list) else []
+    disabled = [d for d in disabled if isinstance(d, str)]
+    added = []
+    for name in candidates:
+        if name in seeded_set:
+            continue
+        seeded_set.add(name)
+        seeded.append(name)
+        target = mods_dir / name
+        if not target.exists():
+            mods_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(bundled_dir / name, target, symlinks=False)
+            if name not in disabled:
+                disabled.append(name)
+            added.append(name)
+    if added or len(seeded) != len(payload.get('seeded', []) if isinstance(payload.get('seeded'), list) else []):
+        payload.setdefault('order', [])
+        payload['disabled'] = disabled
+        payload['seeded'] = seeded
+        _write_config_raw(config_path, payload)
+    return added
+
+
+def save_config(config_path, order, disabled, winners=None):
+    """Atomically write mods.json with load order, disabled mods, and per-asset winners,
+    preserving optional keys such as 'settings' and 'seeded'."""
+    payload = _read_config_raw(config_path)
+    payload['order'] = list(order)
+    payload['disabled'] = list(disabled)
+    if winners:
+        payload['winners'] = dict(sorted(winners.items()))
+    else:
+        payload.pop('winners', None)
+    _write_config_raw(config_path, payload)
 
 
 def install_mod(source, mods_dir, game=None):

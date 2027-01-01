@@ -42,6 +42,27 @@
       "type": "array",
       "items": { "type": "string" },
       "description": "Optional mod IDs or folder names to load after this mod when present."
+    },
+    "settings": {
+      "type": "array",
+      "description": "Optional configurable parameters editable in the launcher's Mod settings dialog and passed to patches/*.xml.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string" },
+          "type": { "type": "string", "enum": ["int", "float", "bool", "choice"] },
+          "label": { "type": "string" },
+          "label_en": { "type": "string" },
+          "description": { "type": "string" },
+          "description_en": { "type": "string" },
+          "default": {},
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "step": { "type": "number" },
+          "choices": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["key", "type"]
+      }
     }
   },
   "required": ["name"],

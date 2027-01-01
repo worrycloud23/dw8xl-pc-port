@@ -27,8 +27,8 @@ uint64_t Ticks(const FILETIME& time) {
     return (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
 }
 
-// This process's use of the GPU's 3D engines, as Task Manager shows it ("GPU Engine" counters,
-// any vendor). Negative until the second sample or without the counters.
+// This process's use of the GPU ("GPU Engine" counters, any vendor; EngineUse). Negative until the
+// second sample or without the counters.
 class GpuUsage {
 public:
     GpuUsage() {
@@ -43,7 +43,6 @@ public:
             return;
         }
         PdhCollectQueryData(query);
-        pid = L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_";
     }
 
     float Percent() {
@@ -61,21 +60,19 @@ public:
                                          items) != ERROR_SUCCESS) {
             return -1.0f;
         }
-        double total = 0.0;
+        EngineUse use{GetCurrentProcessId()};
         for (DWORD i = 0; i < count; ++i) {
-            const wchar_t* name = items[i].szName;
-            if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA && wcsstr(name, pid.c_str()) &&
-                wcsstr(name, L"engtype_3D")) {
-                total += items[i].FmtValue.doubleValue;
+            if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+                items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) {
+                use.Add(items[i].szName, items[i].FmtValue.doubleValue);
             }
         }
-        return std::clamp(float(total), 0.0f, 100.0f);
+        return use.Percent();
     }
 
 private:
     PDH_HQUERY query = nullptr;
     PDH_HCOUNTER counter = nullptr;
-    std::wstring pid;
     std::vector<unsigned char> buffer;
 };
 

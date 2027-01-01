@@ -214,7 +214,7 @@ def main():
     mods_dir = env.get('SANCTUARY_MODS_DIR', data / 'mods')
     mods_config = env.get('SANCTUARY_MODS_CONFIG', data / 'mods.json')
     mods_enabled = env.get('SANCTUARY_MODS_ENABLED', '1') != '0'
-    mods_game = env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243')
+    mods_game = env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00159')
     mod_patch_files = mods.enabled_patch_files(mods_dir, mods_config, mods_enabled, mods_game)
     mod_texture_dirs = []
     mod_manifest = out / 'linkdata-mods.txt'
@@ -305,7 +305,7 @@ def main():
             p for p in (existing_packs, *(str(Path(d).resolve()) for d in mod_texture_dirs)) if p)
         derived.append('SANCTUARY_TEXTURE_PACKS')
 
-    game = Path(env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00243'))
+    game = Path(env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00159'))
     if not (game / 'eboot.bin').is_file():
         fail(f'No eboot.bin in {game} (set SANCTUARY_GAME_DIR).')
     base_game = game  # the dump itself, also when an update is laid over it below
@@ -456,10 +456,12 @@ def main():
                     names = [n for n in names if not n.startswith(graphics_options.RESOLUTION_PREFIX)]
             # DW8XL: dw8xl.ini camera_distance (launcher Display page) pulls the battle camera back.
             # camera_steady (on by default) keeps it from shaking after the character stops.
+            # fire_shadow_fix (on by default) keeps the shadows of fires from flickering.
             if dw8:
                 dw8_ini = graphics_options.read_ini(env['SANCTUARY_CONFIG'])
                 names = graphics_options.camera_distance_names(names, dw8_ini)
                 names = graphics_options.steady_camera_names(names, dw8_ini)
+                names = graphics_options.fire_shadow_names(names, dw8_ini)
                 names = graphics_options.soldier_names(names, dw8_ini)
             available = patches.available_patches(patch_xml, profile[2])
             frame_rates = any(n.startswith(graphics_options.FPS_PREFIX) for n in available)
@@ -481,6 +483,8 @@ def main():
         run_names = env.get('SANCTUARY_PATCHES', '')
         if profile:
             run_names, patch_values, chosen_as = graphics_options.with_values(names, presets)
+            for key, value in mods.enabled_patch_params(mods_dir, mods_config, mods_enabled, mods_game).items():
+                patch_values.setdefault(key, value)
             run_names = ';'.join(run_names)
         (out / 'patch_status.json').unlink(missing_ok=True)
         run_script('patches.py', '--out', out, '--extra', run_names, '--game-dir', game,

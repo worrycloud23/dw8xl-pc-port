@@ -532,16 +532,10 @@ PATCHES_DIR=Path(__file__).resolve().parent.parent/'patches'
 # Built-in patch file per game: its title IDs, the AppVer its metadata is tagged with and the
 # title that also recognizes a release under an ID not listed. The signatures find the sites in
 # any region or version whose code matches, so the eboot.bin build is not checked.
-GAMES=[({'CUSA07671','CUSA05670'},PATCHES_DIR/'WipEout_Omega_Collection.xml','01.00',
-        'WipEout Omega Collection'),
-       ({'CUSA00068','CUSA00006','CUSA00004'},PATCHES_DIR/'Knack.xml','01.10','Knack'),
-       ({'CUSA00159'},PATCHES_DIR/'DW8XL.xml','01.00','Dynasty Warriors 8: Xtreme Legends')]
-# The builds the built-in Address values and third-party patch files are written for (Knack 1.00,
-# Niko's shadPS4 resolution patches, #12, and 1.10; the first is the base port's).
-REFERENCE_SHA256='d85c8135d330c3b601bf5dc3f1dd86bd6119fb8a9fce372bed2c9785f9a79299'
-REFERENCE_SHA256S={REFERENCE_SHA256,
-                   '7c9574f72fbefa2012e13817afab94e4a785a709c2c1344195428276c398c157',
-                   'b4b05b4b5cbdc2d603621e8d3f075e3fce19f9b2ff907c9496d4887195cc8f14'}
+GAMES=[({'CUSA00159'},PATCHES_DIR/'DW8XL.xml','01.00','Dynasty Warriors 8: Xtreme Legends')]
+# The builds third-party patch files (absolute addresses) are applied to. Only the base port's so far:
+# no build of this game is listed, so such files are read but never applied to it.
+REFERENCE_SHA256S={'d85c8135d330c3b601bf5dc3f1dd86bd6119fb8a9fce372bed2c9785f9a79299'}
 DMEM_RETAIL_MB=5056  # runtime_memory.c POOL_SIZE default
 
 
@@ -779,7 +773,7 @@ def main():
     p.add_argument('--param',action='append',default=[],metavar='NAME=VALUE',
                    help='a value of a parameterised patch (repeat; see the module docstring)')
     p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
-    p.add_argument('--game-dir',type=Path,default=Path(os.environ.get('SANCTUARY_GAME_DIR','../CUSA00243')))
+    p.add_argument('--game-dir',type=Path,default=Path(os.environ.get('SANCTUARY_GAME_DIR','../CUSA00159')))
     a=p.parse_args()
     try:
         params=parse_params(a.param)

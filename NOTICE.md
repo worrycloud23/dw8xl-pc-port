@@ -102,3 +102,9 @@ here with the date of the change. Later changes are recorded in the git history 
   names, event flag waiters (`src/runtime_extra.c`), the game's sound stream objects (`src/probe.c`)
   and NGS2 voice state (`src/ngs2/System.cpp`) to the log; `SANCTUARY_NGS2_STREAM_TRACE=1` logs
   the calls on stream voices.
+
+### 2027-01-01
+- Removed what this game does not use: the Knack and WipEout profiles and patch files
+  (`scripts/game_profiles.py`, `scripts/patches.py`, `patches/`), MediEvil's `r.SetRes` code
+  (`src/runtime_extra.c`), `scripts/steam_shortcut.py`, and shadPS4 files that were never compiled
+  (listed in `gpu/VENDOR.txt`). `run.py` and `scripts/patches.py` look for `CUSA00159` by default.

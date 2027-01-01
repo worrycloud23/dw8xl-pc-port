@@ -6,6 +6,7 @@
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 
+#include <atomic>
 #include <magic_enum/magic_enum.hpp>
 
 #define INVALID_NUMBER_FORMAT_COMBO                                                                \
@@ -781,16 +782,45 @@ static auto surface_format_table = []() constexpr {
 }();
 
 vk::Format TrySurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format) {
+    const auto df = static_cast<u32>(data_format);
+    const auto nf = static_cast<u32>(num_format);
+    if (df >= (1u << amd_gpu_data_format_bit_size) ||
+        nf >= (1u << amd_gpu_number_format_bit_size)) {
+        return vk::Format::eUndefined;
+    }
     return surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
 }
 
 vk::Format SurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format) {
-    vk::Format result = surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
-    bool found =
-        result != vk::Format::eUndefined || data_format == AmdGpu::DataFormat::FormatInvalid;
-    ASSERT_MSG(found, "Unknown data_format={} and num_format={}", static_cast<u32>(data_format),
-               static_cast<u32>(num_format));
-    return result;
+    if (data_format == AmdGpu::DataFormat::FormatInvalid) {
+        return vk::Format::eUndefined;
+    }
+    const vk::Format result = TrySurfaceFormat(data_format, num_format);
+    if (result != vk::Format::eUndefined) {
+        return result;
+    }
+    const auto df = static_cast<u32>(data_format);
+    const auto nf = static_cast<u32>(num_format);
+    bool should_warn = false;
+    if (df < (1u << amd_gpu_data_format_bit_size) &&
+        nf < (1u << amd_gpu_number_format_bit_size)) {
+        static std::array<std::atomic<bool>,
+                          (1u << amd_gpu_data_format_bit_size) *
+                              (1u << amd_gpu_number_format_bit_size)>
+            warned{};
+        const size_t key = (size_t(df) << amd_gpu_number_format_bit_size) | size_t(nf);
+        should_warn = !warned[key].exchange(true, std::memory_order_relaxed);
+    } else {
+        static std::atomic<bool> warned_oob{false};
+        should_warn = !warned_oob.exchange(true, std::memory_order_relaxed);
+    }
+    if (should_warn) {
+        LOG_WARNING(Render_Vulkan,
+                    "Unknown surface format data_format={} num_format={}, falling back to "
+                    "R8G8B8A8Unorm",
+                    df, nf);
+    }
+    return vk::Format::eR8G8B8A8Unorm;
 }
 
 static constexpr DepthFormatInfo CreateDepthFormatInfo(

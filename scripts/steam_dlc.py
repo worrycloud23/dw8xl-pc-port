@@ -9,12 +9,15 @@ are redrawn at the PS4 sizes (the content sits 1.5 times as large at the top lef
 motions (_A2G) are turned into the quaternion curves (_A1G) the PS4 version plays.
 """
 import argparse
+import hashlib
 import json
 import math
 import multiprocessing
 import os
+import re
 import struct
 import sys
+import zipfile
 import zlib
 from array import array
 from collections import Counter
@@ -23,9 +26,11 @@ from functools import lru_cache, partial
 from operator import itemgetter
 from pathlib import Path
 
+from game_profiles import game_language
+
 LABEL = 'DW8XLDLC%08d'  # the runtime lists folders with a 16-character name only
 FLOAT2, FLOAT3, FLOAT4 = 1, 2, 3
-GRID = 128  # cells per side of the map that tells which surface a part of a texture belongs to
+GRID = 256  # cells per side of the map (4x4 BC1 block resolution for 1024x1024 textures)
 NORMAL, UV, TANGENT, FACE_BLEND = 3, 5, 6, 0x10a
 OPAQUE = b'\xff\xff' + bytes(6)
 WHITE, DULL, FLAT = 0xffff, 2 << 11 | 1 << 5, 16 << 11 | 32 << 5 | 31  # RGB565
@@ -61,10 +66,23 @@ SLOTS = {
     'mount': ((11, 11, 10),) * 4,
     'weapon': ((9, 9, 8),) * 4,
 }
+# Native PS4 shaders verified present in both DW8XL 1.00 and 1.04 eboots.
+PS4_SHADERS = frozenset((
+    'PBB-AN', 'PBAS-AN', 'PBB-ANbSss', 'PBB-ANSss',
+    'PBB-ACN', 'PBAS-ACN', 'PBB-ACcrNbSss',
+))
+# Verified 1-to-1 mapping from Steam mount DATA numbers to DW8E PS4 e*.bin numbers.
+DW8E_MOUNT_MAP = {
+    3950: 17990, 3951: 17980, 3952: 17984, 3953: 17982,
+    3954: 17988, 3955: 17994, 3956: 17986, 3957: 17992,
+}
+DW8E_BIN_RE = re.compile(r'^e(\d+)\.bin$', re.IGNORECASE)
+DW8E_DIR_RE = re.compile(r'^e(\d+)$', re.IGNORECASE)
 # Item numbers of the INFO files whose models go there; the other models may have any size.
 ITEM_KINDS = ((0xfa, 0x5c9, 'officer'), (0xa65, 0x1214, 'officer'),
               (0x5ca, 0x5e7, 'mount'), (0x1215, 0x1228, 'mount'),
               (0x776, 0x935, 'weapon'), (0x1447, 0x17b3, 'weapon'))
+WALLPAPERS = ((0x624, 0x775, 'wallpaper'), (0x125d, 0x1446, 'wallpaper'))
 
 
 # Buildings of a base: the game has room for this many textures of all models of a file together,
@@ -99,11 +117,12 @@ def split(data):
     return parts
 
 
-def join(parts, like=None):
+def join(parts, like=None, align=None):
     """A container of these parts. like: the container they come from; when all its parts start at
-    multiples of 16, so do the new ones (the game reads some of them with aligned instructions)."""
-    step = 1
-    if like is not None:
+    multiples of 16, so do the new ones (the game reads some of them with aligned instructions).
+    align: explicit alignment step (e.g. 16)."""
+    step = align if align is not None else 1
+    if align is None and like is not None:
         count, = struct.unpack_from('<I', like)
         table = [struct.unpack_from('<II', like, 4 + 8 * k) for k in range(count)]
         if all(offset % 16 == 0 for offset, size in table if size):
@@ -262,25 +281,36 @@ def fit(texture, slot, number):
             bytes.fromhex('00102110'), struct.pack('<II4B', 12, 0, 0, 0, 0, number == 0), pixels)
 
 
+def fill_empty_cells(cells):
+    """Flood-fills None entries in a flat GRID*GRID owner list from the nearest occupied cell."""
+    front = [i for i, owner in enumerate(cells) if owner is not None]
+    if not front or len(front) == GRID * GRID:
+        return cells
+    size = GRID
+    while front:
+        following = []
+        for at in front:
+            owner = cells[at]
+            x = at % size
+            row = at - x
+            for near in (row + (x + 1 if x + 1 < size else 0),
+                         row + (x - 1 if x else size - 1),
+                         (at + size) if at + size < size * size else x,
+                         (at - size) if at >= size else (size * (size - 1) + x)):
+                if cells[near] is None:
+                    cells[near] = owner
+                    following.append(near)
+        front = following
+    return cells
+
+
 def owner_map(votes):
     """The owner of every cell of a texture: the one with most vertices there, elsewhere the
     nearest one. votes: {(column, row): {owner: vertices}}"""
     cells = [None] * (GRID * GRID)
-    front = []
     for (x, y), owners in votes.items():
         cells[y * GRID + x] = max(owners, key=owners.get)
-        front.append(y * GRID + x)
-    while front:
-        following = []
-        for at in front:
-            x, y = at % GRID, at // GRID
-            for near in ((y * GRID + (x + 1) % GRID), (y * GRID + (x - 1) % GRID),
-                         ((y + 1) % GRID * GRID + x), ((y - 1) % GRID * GRID + x)):
-                if cells[near] is None:
-                    cells[near] = cells[at]
-                    following.append(near)
-        front = following
-    return cells
+    return fill_empty_cells(cells)
 
 
 def block_owners(cells, mips, width, height):
@@ -544,20 +574,16 @@ def convert_geometry(section, textures, kind=None):
     if kind:  # room for one colour texture: the few triangles without any get that one too
         plain = next((u[0] for u in used if u[0] is not None), None)
         used = [(plain if colour is None else colour, normal, face) for colour, normal, face in used]
-    votes, pairs = {}, []
-    corners = texture_coordinates(part, submeshes)
+    owner_maps, pairs = {}, []
     for i, (colour, normal, _) in enumerate(used):
         pair = colour, normals.get(colour) if normal is None else normal
         if pair not in pairs:
             pairs.append(pair)
-        owner, cells = (uses[i][1], normal is not None), votes.setdefault(pair, {})
-        for cell in corners[i] or [(0, 0)]:
-            owners = cells.setdefault(cell, {})
-            owners[owner] = owners.get(owner, 0) + 1
+    owner_maps = rasterize_owner_maps(part, submeshes, used, uses, normals, pairs)
     new = []
     for pair in pairs:
         colour, normal = pair
-        cells = owner_map(votes[pair])
+        cells = owner_maps[pair]
         new += [plain_texture(WHITE) if colour is None else colour_texture(textures[colour]),
                 plain_texture(FLAT, 3) if normal is None else normal_texture(textures[normal], cells),
                 plain_texture(WHITE),
@@ -626,6 +652,141 @@ def vertex_data(part):
         layouts.append((used, [struct.unpack_from('<4H', data, at + 4 + 8 * k) for k in range(number)]))
         at += 4 + 8 * number
     return buffers, layouts
+
+
+def index_buffers(part):
+    """Parsed index buffers of part[0x10007], or None when the section has no index buffer part."""
+    if 0x10007 not in part:
+        return None
+    buffers, at, data = [], 0, part[0x10007][2]
+    for _ in range(part[0x10007][1]):
+        count, bitwidth, _ = struct.unpack_from('<3I', data, at)
+        if bitwidth == 16:
+            fmt = '<%dH' % count
+        elif bitwidth == 32:
+            fmt = '<%dI' % count
+        else:
+            raise Unsupported('index buffer bit width %d' % bitwidth)
+        buffers.append(struct.unpack_from(fmt, data, at + 12))
+        at += 12 + count * (bitwidth // 8)
+        if at % 4:
+            at += 4 - (at % 4)
+    return buffers
+
+
+def rasterize_owner_maps(part, submeshes, used, uses, normals, pairs):
+    """Builds a flat GRID*GRID surface-owner map per texture pair by rasterizing submesh triangles
+    in UV space (falling back to vertex voting when index buffers or Pillow are unavailable)."""
+    ibs = index_buffers(part)
+    try:
+        from PIL import Image, ImageDraw
+        has_pil = True
+    except ImportError:
+        has_pil = False
+    if ibs is None or not has_pil:
+        votes = {pair: {} for pair in pairs}
+        corners = texture_coordinates(part, submeshes)
+        for i, (colour, normal, _) in enumerate(used):
+            pair = colour, normals.get(colour) if normal is None else normal
+            owner, cells = (uses[i][1], normal is not None), votes[pair]
+            for cell in corners[i] or [(0, 0)]:
+                owners = cells.setdefault(cell, {})
+                owners[owner] = owners.get(owner, 0) + 1
+        return {pair: owner_map(votes[pair]) for pair in pairs}
+
+    buffers, layouts = vertex_data(part)
+    total = GRID * GRID
+    # Group submeshes by (pair, owner) so each owner draws all its triangles once onto two masks.
+    grouped = {pair: {} for pair in pairs}
+    for i, (colour, normal, _) in enumerate(used):
+        pair = colour, normals.get(colour) if normal is None else normal
+        owner = (uses[i][1], normal is not None)
+        grouped[pair].setdefault(owner, []).append(i)
+
+    result = {}
+    for pair in pairs:
+        owner_submeshes = grouped[pair]
+        if len(owner_submeshes) == 1:
+            only_owner = next(iter(owner_submeshes))
+            result[pair] = [only_owner] * total
+            continue
+        # Track best score per cell directly in flat arrays for speed (avoids 65k dict entries).
+        best_score = [0] * total
+        cells = [None] * total
+        for owner, sm_ids in owner_submeshes.items():
+            fill_img = Image.new('L', (GRID, GRID), 0)
+            edge_img = Image.new('L', (GRID, GRID), 0)
+            fill_draw = ImageDraw.Draw(fill_img)
+            edge_draw = ImageDraw.Draw(edge_img)
+            vert_votes = {}
+            drew_any = False
+            for i in sm_ids:
+                sm = submeshes[i]
+                buf_used, attrs = layouts[sm[1]]
+                uv = next((a for a in attrs if a[3] == UV), None)
+                if uv is None:
+                    vert_votes[0] = vert_votes.get(0, 0) + 1
+                    continue
+                if uv[2] != FLOAT2:
+                    raise Unsupported('texture coordinates of another type')
+                hdr, verts = buffers[buf_used[uv[0]]]
+                stride, off = hdr[1], uv[1]
+                ib_idx, idx_start, idx_count, prim = sm[7], sm[12], sm[13], sm[9]
+                if ib_idx < len(ibs) and idx_count >= 3 and prim in (3, 4):
+                    ib = ibs[ib_idx][idx_start:idx_start + idx_count]
+                    uv_cache = {}
+                    def get_uv(vi):
+                        val = uv_cache.get(vi)
+                        if val is None:
+                            val = struct.unpack_from('<2f', verts, stride * vi + off)
+                            uv_cache[vi] = val
+                        return val
+                    if prim == 4:
+                        tris = ((ib[k], ib[k + 1], ib[k + 2]) for k in range(len(ib) - 2)
+                                if ib[k] != ib[k + 1] and ib[k + 1] != ib[k + 2] and ib[k] != ib[k + 2])
+                    else:
+                        tris = ((ib[k], ib[k + 1], ib[k + 2]) for k in range(0, len(ib) - 2, 3)
+                                if ib[k] != ib[k + 1] and ib[k + 1] != ib[k + 2] and ib[k] != ib[k + 2])
+                    for a, b, c in tris:
+                        ua, va = get_uv(a)
+                        ub, vb = get_uv(b)
+                        uc, vc = get_uv(c)
+                        du = math.floor(min(ua, ub, uc))
+                        dv = math.floor(min(va, vb, vc))
+                        poly = (((ua - du) * GRID, (va - dv) * GRID),
+                                ((ub - du) * GRID, (vb - dv) * GRID),
+                                ((uc - du) * GRID, (vc - dv) * GRID))
+                        u_hi = max(ua - du, ub - du, uc - du)
+                        v_hi = max(va - dv, vb - dv, vc - dv)
+                        u_shifts = (0, -GRID) if u_hi > 1.0 else (0,)
+                        v_shifts = (0, -GRID) if v_hi > 1.0 else (0,)
+                        for su in u_shifts:
+                            for sv in v_shifts:
+                                shifted = ((poly[0][0] + su, poly[0][1] + sv),
+                                           (poly[1][0] + su, poly[1][1] + sv),
+                                           (poly[2][0] + su, poly[2][1] + sv))
+                                fill_draw.polygon(shifted, fill=255)
+                                edge_draw.polygon(shifted, outline=255)
+                        drew_any = True
+                for vi in range(sm[10], sm[10] + sm[11]):
+                    u, v = struct.unpack_from('<2f', verts, stride * vi + off)
+                    idx = (int(v * GRID // 1) % GRID) * GRID + (int(u * GRID // 1) % GRID)
+                    vert_votes[idx] = vert_votes.get(idx, 0) + 1
+            if drew_any:
+                fb = fill_img.tobytes()
+                eb = edge_img.tobytes()
+                for idx in range(total):
+                    score = (1000 if fb[idx] else 0) + (10 if eb[idx] else 0) + vert_votes.get(idx, 0)
+                    if score > best_score[idx]:
+                        best_score[idx] = score
+                        cells[idx] = owner
+            else:
+                for idx, count in vert_votes.items():
+                    if count > best_score[idx]:
+                        best_score[idx] = count
+                        cells[idx] = owner
+        result[pair] = fill_empty_cells(cells)
+    return result
 
 
 def texture_coordinates(part, submeshes):
@@ -1182,6 +1343,7 @@ PIC_HEADERS = {
     'wall_tiles': bytes.fromhex('100a880000102110'),  # 40 x 256x256 format 0xa (PC: 15 x 256x256 BC1)
     'map_tiles': bytes.fromhex('1062880000102110'),   # 40 x 256x256 BC3 (PC: the same in BC1)
     'wall_pic': bytes.fromhex('10629a0000102110'),    # 1024x512 BC3 (PC: 512x256 BC3; PS4 slot 12343)
+    'wall_preview': bytes.fromhex('100a9a0011112110'),  # 1024x512 format 0xa (PC: as wall_pic; PS4 slot 12649)
 }
 
 
@@ -1344,11 +1506,14 @@ def bc3_picture(image):
     return write_textures([arrange(read_textures(raw)[0])], 11)
 
 
-def convert_picture(g1t):
-    """A bare PC interface picture GT1G as a PS4 one. Unknown bare GT1Gs are left alone."""
+def convert_picture(g1t, item_kind=None):
+    """A bare PC interface picture GT1G as a PS4 one. Unknown bare GT1Gs are left alone.
+    item_kind: see file_kinds; the previews of wallpapers and stages differ on the PS4 only."""
     from PIL import Image
     textures = read_textures(g1t)
     kind = picture_kind(textures)
+    if kind == 'wall_pic' and item_kind == 'wallpaper':
+        kind = 'wall_preview'
     if kind == 'map':  # same size on the PS4
         return convert_gt1g_platform(g1t)
     if kind == 'map_tiles':
@@ -1372,6 +1537,11 @@ def convert_picture(g1t):
         # PS4 stage previews (e.g. slot 12343) are 1024x512 BC3 with the 512x256 picture at 1.5x from (0, 0).
         image = dds_image(textures[0][3], 512, 256, True)
         return bc3_picture(paste_top_left(image, 1024, 512, (0, 0, 0, 0), 1.5))
+    if kind == 'wall_preview':
+        # The game copies this one into an uncompressed texture: as BC3 it was coloured noise (GitHub #58).
+        image = swap_rb(dds_image(textures[0][3], 512, 256, True))
+        out = paste_top_left(image, 1024, 512, (0, 0, 0, 0), 1.5)
+        return write_textures([(0, header, extra, tile32(out.tobytes(), 1024, 512))], 11)
     # wall_tiles: 15 BC1 tiles (5x3) -> 40 32-bit tiles (8x5) with black margins
     sheet = Image.new('RGBA', (1280, 768), (0, 0, 0, 255))
     for k, texture in enumerate(textures):
@@ -1887,7 +2057,7 @@ def convert_music(data):
 
 def convert(data, kind=None, gamedata=None):
     """The PS4 version of one DATA file; Unsupported when it cannot be converted yet.
-    kind: which of SLOTS the game loads its textures into, None for any size."""
+    kind: see file_kinds; one of SLOTS for models whose textures must have the size of the game's."""
     parts = split(data)
     if parts and len(parts) == 2 and parts[0][:4] == b'_M1G' and parts[1][:4] == b'GT1G':
         return join(list(convert_model(*parts, kind)), data)
@@ -1901,7 +2071,7 @@ def convert(data, kind=None, gamedata=None):
     if _has_aligned_magic(data, b'_A2G0300'):
         raise Unsupported('unconverted _A2G motion in unknown container ' + describe_unknown_model(data))
     if data[:4] == b'GT1G':
-        return convert_picture(data)
+        return convert_picture(data, kind)
     if parts and len(parts) > 100 and all(p[:4] == b'GT1G' for p in parts):  # light of the map objects
         return join([convert_gt1g_platform(p) for p in parts], data)
     if data[:4] == b'_L1G':
@@ -1916,6 +2086,9 @@ def convert(data, kind=None, gamedata=None):
         return convert_map_objects(data)
     if parts and len(parts) == 3 and parts[0][:4] == b'OFNI' and parts[1][:4] == b'_COK':
         return convert_stage_info(data)
+    if parts and len(parts) == 3 and all(p[:4] == b'GT1G' for p in parts) and \
+            all(picture_kind(read_textures(p)) == 'title' for p in parts):
+        return join([convert_picture(p) for p in parts], data)  # in English, French and German (GitHub #58)
     # MDLK is a list of anything; only lists of models have DirectX shader names in them.
     if holds(data, (b'_M1G',)) or holds(data, (b'MDLK',)) and b'_M1G' in data:
         raise Unsupported('a pack of several models')
@@ -1937,11 +2110,11 @@ def item_number(item):
 
 
 def file_kinds(info):
-    """{DATA file: which of SLOTS its item uses}"""
+    """{DATA file: which of SLOTS its item uses, or 'wallpaper'}"""
     result = {}
     for item in split(info) or ():
         number = item_number(item)
-        for low, high, kind in ITEM_KINDS:
+        for low, high, kind in ITEM_KINDS + WALLPAPERS:
             if low <= number <= high:
                 result.update(dict.fromkeys(item_files(item), kind))
     return result
@@ -1951,6 +2124,38 @@ def model_files(info):
     """The DATA files the game loads as the model of an officer, mount or weapon: the first of each item."""
     return {files[0] for files, number in ((item_files(item), item_number(item)) for item in split(info) or ())
             if files and any(low <= number <= high for low, high, _ in ITEM_KINDS)}
+
+
+# The pack of promotional items has traditional Chinese names in the files of every language. The game
+# has room for 10 letters in the name of a weapon and 24 in that of a costume.
+PROMOTIONAL_NAMES = {
+    0x1a3: '7UP Costume', 0x367: 'Dengeki PS Costume', 0x412: 'LAWSON Skirt Costume',
+    0xbfc: 'Demon God Costume', 0xf07: 'LAWSON Qipao Costume',
+    0x1447: 'Hong Pai', 0x1461: 'Bai Ying', 0x1462: 'Boxian Ji', 0x1463: 'Huang Zui',
+}
+
+
+def named(text, name):
+    """A text block (XL, one row of strings) with this as its first string and no others."""
+    columns, rows, width, head = struct.unpack_from('<HHHI', text, 6)
+    if text[:4] != b'XL\x13\0' or rows != 1 or width != 4 * columns:
+        return text
+    body = name.encode('ascii') + bytes(4)
+    offsets = [width] + [width + len(name) + 1] * (columns - 1)
+    return b''.join([text[:4], struct.pack('<H', head + width + len(body)), text[6:head],
+                     struct.pack('<%dI' % columns, *offsets), body])
+
+
+def with_latin_names(info):
+    """The INFO file with names that the games without Chinese letters can show (GitHub #58)."""
+    items = split(info) or []
+    for k, item in enumerate(items):
+        name, parts = PROMOTIONAL_NAMES.get(item_number(item)), split(item)
+        texts = split(parts[1]) if name and len(parts) > 1 else None
+        if texts and texts[0][:4] == b'XL\x13\0':
+            parts[1] = join([named(texts[0], name), *texts[1:]], parts[1])
+            items[k] = join(parts, item)
+    return join(items, info) if items else info
 
 
 def data_numbers(info):
@@ -2075,19 +2280,253 @@ def check_model(data):
         raise Unsupported('unknown model format ' + describe_unknown_model(data))
 
 
-def convert_file(job):
+def dw8e_number_for(steam_num, kind):
+    """Return the DW8E PS4 e<num>.bin ID matching a Steam DW8XL DATA file number, or None."""
+    if kind == 'mount':
+        return DW8E_MOUNT_MAP.get(steam_num)
+    if kind == 'officer':
+        if 250 <= steam_num <= 4096:
+            return steam_num * 2 + 35078
+        if steam_num >= 11000:
+            return steam_num * 2 + 14780
+    return None
+
+
+def unpack_koei(blob):
+    """Decompress a Koei chunked-zlib model blob, or return an already-uncompressed model container."""
+    if model_parts(blob) is not None:
+        return blob
+    if len(blob) < 12:
+        raise Unsupported('invalid Koei compressed model')
+    chunk_size, count, total = struct.unpack_from('<3I', blob, 0)
+    if chunk_size not in (0x10000, 0x40000) or not (0 < count < 200000) or not (0 < total < 200_000_000):
+        raise Unsupported('invalid Koei compressed model')
+    unpacked = linkdata_unpack(blob, total, 1)
+    if unpacked is None:
+        raise Unsupported('invalid Koei compressed model')
+    return unpacked
+
+
+def _dw8e_id_from_member(name):
+    norm = name.replace('\\', '/').rstrip('/')
+    base = norm.rsplit('/', 1)[-1]
+    match = DW8E_BIN_RE.match(base)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _dw8e_pair_id(rel_path):
+    parts = [p for p in rel_path.replace('\\', '/').split('/') if p]
+    if len(parts) < 2:
+        return None
+    for parent in reversed(parts[:-1]):
+        match = DW8E_DIR_RE.match(parent)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _index_dw8e_zip(zip_path, found, priorities):
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            pair_map = {}
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                member = info.filename
+                low = member.lower()
+                dw8e_id = _dw8e_id_from_member(member)
+                if dw8e_id is not None:
+                    if priorities.get(dw8e_id, 99) > 2:
+                        found[dw8e_id] = ('zip', str(zip_path), member)
+                        priorities[dw8e_id] = 2
+                    continue
+                if low.endswith('.g1m') or low.endswith('.g1t'):
+                    pid = _dw8e_pair_id(member)
+                    if pid is not None:
+                        ext = '.g1m' if low.endswith('.g1m') else '.g1t'
+                        pair_map.setdefault(pid, {}).setdefault(ext, []).append(member)
+            for pid, items in pair_map.items():
+                if len(items.get('.g1m', ())) == 1 and len(items.get('.g1t', ())) == 1:
+                    if priorities.get(pid, 99) > 4:
+                        found[pid] = ('zip_pair', str(zip_path), items['.g1m'][0], items['.g1t'][0])
+                        priorities[pid] = 4
+    except (OSError, zipfile.BadZipFile):
+        return
+
+
+def index_dw8e_source(path):
+    """Index a DW8E PS4 DLC extraction folder or .zip into {dw8e_num: picklable_locator}.
+
+    Locator priority (highest first):
+      1. ('file', bin_path)
+      2. ('zip', zip_path, bin_member)
+      3. ('pair', g1m_path, g1t_path)
+      4. ('zip_pair', zip_path, g1m_member, g1t_member)
+    """
+    if not path:
+        return {}
+    root = Path(path)
+    if not root.exists():
+        return {}
+    found = {}
+    priorities = {}
+    if root.is_file():
+        if root.suffix.lower() == '.zip':
+            _index_dw8e_zip(root, found, priorities)
+        else:
+            match = DW8E_BIN_RE.match(root.name)
+            if match:
+                dw8e_id = int(match.group(1))
+                found[dw8e_id] = ('file', str(root))
+        return found
+
+    scan_dirs = [root]
+    try:
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+            if entry.is_dir():
+                scan_dirs.append(entry)
+    except OSError:
+        return found
+
+    for folder in scan_dirs:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file():
+                low = entry.name.lower()
+                if low.endswith('.zip'):
+                    _index_dw8e_zip(entry, found, priorities)
+                else:
+                    match = DW8E_BIN_RE.match(entry.name)
+                    if match:
+                        dw8e_id = int(match.group(1))
+                        if priorities.get(dw8e_id, 99) > 1:
+                            found[dw8e_id] = ('file', str(entry))
+                            priorities[dw8e_id] = 1
+            elif entry.is_dir():
+                match = DW8E_DIR_RE.match(entry.name)
+                if not match:
+                    continue
+                dw8e_id = int(match.group(1))
+                if priorities.get(dw8e_id, 99) <= 3:
+                    continue
+                try:
+                    sub_files = [p for p in entry.iterdir() if p.is_file()]
+                except OSError:
+                    continue
+                g1ms = [p for p in sub_files if p.suffix.lower() == '.g1m']
+                g1ts = [p for p in sub_files if p.suffix.lower() == '.g1t']
+                if len(g1ms) == 1 and len(g1ts) == 1:
+                    found[dw8e_id] = ('pair', str(g1ms[0]), str(g1ts[0]))
+                    priorities[dw8e_id] = 3
+    return found
+
+
+def summarize_dw8e_source(path):
+    """Fast count summary of a DW8E PS4 DLC source folder or .zip."""
+    idx = index_dw8e_source(path)
+    costumes = sum(1 for k in idx if k >= 30000)
+    mounts = sum(1 for k in idx if k < 30000)
+    return {'total': len(idx), 'costumes': costumes, 'mounts': mounts}
+
+
+def validate_ps4_model(data, kind=None, allow_any_shader=False):
+    """Validate that a [_M1G, GT1G] container is native PS4 format compatible with DW8XL."""
+    parts = model_parts(data)
+    if parts is None:
+        raise Unsupported('not a single-model container')
+    m1g, g1t = parts[0], parts[1]
+    if len(g1t) < 28 or g1t[:4] != b'GT1G':
+        raise Unsupported('missing GT1G texture pack')
+    _size, table, count, platform = struct.unpack_from('<4I', g1t, 8)
+    if platform != 11:
+        raise Unsupported('G1T platform %d != 11' % platform)
+    if count > 256 or table + 4 * count > len(g1t):
+        raise Unsupported('invalid G1T texture table')
+    if kind in SLOTS:
+        expected = SLOTS[kind]
+        if count != len(expected):
+            raise Unsupported('G1T slot count %d != %d' % (count, len(expected)))
+        for k, exp in enumerate(expected):
+            rel, = struct.unpack_from('<I', g1t, table + 4 * k)
+            off = table + rel
+            if off + 8 > len(g1t):
+                raise Unsupported('truncated G1T texture header')
+            hdr = g1t[off:off + 8]
+            got = (hdr[2] & 0x0f, hdr[2] >> 4, hdr[0] >> 4)
+            if got != exp:
+                raise Unsupported('G1T slot %d layout %s != %s' % (k, got, exp))
+    _, sections, _ = model_sections(m1g)
+    gm_count = 0
+    for sec in sections:
+        if sec[:4] != b'GM1G':
+            continue
+        gm_count += 1
+        if len(sec) < 48 or sec[12:16] != b'PS4\x00':
+            raise Unsupported('GM1G is not PS4 platform')
+        check_numbers(sec, count)
+        gparts, _ = split_geometry(sec)
+        pmap = {p[0]: p for p in gparts}
+        if not allow_any_shader and 0x10009 in pmap:
+            for _, shader, _ in drawn_meshes(pmap):
+                if shader not in PS4_SHADERS:
+                    raise Unsupported('unsupported PS4 shader ' + shader)
+    if gm_count == 0:
+        raise Unsupported('missing GM1G section')
+    return data
+
+
+def load_dw8e_model(locator, kind=None, allow_any_shader=False):
+    """Load, unpack (if needed), assemble, and validate a native PS4 DW8E model from a locator."""
+    tag = locator[0]
+    if tag == 'file':
+        data = unpack_koei(Path(locator[1]).read_bytes())
+    elif tag == 'zip':
+        with zipfile.ZipFile(locator[1]) as zf:
+            data = unpack_koei(zf.read(locator[2]))
+    elif tag == 'pair':
+        data = join([Path(locator[1]).read_bytes(), Path(locator[2]).read_bytes()], align=16)
+    elif tag == 'zip_pair':
+        with zipfile.ZipFile(locator[1]) as zf:
+            data = join([zf.read(locator[2]), zf.read(locator[3])], align=16)
+    else:
+        raise Unsupported('unknown DW8E locator type %r' % (tag,))
+    return validate_ps4_model(data, kind=kind, allow_any_shader=allow_any_shader)
+
+
+def _convert_job(job):
     source, target, kind = job[:3]
     gamedata = job[3] if len(job) > 3 else None
+    is_model = job[4] if len(job) > 4 else False
+    dw8e_locator = job[5] if len(job) > 5 else None
+    if dw8e_locator is not None and kind in ('officer', 'mount'):
+        try:
+            data = load_dw8e_model(dw8e_locator, kind=kind)
+        except (Unsupported, OSError, struct.error, IndexError, ValueError,
+                zlib.error, zipfile.BadZipFile, KeyError):
+            pass
+        else:
+            if target:
+                Path(target).write_bytes(data)
+            return source, None, True
     try:
         data = Path(source).read_bytes()
-        if len(job) > 4 and job[4]:
+        if is_model:
             check_model(data)
         data = convert(data, kind, gamedata)
     except (Unsupported, OSError, struct.error, IndexError, ValueError, zlib.error) as error:
-        return source, '%s: %s' % (type(error).__name__, error)
+        return source, '%s: %s' % (type(error).__name__, error), False
     if target:
         Path(target).write_bytes(data)
-    return source, None
+    return source, None, False
+
+
+def convert_file(job):
+    return _convert_job(job)[:2]
 
 
 def steam_file(source, language, number):
@@ -2136,17 +2575,106 @@ def check_output_dir(source, output):
     return o
 
 
+CONVERTER_VERSION = 8
+STAMP_NAME = '.steam-dlc-meta.json'
+_FINGERPRINT_CACHE = {}
+
+
+def converter_fingerprint():
+    """Stable identifier for this converter version and script contents (cached by mtime and size)."""
+    path = Path(__file__).resolve()
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        cached = _FINGERPRINT_CACHE.get(key)
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+        result = f'v{CONVERTER_VERSION}-{digest}'
+        _FINGERPRINT_CACHE[key] = result
+        return result
+    except OSError:
+        return f'v{CONVERTER_VERSION}'
+
+
+def read_conversion_meta(folder):
+    """Reads STAMP_NAME from a converted Steam DLC folder, or None if missing/invalid."""
+    try:
+        data = json.loads((Path(folder) / STAMP_NAME).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_conversion_meta(output, source, language, gamedata, summary=None, dw8e=None):
+    """Atomically writes conversion metadata into the converted Steam DLC root."""
+    out = Path(output)
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {
+        'converter_version': CONVERTER_VERSION,
+        'converter_fingerprint': converter_fingerprint(),
+        'source': str(Path(source)),
+        'language': language,
+        'gamedata': str(gamedata or ''),
+        'has_gamedata': bool(gamedata),
+        'dw8e': str(dw8e or ''),
+        'has_dw8e': bool(dw8e),
+    }
+    if summary is not None:
+        payload['summary'] = summary
+    tmp = out / (STAMP_NAME + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n',
+                   encoding='utf-8', newline='\n')
+    os.replace(tmp, out / STAMP_NAME)
+
+
+def looks_like_steam_dlc_dir(folder):
+    """True when `folder` looks like output produced by this Steam DLC converter."""
+    path = Path(folder)
+    if not path.is_dir():
+        return False
+    if (path / STAMP_NAME).is_file():
+        return True
+    try:
+        children = [p for p in path.iterdir() if p.is_dir()]
+    except OSError:
+        return False
+    if any(len(p.name) == 16 and p.name.startswith('DW8XLDLC00316') for p in children):
+        return True
+    if any(len(p.name) == 16 and p.name.startswith('0000000000316') for p in children):
+        return True
+    if path.name.lower() == 'steam-dlc' and any(len(p.name) == 16 for p in children):
+        return True
+    return False
+
+
+def conversion_status(folder, game_dir=None, dw8e_dir=None):
+    """Returns 'not_steam', 'outdated', 'missing_gamedata', 'missing_dw8e', or 'current'."""
+    if not folder or not looks_like_steam_dlc_dir(folder):
+        return 'not_steam'
+    meta = read_conversion_meta(folder)
+    if not meta or meta.get('converter_fingerprint') != converter_fingerprint():
+        return 'outdated'
+    if not meta.get('has_gamedata') and game_dir and find_ps4_gamedata(game_dir):
+        return 'missing_gamedata'
+    if not meta.get('has_dw8e') and dw8e_dir and summarize_dw8e_source(dw8e_dir)['total'] > 0:
+        return 'missing_dw8e'
+    return 'current'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='RES folder of the Steam version')
     parser.add_argument('output', type=Path, nargs='?', help='folder for the add-on folders; none: only try')
-    parser.add_argument('--language', choices='EJT', default='T')
+    parser.add_argument('--language', choices='EJT', help='default: the language of the game in --gamedata')
     parser.add_argument('--packs', help='app ids, separated by commas (default: all)')
     parser.add_argument('--jobs', type=int, default=max(1, min(6, (os.cpu_count() or 2) // 2)))
     parser.add_argument('--progress-file', type=Path,
                         help='write conversion progress as one JSON object here (for the launcher)')
     parser.add_argument('--gamedata', type=Path, default=None,
                         help='PS4 GameData folder (source of the terrain shaders and stage effects)')
+    parser.add_argument('--dw8e', type=Path, default=None,
+                        help='DW8E PS4 DLC folder or .zip (native PS4 2K PBR costume/mount models)')
     args = parser.parse_args()
 
     def write_progress(done, total, summary=None, finished=False):
@@ -2166,29 +2694,42 @@ def main():
     wanted = args.packs.split(',') if args.packs else None
     packs, jobs = [], []
     gamedata = str(find_ps4_gamedata(args.gamedata) or '')
+    args.language = args.language or game_language(gamedata)
+    dw8e_index = index_dw8e_source(args.dw8e) if args.dw8e else {}
+    if dw8e_index:
+        print('DW8E source indexed: %d models' % len(dw8e_index), flush=True)
     for info in info_files(args.source, args.language):
         pack = info.stem[:-1]
         if wanted and pack not in wanted:
             continue
         target = args.output / (LABEL % int(pack)) / 'USRDIR' / 'DLC' if args.output else None
         data = info.read_bytes()
+        if args.language != 'T':
+            data = with_latin_names(data)
         numbers, kinds, models = sorted(data_numbers(data)), file_kinds(data), model_files(data)
         if target:
             (target / 'DATA').mkdir(parents=True, exist_ok=True)
             (target / 'INFO' / (pack + '.bin')).unlink(missing_ok=True)  # of an earlier conversion
         packs.append((pack, data, target))
-        jobs += [(str(args.source / ('D%05d%s.bin' % (n, args.language))),
-                  str(target / 'DATA' / ('%05d.bin' % n)) if target else None, kinds.get(n),
-                  gamedata, n in models) for n in numbers]
-    missing, stage_missing = set(), set()
+        for n in numbers:
+            kind = kinds.get(n)
+            is_model = n in models
+            dw8e_num = dw8e_number_for(n, kind) if (dw8e_index and is_model) else None
+            dw8e_loc = dw8e_index.get(dw8e_num) if dw8e_num is not None else None
+            jobs.append((str(args.source / ('D%05d%s.bin' % (n, args.language))),
+                         str(target / 'DATA' / ('%05d.bin' % n)) if target else None,
+                         kind, gamedata, is_model, dw8e_loc))
+    missing, stage_missing, dw8e_used = set(), set(), 0
     write_progress(0, len(jobs))
     if args.jobs <= 1:
-        results = map(convert_file, jobs)
+        results = map(_convert_job, jobs)
     else:
         pool = ProcessPoolExecutor(args.jobs)
-        results = pool.map(convert_file, jobs, chunksize=4)
+        results = pool.map(_convert_job, jobs, chunksize=4)
     try:
-        for k, (source, error) in enumerate(results, 1):
+        for k, (source, error, used_dw8e) in enumerate(results, 1):
+            if used_dw8e:
+                dw8e_used += 1
             if error:
                 number = int(Path(source).stem[1:6])
                 missing.add(number)
@@ -2227,9 +2768,13 @@ def main():
             for folder in (target / 'INFO', target / 'DATA', target, target.parent, target.parent.parent):
                 if folder.is_dir() and not any(folder.iterdir()):
                     folder.rmdir()  # nothing of this pack could be converted
+    if dw8e_used:
+        print('DW8E native PS4 models used: %d' % dw8e_used, flush=True)
     print('%d of %d files done' % (len(jobs) - len(missing), len(jobs)))
     summary = {'packs': len(packs), 'files_total': len(jobs), 'files_failed': len(missing),
-               'items_kept': kept_items, 'items_total': all_items}
+               'items_kept': kept_items, 'items_total': all_items, 'dw8e_used': dw8e_used}
+    if args.output:
+        write_conversion_meta(args.output, args.source, args.language, gamedata, summary=summary, dw8e=args.dw8e)
     write_progress(len(jobs), len(jobs), summary=summary, finished=True)
     print('SUMMARY ' + json.dumps(summary), flush=True)
     return 0

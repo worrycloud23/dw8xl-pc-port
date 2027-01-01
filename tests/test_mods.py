@@ -496,3 +496,100 @@ class ModInfo(unittest.TestCase):
         (wrapper / 'mod.json').write_text(json.dumps({'name': 'Outer Mod'}), encoding='utf-8')
         self.assertIn('Outer', mods.discover(Path(self.temp.name)))
         self.assertEqual(mods.mod_info(wrapper)['name'], 'Outer Mod')
+
+
+class ModSettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bundled = self.root / 'bundled'
+        self.mods_dir = self.root / 'mods'
+        self.config = self.root / 'mods.json'
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _make_sample_mod(self, parent, name='sample-mod'):
+        folder = parent / name
+        (folder / 'patches').mkdir(parents=True)
+        (folder / 'mod.json').write_text(json.dumps({
+            'id': name,
+            'name': 'Sample Mod',
+            'settings': [
+                {'key': 'budget', 'type': 'int', 'min': 60, 'max': 200, 'step': 10, 'default': 150},
+                {'key': 'flag', 'type': 'bool', 'default': True},
+                {'key': 'mode', 'type': 'choice', 'choices': ['a', 'b'], 'default': 'a'},
+                {'key': 'ui_only', 'type': 'int', 'min': 1, 'max': 5, 'default': 2},
+            ],
+        }), encoding='utf-8')
+        (folder / 'patches' / 'sample.xml').write_text(
+            '<Patch><Metadata Name="Sample" Params="budget flag" AppVer="01.00" isEnabled="true">'
+            '<PatchList><Line Type="bytes" Address="0x400000" Value="{param:budget:u32}"/></PatchList>'
+            '</Metadata></Patch>',
+            encoding='utf-8',
+        )
+        return folder
+
+    def test_schema_coercion_and_config_preservation(self):
+        folder = self._make_sample_mod(self.mods_dir)
+        schema = mods.mod_settings_schema(folder)
+        self.assertEqual([s['key'] for s in schema], ['budget', 'flag', 'mode', 'ui_only'])
+        self.assertEqual(mods.mod_summary(folder)['settings'], 4)
+        eff = mods.effective_mod_settings(folder, {'budget': 999, 'flag': '0', 'mode': 'bad'})
+        self.assertEqual(eff, {'budget': 200, 'flag': False, 'mode': 'a', 'ui_only': 2})
+        mods.save_mod_settings(self.config, 'sample-mod', eff)
+        mods.save_config(self.config, ['sample-mod'], [], {'x': 'sample-mod'})
+        self.assertEqual(mods.read_mod_settings(self.config)['sample-mod'], eff)
+        # Only keys declared in sample.xml are emitted; ui_only and mode stay out.
+        self.assertEqual(
+            mods.enabled_patch_params(self.mods_dir, self.config, True),
+            {'budget': '200', 'flag': '0'},
+        )
+        # Disabled mod emits no patch params.
+        mods.save_config(self.config, ['sample-mod'], ['sample-mod'])
+        self.assertEqual(mods.enabled_patch_params(self.mods_dir, self.config, True), {})
+        # save_config preserves settings & seeded.
+        raw = json.loads(self.config.read_text(encoding='utf-8'))
+        self.assertIn('settings', raw)
+
+    def test_seed_bundled_mods_once_and_disabled(self):
+        self._make_sample_mod(self.bundled, 'soldier-demo')
+        added = mods.seed_bundled_mods(self.bundled, self.mods_dir, self.config)
+        self.assertEqual(added, ['soldier-demo'])
+        self.assertTrue((self.mods_dir / 'soldier-demo').is_dir())
+        order, disabled, _ = mods.read_config(self.config)
+        self.assertIn('soldier-demo', disabled)
+        # Deleting the mod does not re-seed it.
+        shutil.rmtree(self.mods_dir / 'soldier-demo')
+        self.assertEqual(mods.seed_bundled_mods(self.bundled, self.mods_dir, self.config), [])
+        self.assertFalse((self.mods_dir / 'soldier-demo').exists())
+
+    def test_real_soldier_crowd_spawn_mod_compiles_on_both_eboots(self):
+        import patches
+        repo_root = Path(__file__).resolve().parent.parent
+        bundled_mods = repo_root / 'mods'
+        mod_dir = bundled_mods / 'soldier-crowd-spawn'
+        self.assertTrue(mod_dir.is_dir())
+        # Seed and enable the real mod in temp dir.
+        mods.seed_bundled_mods(bundled_mods, self.mods_dir, self.config)
+        mods.save_config(self.config, ['soldier-crowd-spawn'], [])
+        params = mods.enabled_patch_params(self.mods_dir, self.config, True)
+        self.assertEqual(set(params), {'soldier_budget', 'tier_close', 'tier_mid', 'tier_far',
+                                       'no_thinning', 'spawn_per_frame'})
+        xml_files = mods.enabled_patch_files(self.mods_dir, self.config, True)
+        defaults = patches.default_enabled(xml_files, '01.00')
+        self.assertEqual(defaults, ['Soldier Crowd', 'Soldier Spawn Rate'])
+        merged = patches.merge_patch_files(repo_root / 'patches' / 'DW8XL.xml', xml_files, self.root / 'merged.xml')
+        for label, rel in (('1.00', 'out/eboot.elf'), ('1.04', 'out/re104/eboot104.elf')):
+            elf_path = repo_root / rel
+            if not elf_path.is_file():
+                continue
+            elf_bytes = elf_path.read_bytes()
+            skipped = []
+            writes = patches.compile_patches(
+                merged, defaults, '01.00', patches.eboot_segments(elf_bytes),
+                patches.eboot_image(elf_bytes), skipped, patches.cave_regions(elf_bytes),
+                params=params,
+            )
+            self.assertEqual(skipped, [], f'Skipped on {label}: {skipped}')
+            self.assertEqual(len(writes), 10, f'Unexpected write count on {label}')

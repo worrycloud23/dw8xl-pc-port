@@ -92,7 +92,7 @@ BUILD_DIR = DATA / 'build' / 'source'
 SOURCE_ZIP = APP / 'Source' / 'dw8xl-source.zip'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'voice_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
+DEFAULTS = {'game_dir': '', 'update_dir': '', 'addcont_dir': '', 'dw8e_dir': '', 'voice_dir': '', 'use_update': False, 'gamma': 1.0, 'vsync': True,
             'mods_enabled': True,
             'keys': dict(game_profiles.DW8XL_KEYS), 'pad': {}, 'perf_stats': False, 'diagnostics': False, 'gpu_checkpoints': False, 'shared_memory': True,
             'mirror': '', 'dlss_mirror': 'ghfast', 'language': 'auto'}
@@ -209,6 +209,50 @@ def sdl_key(keysym):
     return keysym.upper() if len(keysym) == 1 else keysym
 
 
+def atomic_write_text(path, text, encoding='utf-8'):
+    """Writes text atomically via a temporary sibling file and os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f'{target.name}.tmp.{os.getpid()}')
+    tmp.write_text(text, encoding=encoding)
+    os.replace(tmp, target)
+
+
+def enable_dpi_awareness():
+    """Enables Per-Monitor High-DPI awareness on Windows so fonts and widgets stay sharp."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def save_config(cfg):
+    atomic_write_text(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
+def clamp_int(value, low, high, default):
+    try:
+        return max(low, min(high, int(round(float(value)))))
+    except (TypeError, ValueError):
+        return default
+
+
 def load_config():
     try:
         data = json.loads(CONFIG.read_text(encoding='utf-8'))
@@ -245,7 +289,7 @@ def write_ini(changes):
             lines[i] = f'{key}={changes[key]}'
             done.add(key)
     lines += [f'{k}={v}' for k, v in changes.items() if k not in done]
-    INI.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    atomic_write_text(INI, '\n'.join(lines) + '\n')
 
 
 def ini_widget_values():
@@ -394,7 +438,7 @@ def game_command():
     return [str(exe), str(RUNTIME / 'run.py')]
 
 
-def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, executable=None, game_dir=None):
+def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, executable=None, game_dir=None, dw8e_dir=None):
     """Command converting Steam DLC in a child process. In a packaged build it runs the exe's built-in
     --steam-dlc entry (imports steam_dlc normally so ProcessPoolExecutor workers work). Progress is read
     from a JSON file because stdout of a --windowed exe is not reliable."""
@@ -405,6 +449,8 @@ def steam_dlc_command(res, out_dir, language, progress_file, frozen=None, execut
     common = [str(res), str(out_dir), '--language', language, '--progress-file', str(progress_file)]
     if game_dir:  # the shaders of the maps come from the user's own game files
         common += ['--gamedata', str(game_dir)]
+    if dw8e_dir:
+        common += ['--dw8e', str(dw8e_dir)]
     if frozen:
         return [executable, '--steam-dlc'] + common
     script = str(RUNTIME / 'scripts' / 'steam_dlc.py')
@@ -547,10 +593,17 @@ class Tooltip:
             self.tip.attributes('-topmost', True)
         except tk.TclError:
             pass
-        tk.Label(self.tip, text=self.text, justify='left', background='#ffffe1', foreground='#000000',
-                 relief='solid', borderwidth=1, wraplength=self.wraplength, padx=6, pady=3).pack()
-        x = self.widget.winfo_rootx() + 16
+        tk.Label(self.tip, text=self.text, justify='left', background='#1f2937', foreground='#f9fafb',
+                 relief='flat', borderwidth=0, wraplength=self.wraplength, padx=8, pady=5).pack()
+        self.tip.update_idletasks()
+        tip_w = self.tip.winfo_reqwidth()
+        tip_h = self.tip.winfo_reqheight()
+        screen_w = self.widget.winfo_screenwidth()
+        screen_h = self.widget.winfo_screenheight()
+        x = max(4, min(self.widget.winfo_rootx() + 16, screen_w - tip_w - 8))
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        if y + tip_h > screen_h - 8:
+            y = max(4, self.widget.winfo_rooty() - tip_h - 4)
         self.tip.geometry(f'+{x}+{y}')
 
     def hide(self, _event=None):
@@ -574,6 +627,9 @@ class Launcher(tk.Tk):
                     pass
                 break
         self.cfg = load_config()
+        self._initializing = True
+        self._mods_loaded = False
+        self._dw8e_has_models = False
         self.events = queue.Queue()
         self.busy = False
         self.build_file = None
@@ -582,6 +638,7 @@ class Launcher(tk.Tk):
             'game_dir': tk.StringVar(value=self.cfg['game_dir']),
             'update_dir': tk.StringVar(value=self.cfg['update_dir']),
             'addcont_dir': tk.StringVar(value=self.cfg['addcont_dir']),
+            'dw8e_dir': tk.StringVar(value=self.cfg.get('dw8e_dir', '')), 'dw8e_status': tk.StringVar(),
             'voice_dir': tk.StringVar(value=self.cfg.get('voice_dir', '')), 'voice_status': tk.StringVar(),
             'use_update': tk.BooleanVar(value=bool(self.cfg['use_update'])),
             'mods_enabled': tk.BooleanVar(value=bool(self.cfg.get('mods_enabled', True))),
@@ -615,20 +672,107 @@ class Launcher(tk.Tk):
         for key in ('update_dir', 'use_update', 'game_dir'):
             self.v[key].trace_add('write', lambda *_: self.check_update())
         self.check_update()
+        self.v['dw8e_dir'].trace_add('write', lambda *_: self.check_dw8e())
+        self.check_dw8e()
         for key in ('addcont_dir', 'game_dir'):
             self.v[key].trace_add('write', lambda *_: self.check_addcont())
         self.check_addcont()
         self.refresh_build_status()
+        self._initializing = False
+        self.refresh_update_banner()
         self.after(100, self.pump)
+
+    # ---------------------------------------------------------------- theme
+    def apply_theme(self):
+        """Modern clean light ttk theme (pure stdlib Tk/ttk, zero extra dependencies)."""
+        import tkinter.font as tkfont
+        self.palette = {
+            'bg': '#f4f6f9',
+            'surface': '#ffffff',
+            'border': '#d8dee9',
+            'text': '#1f2937',
+            'muted': '#5b6472',
+            'accent': '#2563eb',
+            'accent_hover': '#1d4ed8',
+            'accent_pressed': '#1e40af',
+            'tab_idle': '#e8edf3',
+            'notice_bg': '#fff7ed',
+            'notice_fg': '#9a3412',
+            'notice_border': '#fdba74',
+            'log_bg': '#111827',
+            'log_fg': '#e5e7eb',
+            'stripe': '#f8fafc',
+        }
+        p = self.palette
+        style = ttk.Style(self)
+        try:
+            if 'clam' in style.theme_names():
+                style.theme_use('clam')
+        except tk.TclError:
+            pass
+        if os.name == 'nt':
+            try:
+                families = set(tkfont.families(self))
+                preferred = ('Microsoft YaHei UI', 'Segoe UI') if i18n.LANG == 'zh' else ('Segoe UI', 'Microsoft YaHei UI')
+                chosen = next((f for f in preferred if f in families), None)
+                if chosen:
+                    for fname in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont'):
+                        tkfont.nametofont(fname).configure(family=chosen, size=9)
+                    tkfont.nametofont('TkHeadingFont').configure(family=chosen, size=9, weight='bold')
+            except tk.TclError:
+                pass
+        self.configure(background=p['bg'])
+        style.configure('.', background=p['bg'], foreground=p['text'])
+        style.configure('TFrame', background=p['bg'])
+        style.configure('Card.TFrame', background=p['surface'])
+        style.configure('TLabel', background=p['bg'], foreground=p['text'])
+        style.configure('Muted.TLabel', background=p['bg'], foreground=p['muted'])
+        style.configure('TLabelframe', background=p['surface'], bordercolor=p['border'],
+                        lightcolor=p['border'], darkcolor=p['border'], relief='solid', borderwidth=1)
+        style.configure('TLabelframe.Label', background=p['bg'], foreground=p['text'],
+                        font=('TkDefaultFont', 9, 'bold'))
+        style.configure('TCheckbutton', background=p['bg'], foreground=p['text'])
+        style.map('TCheckbutton', background=[('active', p['bg'])])
+        style.configure('TButton', background=p['surface'], foreground=p['text'],
+                        bordercolor=p['border'], padding=(10, 4), relief='solid', borderwidth=1)
+        style.map('TButton',
+                  background=[('pressed', '#e2e8f0'), ('active', '#eff3f8'), ('disabled', '#f1f5f9')],
+                  foreground=[('disabled', '#94a3b8')])
+        style.configure('Accent.TButton', background=p['accent'], foreground='#ffffff',
+                        bordercolor=p['accent'], padding=(16, 6), font=('TkDefaultFont', 9, 'bold'))
+        style.map('Accent.TButton',
+                  background=[('pressed', p['accent_pressed']), ('active', p['accent_hover']), ('disabled', '#93c5fd')],
+                  foreground=[('disabled', '#eff6ff')])
+        style.configure('TNotebook', background=p['bg'], borderwidth=0, tabmargins=(2, 4, 2, 0))
+        style.configure('TNotebook.Tab', background=p['tab_idle'], foreground=p['muted'],
+                        padding=(14, 6), borderwidth=1, bordercolor=p['border'])
+        style.map('TNotebook.Tab',
+                  background=[('selected', p['surface']), ('active', '#f1f5f9')],
+                  foreground=[('selected', p['text']), ('active', p['text'])])
+        style.configure('Treeview', background=p['surface'], fieldbackground=p['surface'],
+                        foreground=p['text'], rowheight=26, bordercolor=p['border'], relief='solid', borderwidth=1)
+        style.configure('Treeview.Heading', background=p['tab_idle'], foreground=p['text'],
+                        padding=(6, 5), relief='flat')
+        style.map('Treeview', background=[('selected', '#dbeafe')], foreground=[('selected', '#1e3a8a')])
+        style.configure('Notice.TFrame', background=p['notice_bg'], bordercolor=p['notice_border'],
+                        lightcolor=p['notice_border'], darkcolor=p['notice_border'], relief='solid', borderwidth=1)
+        style.configure('Notice.TLabel', background=p['notice_bg'], foreground=p['notice_fg'])
+        style.configure('NoticeBtn.TFrame', background=p['notice_bg'])
+        style.configure('Horizontal.TProgressbar', background=p['accent'], troughcolor=p['tab_idle'],
+                        bordercolor=p['border'], thickness=10)
+        style.configure('TEntry', fieldbackground=p['surface'], bordercolor=p['border'], padding=3)
+        style.configure('TCombobox', fieldbackground=p['surface'], bordercolor=p['border'], padding=3)
+        style.configure('TSpinbox', fieldbackground=p['surface'], bordercolor=p['border'], padding=2)
 
     # ---------------------------------------------------------------- layout
     def build_ui(self):
+        self.apply_theme()
         self.symbol_font = symbol_font(self)
         self.dlss_model_boxes = []
         self.wrap_labels = []                # notes whose wraplength follows the window width
         self.scroll_pages = []               # (tab, canvas, page) of each scrolling page
         self.wrap_rows = []                  # control rows whose parts flow onto more lines
-        root = ttk.Frame(self, padding=8)
+        root = ttk.Frame(self, padding=10)
         root.grid(sticky='nsew')
         self.columnconfigure(0, weight=1)    # the pages fill the window as it grows
         self.rowconfigure(0, weight=1)
@@ -636,36 +780,64 @@ class Launcher(tk.Tk):
         # at a large display scale (300%) the window is taller than the screen and a button row
         # under the tabs was off it (GitHub #37).
         top = ttk.Frame(root)
-        top.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 6))
+        top.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 8))
         self.language_box = ttk.Combobox(top, textvariable=self.v['language'], state='readonly', width=14,
                                          values=[n for _, n in LANGUAGES])
         self.language_box.pack(side='right')
-        ttk.Label(top, text='语言 / Language', foreground='#555').pack(side='right', padx=(0, 6))
+        ttk.Label(top, text='语言 / Language', style='Muted.TLabel').pack(side='right', padx=(0, 6))
         # Packed after the language: a long task line is cut, not the language box.
-        self.play_button = ttk.Button(top, text=tr('▶ 开始游戏'), command=self.play)
+        self.play_button = ttk.Button(top, text=tr('▶ 开始游戏'), style='Accent.TButton', command=self.play)
         self.play_button.pack(side='left')
-        ttk.Button(top, text=tr('保存设置'), command=self.save).pack(side='left', padx=6)
-        ttk.Label(top, textvariable=self.v['task'], foreground='#555').pack(side='left', padx=(6, 0))
+        ttk.Button(top, text=tr('保存设置'), command=self.save).pack(side='left', padx=8)
+        ttk.Label(top, textvariable=self.v['task'], style='Muted.TLabel').pack(side='left', padx=(6, 0))
         self.language_box.bind('<<ComboboxSelected>>',
                                lambda _e: messagebox.showinfo(TITLE, tr('语言更改将在重新启动启动器后生效。')))
+        self.notice_bar = ttk.Frame(root, style='Notice.TFrame', padding=(10, 6))
+        self.notice_bar.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(0, 8))
+        self.notice_bar.columnconfigure(0, weight=1)
+        self.notice_label = ttk.Label(self.notice_bar, text='', style='Notice.TLabel',
+                                      justify='left', wraplength=600)
+        self.notice_label.grid(row=0, column=0, sticky='w')
+        self.wrap_labels.append(self.notice_label)
+        notice_btns = ttk.Frame(self.notice_bar, style='NoticeBtn.TFrame')
+        notice_btns.grid(row=0, column=1, sticky='e', padx=(8, 0))
+        self.notice_build_btn = ttk.Button(notice_btns, text=tr('去编译运行时'),
+                                           command=lambda: self.tabs.select(self.build_tab))
+        self.notice_dlc_btn = ttk.Button(notice_btns, text=tr('去处理 Steam DLC'),
+                                         command=lambda: self.tabs.select(0))
+        self.notice_bar.grid_remove()
         self.tabs = ttk.Notebook(root)
-        self.tabs.grid(row=1, column=0, columnspan=3, sticky='nsew')
+        self.tabs.grid(row=2, column=0, columnspan=3, sticky='nsew')
         self.page_game(self.add_tab(tr('游戏')))
         self.page_display(self.add_tab(tr('显示与画质')))
         self.page_keys(self.add_tab(tr('键盘键位')))
         self.page_pad(self.add_tab(tr('手柄')))
-        self.mods_tab = self.add_tab(tr('模组'))
-        self.page_mods(self.mods_tab)
-        self.build_tab = self.add_tab(tr('编译运行时'))
-        self.page_build(self.build_tab)
+        mods_page = self.add_tab(tr('模组'))
+        self.mods_tab = self.scroll_pages[-1][0]
+        self.page_mods(mods_page)
+        build_page = self.add_tab(tr('编译运行时'))
+        self.build_tab = self.scroll_pages[-1][0]
+        self.page_build(build_page)
         self.page_advanced(self.add_tab(tr('高级')))
+        self.tabs.bind('<<NotebookTabChanged>>', self._on_tab_changed, add='+')
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(1, weight=1)
+        root.rowconfigure(2, weight=1)
         self.bind('<Configure>', self.rewrap)
         self.bind_all('<MouseWheel>', self.wheel, add='+')
         self.bind_all('<Button-4>', self.wheel, add='+')
         self.bind_all('<Button-5>', self.wheel, add='+')
         self.fit_to_screen()
+
+    def _on_tab_changed(self, _event=None):
+        """Lazily populates the Mods tab on first visit and refreshes the active tab's scroll region."""
+        selected = str(self.tabs.select())
+        if not self._mods_loaded and hasattr(self, 'mods_tab') and selected == str(self.mods_tab):
+            self._mods_loaded = True
+            self.refresh_mods()
+        for outer, _canvas, _frame, layout in self.scroll_pages:
+            if str(outer) == selected:
+                self.after_idle(layout)
+                break
 
     def fit_to_screen(self):
         """Opens at the size the pages want, but never larger than the screen's work area (the
@@ -674,8 +846,8 @@ class Launcher(tk.Tk):
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
         # The widest page, every page at full height: the window as large as the old fixed layout
         # (about 780x660 at 100%), only cut down to the screen, never smaller than the content.
-        want_w = max(frame.winfo_reqwidth() for _o, _c, frame in self.scroll_pages) + 50
-        want_h = max(frame.winfo_reqheight() for _o, _c, frame in self.scroll_pages) + 120
+        want_w = max(frame.winfo_reqwidth() for _o, _c, frame, _l in self.scroll_pages) + 50
+        want_h = max(frame.winfo_reqheight() for _o, _c, frame, _l in self.scroll_pages) + 120
         width = min(max(want_w, 780), int(screen_w * 0.92))
         height = min(want_h, int(screen_h * 0.86))
         self.minsize(min(640, width), min(420, height))
@@ -760,7 +932,7 @@ class Launcher(tk.Tk):
         outer = ttk.Frame(self.tabs)
         self.tabs.add(outer, text=name)
         canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0,
-                           background=ttk.Style().lookup('TFrame', 'background') or None)
+                           background=self.palette['bg'], yscrollincrement=16)
         bar = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
         canvas.grid(row=0, column=0, sticky='nsew')
@@ -782,23 +954,33 @@ class Launcher(tk.Tk):
         # A hidden page misses the canvas resize: fit it again when it is shown.
         outer.bind('<Map>', lambda _e: self.after(30, layout), add='+')
         outer.bind('<Configure>', lambda _e: self.after_idle(layout), add='+')
-        self.scroll_pages.append((outer, canvas, frame))
+        self.scroll_pages.append((outer, canvas, frame, layout))
         return frame
 
     def wheel(self, event):
-        """The mouse wheel scrolls the page under the pointer (not a combobox's list)."""
-        widget = self.winfo_containing(event.x_root, event.y_root)
-        if widget is None or isinstance(widget, (ttk.Combobox, tk.Listbox, tk.Text)) or \
+        """The mouse wheel scrolls the active page under the pointer (not inner scrolling lists)."""
+        widget = self.winfo_containing(event.x_root, event.y_root) or getattr(event, 'widget', None)
+        if widget is None or isinstance(widget, (tk.Listbox, tk.Text)) or \
                 str(widget).endswith('.popdown.f.l'):
             return
-        for outer, canvas, frame in self.scroll_pages:
-            if not str(widget).startswith(str(outer)):
+        if isinstance(widget, ttk.Treeview):
+            lo, hi = widget.yview()
+            if (lo, hi) != (0.0, 1.0):
+                return
+        selected = str(self.tabs.select())
+        wstr = str(widget)
+        for outer, canvas, frame, _layout in self.scroll_pages:
+            ostr = str(outer)
+            if ostr != selected:
                 continue
+            if widget is not self.tabs and wstr != ostr and not wstr.startswith(ostr + '.'):
+                return
             if frame.winfo_reqheight() <= canvas.winfo_height() + 1:
                 return
             delta = event.delta if event.delta else (120 if event.num == 4 else -120)
-            canvas.yview_scroll(int(-delta / 120) or (-1 if delta > 0 else 1), 'units')
-            return
+            steps = int(-delta / 120) or (-1 if delta > 0 else 1)
+            canvas.yview_scroll(steps * 3, 'units')
+            return 'break'
 
     def row(self, parent, row, label, widget):
         """A labelled control row: the label column takes the widest label of the page (no width
@@ -855,9 +1037,32 @@ class Launcher(tk.Tk):
         self.steam_convert_btn.pack(side='left')
         self.tip(self.steam_convert_btn, tr('把 Steam 版的原始 DLC（RES 下的数字编号文件）转换成 PS4 版能读的文件夹，'
                                             '输出到 UserData\\steam-dlc 并自动设为当前 DLC 目录。不会改动原文件。'))
+        self.steam_delete_btn = ttk.Button(dlc_tools, text=tr('删除旧转换结果'), command=self.delete_steam_dlc)
+        self.steam_delete_btn.pack(side='left', padx=(6, 0))
+        self.tip(self.steam_delete_btn, tr('删除 UserData\\steam-dlc 中已转换的旧 DLC 文件，方便干净重新转换（不会改动 Steam 原版游戏文件）。'))
         self.dlc_progress = ttk.Progressbar(dlc_tools, mode='determinate', length=240)
         self.dlc_progress.pack(side='left', padx=(12, 0))
         self.dlc_progress.pack_forget()
+        dw8e_row = ttk.Frame(dlc)
+        dw8e_row.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        dw8e_row.columnconfigure(1, weight=1)
+        ttk.Label(dw8e_row, text=tr('DW8E 原生 PS4 服装源（可选）：')).grid(row=0, column=0, sticky='w', padx=(0, 6))
+        dw8e_entry = ttk.Entry(dw8e_row, textvariable=self.v['dw8e_dir'])
+        dw8e_entry.grid(row=0, column=1, sticky='ew')
+        dw8e_dir_btn = ttk.Button(dw8e_row, text=tr('浏览文件夹…'),
+                                  command=lambda: self.pick_dir('dw8e_dir', self.check_dw8e))
+        dw8e_dir_btn.grid(row=0, column=2, padx=(4, 0))
+        dw8e_zip_btn = ttk.Button(dw8e_row, text=tr('选 .zip…'), command=self.pick_dw8e_zip)
+        dw8e_zip_btn.grid(row=0, column=3, padx=(4, 0))
+        dw8e_tip = tr('可选：选择 PS4 版《真三国无双7 帝国》DLC 提取文件夹或 .zip 压缩包（无需手动解压）。'
+                      '转换 Steam DLC 时会自动把匹配的服装和支援兽直接替换为原生 PS4 2K PBR 模型，'
+                      '不匹配或不兼容的文件会自动回退到 Steam 转换。')
+        for widget in (dw8e_entry, dw8e_dir_btn, dw8e_zip_btn):
+            self.tip(widget, dw8e_tip)
+        self.dw8e_label = ttk.Label(dlc, textvariable=self.v['dw8e_status'], foreground='#555',
+                                    justify='left', wraplength=600)
+        self.dw8e_label.grid(row=4, column=0, columnspan=2, sticky='w', pady=(2, 0))
+        self.wrap_labels.append(self.dw8e_label)
         # Voices from another release (GitHub #36): its LINKDATA, read in place of the game's voices.
         voice = ttk.LabelFrame(page, text=tr('语音数据（可选）'), padding=6)
         voice.grid(row=3, column=0, sticky='ew', pady=(6, 0))
@@ -1100,12 +1305,18 @@ class Launcher(tk.Tk):
         self.build_button = ttk.Button(buttons, text=tr('编译并安装运行时'), command=self.build_runtime)
         self.build_button.pack(side='left')
         ttk.Button(buttons, text=tr('删除工具链（释放空间）'), command=self.remove_toolchain).pack(side='left', padx=6)
-        ttk.Label(buttons, text=tr('下载源')).pack(side='left', padx=(18, 4))
+        clear_cache_btn = ttk.Button(buttons, text=tr('清理编译缓存'), command=self.clear_build_cache)
+        clear_cache_btn.pack(side='left', padx=(0, 6))
+        self.tip(clear_cache_btn, tr('只删除 UserData\\build 中的旧编译产物与源码缓存，保留已下载的工具链；怀疑编译异常或需要完全重编时使用。'))
+        ttk.Label(buttons, text=tr('下载源')).pack(side='left', padx=(12, 4))
         ttk.Combobox(buttons, textvariable=self.v['mirror'], state='readonly', width=21,
                      values=[n for _, n in MIRRORS]).pack(side='left')
         self.build_bar = ttk.Progressbar(page, length=600, mode='indeterminate')
         self.build_bar.grid(row=2, column=0, columnspan=3, sticky='ew')
-        self.build_log = scrolledtext.ScrolledText(page, width=86, height=14, font=('Consolas', 8), state='disabled')
+        self.build_log = scrolledtext.ScrolledText(
+            page, width=86, height=14, font=('Consolas', 9), state='disabled',
+            background=self.palette['log_bg'], foreground=self.palette['log_fg'],
+            insertbackground=self.palette['log_fg'], relief='flat', borderwidth=1, padx=6, pady=4)
         self.build_log.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(6, 0))
         dlss = ttk.LabelFrame(page, text=tr('DLSS（NVIDIA RTX 显卡）'), padding=8)
         dlss.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(14, 0))
@@ -1157,12 +1368,14 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(top, variable=self.v['mods_enabled'], text=tr('启用模组'),
                         command=self.save).pack(side='left')
         ttk.Label(top, text=tr('无需手动排序：无冲突自动生效；仅在多个模组改同一资源时点「解决冲突…」选择生效项。'),
-                  foreground='#555').pack(side='left', padx=(12, 0))
+                  style='Muted.TLabel').pack(side='left', padx=(12, 0))
 
         bar = ttk.Frame(page)
         bar.grid(row=1, column=0, sticky='ew', pady=(0, 6))
         ttk.Button(bar, text=tr('导入模组…'), command=self.import_mod_ui).pack(side='left')
         ttk.Button(bar, text=tr('启用 / 禁用'), command=self.toggle_selected_mod).pack(side='left', padx=(6, 0))
+        self.mod_settings_btn = ttk.Button(bar, text=tr('模组设置…'), command=self.open_mod_settings_dialog, state='disabled')
+        self.mod_settings_btn.pack(side='left', padx=(6, 0))
         self.mod_resolve_btn = ttk.Button(bar, text=tr('解决冲突…'), command=self.resolve_conflicts_dialog, state='disabled')
         self.mod_resolve_btn.pack(side='left', padx=(6, 0))
         ttk.Button(bar, text=tr('刷新'), command=self.refresh_mods).pack(side='left', padx=(10, 0))
@@ -1198,18 +1411,19 @@ class Launcher(tk.Tk):
         self.mod_preview_lbl.grid(row=0, column=0, rowspan=3, padx=(0, 10), sticky='nw')
         self.mod_detail_title = ttk.Label(detail, text=tr('未选择模组'), font=('TkDefaultFont', 10, 'bold'))
         self.mod_detail_title.grid(row=0, column=1, sticky='w')
-        self.mod_detail_meta = ttk.Label(detail, text='', foreground='#555')
+        self.mod_detail_meta = ttk.Label(detail, text='', style='Muted.TLabel')
         self.mod_detail_meta.grid(row=1, column=1, sticky='w', pady=(2, 4))
         self.mod_detail_desc = ttk.Label(detail, text='', justify='left', wraplength=540)
         self.mod_detail_desc.grid(row=2, column=1, sticky='nw')
         self.wrap_labels.append(self.mod_detail_desc)
-        self.mod_status_lbl = ttk.Label(page, text='', foreground='#555', justify='left', wraplength=680)
+        self.mod_status_lbl = ttk.Label(page, text='', style='Muted.TLabel', justify='left', wraplength=680)
         self.mod_status_lbl.grid(row=4, column=0, sticky='w', pady=(6, 0))
         self.wrap_labels.append(self.mod_status_lbl)
 
+        self.mod_tree.tag_configure('even', background=self.palette['surface'])
+        self.mod_tree.tag_configure('odd', background=self.palette['stripe'])
         page.columnconfigure(0, weight=1)
         page.rowconfigure(2, weight=1)
-        self.refresh_mods()
 
     def _read_mod_settings(self):
         try:
@@ -1228,6 +1442,7 @@ class Launcher(tk.Tk):
         if keep_selection is None:
             keep_selection = self._selected_mod_name()
         game = self.v['game_dir'].get().strip() or None
+        mods_lib.seed_bundled_mods(RUNTIME / 'mods', MODS_DIR, MODS_CONFIG, game)
         available = mods_lib.discover(MODS_DIR, game)
         order, disabled, winners = self._read_mod_settings()
         self.mod_winners = dict(winners)
@@ -1246,7 +1461,8 @@ class Launcher(tk.Tk):
                 self.mod_conflicts.setdefault(owner, []).append((path, winner))
         self.mod_resolve_btn.config(state='normal' if conflict_list else 'disabled')
         self.mod_tree.delete(*self.mod_tree.get_children())
-        for name in self.mod_order:
+        self._mods_loaded = True
+        for row_idx, name in enumerate(self.mod_order):
             folder = MODS_DIR / name
             info = mods_lib.mod_info(folder, game)
             summary = mods_lib.mod_summary(folder, game)
@@ -1259,8 +1475,10 @@ class Launcher(tk.Tk):
                 parts.append(tr('补丁 {n}').format(n=summary['patches']))
             if summary['files']:
                 parts.append(tr('文件 {n}').format(n=summary['files']))
+            if summary.get('settings'):
+                parts.append(tr('参数 {n}').format(n=summary['settings']))
             c_count = len(self.mod_conflicts.get(name, ()))
-            self.mod_tree.insert('', 'end', iid=name, values=(
+            self.mod_tree.insert('', 'end', iid=name, tags=('odd' if row_idx % 2 else 'even',), values=(
                 ' ' if name in self.mod_disabled else '✓',
                 info['name'],
                 info['version'],
@@ -1288,9 +1506,13 @@ class Launcher(tk.Tk):
             self.mod_detail_title.config(text=tr('未选择模组'))
             self.mod_detail_meta.config(text='')
             self.mod_detail_desc.config(text='')
+            self.mod_settings_btn.config(state='disabled')
             return
         game = self.v['game_dir'].get().strip() or None
-        info = mods_lib.mod_info(MODS_DIR / name, game)
+        folder = MODS_DIR / name
+        info = mods_lib.mod_info(folder, game)
+        schema = mods_lib.mod_settings_schema(folder, game)
+        self.mod_settings_btn.config(state='normal' if schema else 'disabled')
         self.mod_detail_title.config(text=info['name'])
         meta = [tr('文件夹：{name}').format(name=name)]
         if info['author']:
@@ -1299,6 +1521,16 @@ class Launcher(tk.Tk):
             meta.append(tr('版本：{version}').format(version=info['version']))
         self.mod_detail_meta.config(text='   |   '.join(meta))
         desc = info['description']
+        if schema:
+            saved = mods_lib.read_mod_settings(MODS_CONFIG).get(name, {})
+            current = mods_lib.effective_mod_settings(folder, saved, game)
+            label_key = 'label_en' if i18n.LANG == 'en' else 'label'
+            summary_items = []
+            for spec in schema:
+                val = current[spec['key']]
+                val_text = ('✓' if val else '✗') if spec['type'] == 'bool' else str(val)
+                summary_items.append(f'{spec[label_key]}={val_text}')
+            desc = (desc + '\n\n' if desc else '') + tr('当前参数：') + ' · '.join(summary_items)
         conflicts = self.mod_conflicts.get(name, ())
         if conflicts:
             lines = [tr('冲突资源（当前生效）：')]
@@ -1344,6 +1576,106 @@ class Launcher(tk.Tk):
             self.mod_disabled.add(name)
         self._persist_mods()
         self.refresh_mods(keep_selection=name)
+
+    def open_mod_settings_dialog(self):
+        name = self._selected_mod_name()
+        if not name:
+            return
+        game = self.v['game_dir'].get().strip() or None
+        folder = MODS_DIR / name
+        schema = mods_lib.mod_settings_schema(folder, game)
+        if not schema:
+            return
+        info = mods_lib.mod_info(folder, game)
+        saved = mods_lib.read_mod_settings(MODS_CONFIG).get(name, {})
+        current = mods_lib.effective_mod_settings(folder, saved, game)
+        label_key = 'label_en' if i18n.LANG == 'en' else 'label'
+        desc_key = 'description_en' if i18n.LANG == 'en' else 'description'
+
+        win = tk.Toplevel(self)
+        win.title(tr('模组设置 — {name}').format(name=info['name']))
+        win.configure(background=self.palette['bg'])
+        win.transient(self)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=14)
+        frame.grid(sticky='nsew')
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(0, weight=1)
+        ttk.Label(frame, text=tr('以下参数将在下次启动游戏且该模组启用时生效：'),
+                  style='Muted.TLabel').grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
+        vars_by_key = {}
+        for idx, spec in enumerate(schema, start=1):
+            key = spec['key']
+            kind = spec['type']
+            lbl = ttk.Label(frame, text=spec[label_key])
+            lbl.grid(row=idx, column=0, sticky='w', padx=(0, 14), pady=4)
+            tip_text = spec.get(desc_key) or ''
+            if tip_text:
+                self.tip(lbl, tip_text)
+            if kind == 'bool':
+                var = tk.BooleanVar(value=bool(current[key]))
+                cb = ttk.Checkbutton(frame, variable=var)
+                cb.grid(row=idx, column=1, columnspan=2, sticky='w', pady=4)
+                if tip_text:
+                    self.tip(cb, tip_text)
+                vars_by_key[key] = (spec, var)
+            elif kind == 'choice':
+                var = tk.StringVar(value=str(current[key]))
+                box = ttk.Combobox(frame, textvariable=var, values=spec['choices'], state='readonly', width=20)
+                box.grid(row=idx, column=1, columnspan=2, sticky='w', pady=4)
+                if tip_text:
+                    self.tip(box, tip_text)
+                vars_by_key[key] = (spec, var)
+            else:
+                var = (tk.IntVar if kind == 'int' else tk.DoubleVar)(value=current[key])
+                lo, hi, step = spec.get('min'), spec.get('max'), spec.get('step', 1)
+                if lo is not None and hi is not None:
+                    def make_scale_cb(s, v):
+                        def _on_scale(raw):
+                            num = float(raw)
+                            if s['type'] == 'int':
+                                st = s.get('step') or 1
+                                base = s.get('min') or 0
+                                v.set(max(s['min'], min(s['max'], base + int(round((num - base) / st)) * st)))
+                            else:
+                                v.set(round(num, 3))
+                        return _on_scale
+                    sc = ttk.Scale(frame, from_=lo, to=hi, length=210, variable=var, command=make_scale_cb(spec, var))
+                    sc.grid(row=idx, column=1, sticky='ew', pady=4, padx=(0, 8))
+                    if tip_text:
+                        self.tip(sc, tip_text)
+                spin = ttk.Spinbox(frame, from_=lo if lo is not None else -100000,
+                                   to=hi if hi is not None else 100000,
+                                   increment=step, width=8, textvariable=var)
+                spin.grid(row=idx, column=2, sticky='w', pady=4)
+                if tip_text:
+                    self.tip(spin, tip_text)
+                vars_by_key[key] = (spec, var)
+        frame.columnconfigure(1, weight=1)
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=len(schema) + 1, column=0, columnspan=3, sticky='ew', pady=(14, 0))
+
+        def reset_defaults():
+            for spec, var in vars_by_key.values():
+                var.set(spec['default'])
+
+        def save_values():
+            raw_vals = {}
+            for key, (spec, var) in vars_by_key.items():
+                try:
+                    raw_vals[key] = var.get()
+                except tk.TclError:
+                    raw_vals[key] = spec['default']
+            validated = mods_lib.effective_mod_settings(folder, raw_vals, game)
+            mods_lib.save_mod_settings(MODS_CONFIG, name, validated)
+            self._on_mod_select()
+            self.v['task'].set(tr('已保存模组设置：{name}').format(name=info['name']))
+            win.destroy()
+
+        ttk.Button(btns, text=tr('恢复默认'), command=reset_defaults).pack(side='left')
+        ttk.Button(btns, text=tr('取消'), command=win.destroy).pack(side='right')
+        ttk.Button(btns, text=tr('保存'), style='Accent.TButton', command=save_values).pack(side='right', padx=(0, 6))
 
     def resolve_conflicts_dialog(self):
         if not self.all_conflicts:
@@ -1395,6 +1727,7 @@ class Launcher(tk.Tk):
         self.mod_order = [n for n in self.mod_order if n != name]
         self.mod_disabled.discard(name)
         self._persist_mods()
+        mods_lib.save_mod_settings(MODS_CONFIG, name, {})
         self.refresh_mods()
 
     def open_mods_dir(self):
@@ -1464,6 +1797,7 @@ class Launcher(tk.Tk):
             return False
         note = '' if title_id in TITLE_IDS else tr('  （未测试的版本，可能无法运行）')
         self.v['game_status'].set(f'{title}  [{title_id} {version}]{note}')
+        self.refresh_update_banner()
         return True
 
     def check_update(self):
@@ -1501,8 +1835,77 @@ class Launcher(tk.Tk):
         self.v['voice_status'].set(tr('启动时比较两份索引，只换语音；结果写在 run.log 的「Voice:」一行。'))
         self.voice_label.config(foreground='#555')
 
+    def is_runtime_outdated(self):
+        if not find_runtime_exe() or not SOURCE_ZIP.is_file():
+            return False
+        import toolchain
+        src_hash = toolchain.source_zip_hash(SOURCE_ZIP)
+        built_hash = toolchain.runtime_source_hash(RUNTIME)
+        return bool(src_hash and built_hash != src_hash)
+
+    def steam_dlc_status(self):
+        folder = self.v['addcont_dir'].get().strip()
+        if not folder or not Path(folder).is_dir():
+            return 'not_steam'
+        where = addcont_location(folder, self.v['game_dir'].get().strip() or self.cfg.get('game_dir')) or Path(folder)
+        game = self.v['game_dir'].get().strip() or self.cfg.get('game_dir')
+        dw8e_dir = self.v['dw8e_dir'].get().strip() if getattr(self, '_dw8e_has_models', False) else None
+        return steam_dlc.conversion_status(where, game, dw8e_dir=dw8e_dir)
+
+    def refresh_update_banner(self):
+        if getattr(self, '_initializing', False) or not hasattr(self, 'notice_bar'):
+            return
+        lines = []
+        rt_old = self.is_runtime_outdated()
+        dlc_st = self.steam_dlc_status()
+        if rt_old:
+            lines.append(tr('检测到新版本：运行时仍为旧版，请到「编译运行时」页重新编译（支持增量编译）。'))
+            self.notice_build_btn.pack(side='left')
+        else:
+            self.notice_build_btn.pack_forget()
+        if dlc_st == 'outdated':
+            lines.append(tr('检测到旧版 Steam DLC 转换结果，可能缺少最新修复或地图特效，请重新转换或先删除旧结果。'))
+            self.notice_dlc_btn.pack(side='left', padx=(6, 0) if rt_old else (0, 0))
+        elif dlc_st == 'missing_gamedata':
+            lines.append(tr('当前 Steam DLC 转换时未关联 PS4 游戏目录，可能缺少地图特效，请重新转换。'))
+            self.notice_dlc_btn.pack(side='left', padx=(6, 0) if rt_old else (0, 0))
+        elif dlc_st == 'missing_dw8e':
+            lines.append(tr('已选择 DW8E 原生 PS4 服装源，但当前 Steam DLC 尚未重新转换，请点「转换 Steam DLC…」使其生效。'))
+            self.notice_dlc_btn.pack(side='left', padx=(6, 0) if rt_old else (0, 0))
+        else:
+            self.notice_dlc_btn.pack_forget()
+        if lines:
+            self.notice_label.config(text='\n'.join(lines))
+            self.notice_bar.grid()
+        else:
+            self.notice_bar.grid_remove()
+
+    def steam_dlc_output_target(self):
+        """Converted Steam DLC folder eligible for deletion: the selected addcont_dir when it is
+        a converted Steam DLC output (never a raw RES folder or shallow drive root), else DATA/steam-dlc."""
+        folder = self.v['addcont_dir'].get().strip()
+        game = self.v['game_dir'].get().strip() or self.cfg.get('game_dir')
+        if folder and Path(folder).is_dir():
+            where = addcont_location(folder, game) or Path(folder)
+            try:
+                resolved = where.resolve()
+                is_safe_depth = len(resolved.parts) > 2
+            except OSError:
+                is_safe_depth = False
+            if (is_safe_depth and where.is_dir() and steam_dlc.looks_like_steam_dlc_dir(where)
+                    and steam_dlc.find_steam_res(where)[0] is None):
+                return where
+        default_out = DATA / 'steam-dlc'
+        if default_out.exists():
+            return default_out
+        return None
+
     def check_addcont(self):
         """The DLC box's status line: the folder the runtime gets and how many add-ons it holds."""
+        if hasattr(self, 'steam_delete_btn'):
+            has_old = (self.steam_dlc_output_target() is not None
+                       or (DATA / 'steam-dlc-progress.json').exists())
+            self.steam_delete_btn.config(state='normal' if has_old else 'disabled')
         folder = self.v['addcont_dir'].get().strip()
         title_id = game_title_id(self.v['game_dir'].get().strip())
         if not folder:
@@ -1510,19 +1913,22 @@ class Launcher(tk.Tk):
                 tr('未设置：按游戏目录旁的 addcont 自动查找。有 DLC 时，点「浏览…」选择 addcont 文件夹，'
                    '或其中 {title_id} 那一级。').format(title_id=title_id))
             self.dlc_label.config(foreground='#555')
+            self.refresh_update_banner()
             return
         if not Path(folder).is_dir():
             self.v['addcont_status'].set(tr('找不到这个文件夹。'))
             self.dlc_label.config(foreground='#b00000')
+            self.refresh_update_banner()
             return
         try:
             where, labels = addcont_info(folder, self.v['game_dir'].get().strip())
         except (ValueError, OSError) as error:
             self.v['addcont_status'].set(tr('无法读取：{error}').format(error=error))
             self.dlc_label.config(foreground='#b00000')
+            self.refresh_update_banner()
             return
         if not labels:
-            res, lang, count = steam_dlc.find_steam_res(folder)
+            res, lang, count = self.find_steam_res(folder)
             if res:
                 lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
                 self.v['addcont_status'].set(tr(
@@ -1534,6 +1940,7 @@ class Launcher(tk.Tk):
                     tr('没有找到 DLC。请选 PS4 解包 DLC 的 addcont（或其中 {title_id} 一级），'
                        '也可以直接选 Steam 版的 RES 文件夹进行转换。').format(title_id=title_id))
             self.dlc_label.config(foreground='#a06000')
+            self.refresh_update_banner()
             return
         names = tr('、').join(p.name for p in labels[:6]) + ('…' if len(labels) > 6 else '')
         if where.resolve() == Path(folder).resolve():
@@ -1541,8 +1948,98 @@ class Launcher(tk.Tk):
         else:
             text = tr('找到 {count} 个 DLC（在 {folder} 里）：{names}').format(
                 count=len(labels), folder=where.name, names=names)
+        color = '#555'
+        game = self.v['game_dir'].get().strip() or self.cfg.get('game_dir')
+        dw8e_dir = self.v['dw8e_dir'].get().strip() if getattr(self, '_dw8e_has_models', False) else None
+        status = steam_dlc.conversion_status(where, game, dw8e_dir=dw8e_dir)
+        if status == 'outdated':
+            text += '\n' + tr('⚠ 由旧版本转换，可能缺少最新修复或地图特效，建议点下方重新转换（或先删除旧转换结果）。')
+            color = '#a06000'
+        elif status == 'missing_gamedata':
+            text += '\n' + tr('⚠ 转换时未关联 PS4 游戏目录，可能缺少地图特效，建议重新转换。')
+            color = '#a06000'
+        elif status == 'missing_dw8e':
+            text += '\n' + tr('⚠ 已选择 DW8E 原生源，但当前转换结果尚未包含原生模型，请重新点击下方「转换 Steam DLC…」。')
+            color = '#a06000'
         self.v['addcont_status'].set(text)
-        self.dlc_label.config(foreground='#555')
+        self.dlc_label.config(foreground=color)
+        self.refresh_update_banner()
+
+    def find_steam_res(self, folder):
+        """steam_dlc.find_steam_res with the language of the chosen game."""
+        game = self.v['game_dir'].get().strip() or self.cfg.get('game_dir')
+        return steam_dlc.find_steam_res(folder, game_profiles.game_language(game) if game else 'T')
+
+    def pick_dw8e_zip(self):
+        chosen = filedialog.askopenfilename(
+            title=tr('选择 DW8E 原生 PS4 服装 .zip'),
+            filetypes=[('ZIP', '*.zip'), (tr('所有文件'), '*.*')])
+        if chosen:
+            self.v['dw8e_dir'].set(str(Path(chosen)))
+            self.check_dw8e()
+
+    def check_dw8e(self):
+        if not hasattr(self, 'dw8e_label'):
+            return
+        folder = self.v['dw8e_dir'].get().strip()
+        if not folder:
+            self._dw8e_has_models = False
+            self.v['dw8e_status'].set(
+                tr('未设置（仅使用 Steam 版模型转换；如有 DW8E PS4 服装提取包或 .zip，选好后转换可自动替换为原生 2K PBR）'))
+            self.dw8e_label.config(foreground='#555')
+        elif not Path(folder).exists():
+            self._dw8e_has_models = False
+            self.v['dw8e_status'].set(tr('找不到这个文件夹或压缩包。'))
+            self.dw8e_label.config(foreground='#b00000')
+        else:
+            summary = steam_dlc.summarize_dw8e_source(Path(folder))
+            if summary['total'] == 0:
+                self._dw8e_has_models = False
+                self.v['dw8e_status'].set(tr('未识别到 DW8E 模型文件（需包含 e*.bin、.zip 或 .g1m/.g1t）。'))
+                self.dw8e_label.config(foreground='#a06000')
+            else:
+                self._dw8e_has_models = True
+                self.v['dw8e_status'].set(
+                    tr('已识别 {costumes} 套原生 PS4 服装、{mounts} 只支援兽（转换 Steam DLC 时自动替换匹配模型）。').format(
+                        costumes=summary['costumes'], mounts=summary['mounts']))
+                self.dw8e_label.config(foreground='#166534')
+        if not getattr(self, '_initializing', False):
+            self.check_addcont()
+
+    def delete_steam_dlc(self):
+        if self.busy:
+            messagebox.showinfo(TITLE, tr('另一个任务正在进行。'))
+            return
+        out_dir = self.steam_dlc_output_target()
+        progress_file = DATA / 'steam-dlc-progress.json'
+        if out_dir is None and not progress_file.exists():
+            messagebox.showinfo(TITLE, tr('没有可删除的旧 Steam DLC 转换结果。'))
+            return
+        meta = steam_dlc.read_conversion_meta(out_dir) if out_dir else {}
+        meta = meta or {}
+        if not messagebox.askokcancel(TITLE, tr(
+                '删除已转换的 Steam DLC 文件夹？\n\n{path}\n\n'
+                '不会删除或修改你的 Steam 原版游戏文件，之后可以重新点击「转换 Steam DLC…」干净重转。').format(
+                    path=out_dir or progress_file)):
+            return
+        if out_dir and out_dir.exists():
+            shutil.rmtree(out_dir)
+        progress_file.unlink(missing_ok=True)
+        cur = self.v['addcont_dir'].get().strip()
+        if cur and out_dir:
+            try:
+                cur_res, out_res = Path(cur).resolve(), out_dir.resolve()
+                is_out = cur_res == out_res or cur_res in out_res.parents
+            except OSError:
+                is_out = False
+            if is_out:
+                saved_src = meta.get('source', '')
+                new_val = saved_src if saved_src and Path(saved_src).is_dir() else ''
+                self.v['addcont_dir'].set(new_val)
+                self.cfg['addcont_dir'] = new_val
+                save_config(self.cfg)
+        self.check_addcont()
+        self.v['task'].set(tr('已删除旧的 Steam DLC 转换结果'))
 
     def convert_steam_dlc(self):
         if self.busy:
@@ -1551,27 +2048,42 @@ class Launcher(tk.Tk):
         folder = self.v['addcont_dir'].get().strip()
         res, lang, count = (None, None, 0)
         if folder and Path(folder).is_dir():
-            res, lang, count = steam_dlc.find_steam_res(folder)
+            res, lang, count = self.find_steam_res(folder)
+        if res is None:
+            for meta_dir in ([folder] if folder else []) + [DATA / 'steam-dlc']:
+                meta = steam_dlc.read_conversion_meta(meta_dir)
+                saved_src = meta.get('source', '') if meta else ''
+                if saved_src and Path(saved_src).is_dir():
+                    res, lang, count = self.find_steam_res(saved_src)
+                    if res is not None:
+                        break
         if res is None:
             chosen = filedialog.askdirectory(title=tr('选择 Steam 版游戏的 RES 文件夹（或游戏根目录）'))
             if not chosen:
                 return
-            res, lang, count = steam_dlc.find_steam_res(chosen)
+            res, lang, count = self.find_steam_res(chosen)
         if res is None:
             messagebox.showerror(TITLE, tr('这个文件夹里没有找到 Steam 版 DLC 的 INFO 文件（形如 316440T.bin）。'))
             return
         out_dir = DATA / 'steam-dlc'
+        dw8e_path = self.v['dw8e_dir'].get().strip()
+        dw8e_summary = steam_dlc.summarize_dw8e_source(dw8e_path) if (dw8e_path and Path(dw8e_path).exists()) else None
+        use_dw8e = dw8e_path if (dw8e_summary and dw8e_summary['total'] > 0) else None
         lang_names = {'T': tr('繁体中文'), 'E': tr('英文'), 'J': tr('日文')}
+        dw8e_line = (tr('\nDW8E 原生源：{dw8e}（已识别 {n} 个原生 PS4 模型）').format(
+            dw8e=use_dw8e, n=dw8e_summary['total']) if use_dw8e else '')
         if not messagebox.askokcancel(TITLE, tr(
-                '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}\n\n'
+                '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}{dw8e_line}\n\n'
                 '不会修改 Steam 原文件。支持服装、坐骑、武器、基地建筑、地图和音乐；少数格式不明的模型不能转换，'
                 '对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。').format(
-                    src=res, lang=lang_names.get(lang, lang), count=count, out=out_dir)):
+                    src=res, lang=lang_names.get(lang, lang), count=count, out=out_dir, dw8e_line=dw8e_line)):
             return
         progress_file = DATA / 'steam-dlc-progress.json'
         log_path = DATA / 'steam-dlc-convert.log'
         progress_file.unlink(missing_ok=True)
-        cmd = steam_dlc_command(res, out_dir, lang, progress_file, game_dir=self.v['game_dir'].get().strip() or self.cfg.get('game_dir'))
+        cmd = steam_dlc_command(res, out_dir, lang, progress_file,
+                                game_dir=self.v['game_dir'].get().strip() or self.cfg.get('game_dir'),
+                                dw8e_dir=use_dw8e)
         self.dlc_summary = None
 
         def work():
@@ -1599,24 +2111,33 @@ class Launcher(tk.Tk):
         def done(error):
             self.dlc_progress.pack_forget()
             self.steam_convert_btn.config(state='normal')
+            if hasattr(self, 'steam_delete_btn'):
+                self.steam_delete_btn.config(state='normal')
             if error:
                 self.check_addcont()
                 messagebox.showerror(TITLE, str(error))
                 return
             self.v['addcont_dir'].set(str(out_dir))
             self.cfg['addcont_dir'] = str(out_dir)
-            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+            if dw8e_path:
+                self.cfg['dw8e_dir'] = dw8e_path
+            save_config(self.cfg)
             self.check_addcont()
             self.v['task'].set(tr('Steam DLC 转换完成'))
+            dw8e_used = self.dlc_summary.get('dw8e_used', 0)
+            dw8e_done = (tr('\n其中 {dw8e} 个服装/坐骑已直接替换为 DW8E 原生 PS4 2K 模型。').format(
+                dw8e=dw8e_used) if dw8e_used > 0 else '')
             messagebox.showinfo(TITLE, tr(
-                'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。\n\n'
+                'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。{dw8e_done}\n\n'
                 '已设为当前 DLC 目录并保存。不能转换的道具未放入列表，原因见 steam-dlc-convert.log。').format(
                     kept=self.dlc_summary.get('items_kept', 0), total=self.dlc_summary.get('items_total', 0),
-                    packs=self.dlc_summary.get('packs', 0)))
+                    packs=self.dlc_summary.get('packs', 0), dw8e_done=dw8e_done))
 
         self.dlc_progress['value'] = 0
         self.dlc_progress.pack(side='left', padx=(12, 0))
         self.steam_convert_btn.config(state='disabled')
+        if hasattr(self, 'steam_delete_btn'):
+            self.steam_delete_btn.config(state='disabled')
         self.run_task(work, done)
 
     def show_dlc_progress(self, fraction, text):
@@ -1806,6 +2327,7 @@ class Launcher(tk.Tk):
                  tr('源代码：{}').format(source)]
         self.v['status'].set('\n'.join(lines))
         self.refresh_dlss_status()
+        self.refresh_update_banner()
 
     def build_runtime(self):
         import runtime_install
@@ -1880,6 +2402,22 @@ class Launcher(tk.Tk):
                 self.set_task(tr('运行时已编译并安装'))
                 messagebox.showinfo(TITLE, tr('运行时已编译并安装。'))
         self.run_task(work, done)
+
+    def clear_build_cache(self):
+        if self.busy:
+            messagebox.showinfo(TITLE, tr('另一个任务正在进行。'))
+            return
+        stamp = RUNTIME / 'bin' / '.source-hash'
+        if not BUILD_DIR.parent.exists() and not stamp.exists():
+            messagebox.showinfo(TITLE, tr('没有可清理的编译缓存。'))
+            return
+        if messagebox.askokcancel(TITLE, tr('清理旧编译缓存 {build}？\n\n'
+                                            '已下载的编译工具链会保留，下次点击「编译并安装运行时」将从头干净编译。').format(
+                build=BUILD_DIR.parent)):
+            shutil.rmtree(BUILD_DIR.parent, ignore_errors=True)
+            stamp.unlink(missing_ok=True)
+            self.refresh_build_status()
+            self.v['task'].set(tr('编译缓存已清理'))
 
     def remove_toolchain(self):
         if not TOOLCHAIN.parent.exists():
@@ -2007,7 +2545,8 @@ class Launcher(tk.Tk):
         pad_codes = {n: c for c, n in PAD_BUTTONS}
         pad = {b: pad_codes[v.get()] for b, v in self.pad_vars.items() if pad_codes[v.get()] != PAD_SDL_DEFAULT[b]}
         self.cfg.update(game_dir=self.v['game_dir'].get().strip(), update_dir=self.v['update_dir'].get().strip(),
-                        addcont_dir=self.v['addcont_dir'].get().strip(), voice_dir=self.v['voice_dir'].get().strip(),
+                        addcont_dir=self.v['addcont_dir'].get().strip(), dw8e_dir=self.v['dw8e_dir'].get().strip(),
+                        voice_dir=self.v['voice_dir'].get().strip(),
                         use_update=self.v['use_update'].get(), mods_enabled=self.v['mods_enabled'].get(),
                         gamma=round(self.v['gamma'].get(), 2),
                         vsync=self.v['vsync'].get(), keys={b: v.get() for b, v in self.key_vars.items()},
@@ -2018,7 +2557,7 @@ class Launcher(tk.Tk):
                         dlss_mirror={n: c for c, n in dlss_setup.MIRROR_NAMES}.get(self.v['dlss_mirror'].get(), 'ghfast'),
                         language={n: c for c, n in LANGUAGES}.get(self.v['language'].get(), 'auto'))
         self.cfg.pop('pad_layout', None)
-        CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+        save_config(self.cfg)
         temporal_aa = {n: k for k, n in TEMPORAL_AA}.get(self.v['temporal_aa'].get(), 'off')
         aspect = self.aspect_key()
         output_res = output_value(aspect, self.v['output_res'].get())
@@ -2109,6 +2648,23 @@ class Launcher(tk.Tk):
             self.tabs.select(self.build_tab)
             messagebox.showerror(TITLE, tr('还没有运行时程序（dw8xl-runtime.exe），请先在「编译运行时」页编译。'))
             return
+        rt_old = self.is_runtime_outdated()
+        dlc_st = self.steam_dlc_status()
+        if rt_old or dlc_st in ('outdated', 'missing_gamedata', 'missing_dw8e'):
+            reasons = []
+            if rt_old:
+                reasons.append(tr('- 运行时仍为旧版本编译产物，可能缺少最新修复。'))
+            if dlc_st == 'outdated':
+                reasons.append(tr('- Steam DLC 为旧版本转换结果，可能缺少最新修复或地图特效。'))
+            elif dlc_st == 'missing_gamedata':
+                reasons.append(tr('- Steam DLC 转换时未关联 PS4 游戏目录，可能缺少地图特效。'))
+            elif dlc_st == 'missing_dw8e':
+                reasons.append(tr('- 已选择 DW8E 原生源，但当前 Steam DLC 尚未重新转换（未生效）。'))
+            if not messagebox.askyesno(TITLE, tr(
+                    '检测到以下内容尚未随更新重新处理：\n\n{items}\n\n'
+                    '仍要直接启动游戏吗？（选「否」将跳转到对应页面更新）').format(items='\n'.join(reasons))):
+                self.tabs.select(self.build_tab if rt_old else 0)
+                return
         self.save()
         log = open(LOG, 'w', encoding='utf-8', errors='replace')
         try:
@@ -2145,7 +2701,7 @@ class Launcher(tk.Tk):
         if vsync in ('0', '1') and self.cfg['vsync'] != (vsync == '1'):
             self.cfg['vsync'] = vsync == '1'
             self.v['vsync'].set(self.cfg['vsync'])
-            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+            save_config(self.cfg)
 
     def show_exit_error(self, code, saved=None):
         """The reason in plain words, what to try and the log lines it is based on
@@ -2273,4 +2829,5 @@ class Launcher(tk.Tk):
 
 
 if __name__ == '__main__':
+    enable_dpi_awareness()
     Launcher().mainloop()

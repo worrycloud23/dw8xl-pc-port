@@ -675,6 +675,93 @@ EN = {
     '选择模组文件夹': 'Choose a mod folder',
     '已导入模组：{name}': 'Imported mod: {name}',
     '删除模组「{name}」及其目录？此操作无法撤销。': 'Delete mod "{name}" and its folder? This cannot be undone.',
+    '去编译运行时': 'Go to Build runtime',
+    '去处理 Steam DLC': 'Go to Steam DLC',
+    '检测到新版本：运行时仍为旧版，请到「编译运行时」页重新编译（支持增量编译）。':
+        'New version detected: the runtime is still from an older build. Rebuild it on the Build runtime tab (incremental build supported).',
+    '检测到旧版 Steam DLC 转换结果，可能缺少最新修复或地图特效，请重新转换或先删除旧结果。':
+        'Outdated Steam DLC conversion detected; it may be missing recent fixes or stage effects. Re-convert or delete the old output first.',
+    '当前 Steam DLC 转换时未关联 PS4 游戏目录，可能缺少地图特效，请重新转换。':
+        'The current Steam DLC was converted without a PS4 game folder and may be missing stage effects. Please re-convert it.',
+    '删除旧转换结果': 'Delete old output',
+    '删除 UserData\\steam-dlc 中已转换的旧 DLC 文件，方便干净重新转换（不会改动 Steam 原版游戏文件）。':
+        'Delete the previously converted Steam DLC files in UserData\\steam-dlc for a clean re-conversion (never modifies original Steam files).',
+    '⚠ 由旧版本转换，可能缺少最新修复或地图特效，建议点下方重新转换（或先删除旧转换结果）。':
+        '⚠ Converted by an older version; may miss recent fixes or stage effects. Re-convert below (or delete old output first).',
+    '⚠ 转换时未关联 PS4 游戏目录，可能缺少地图特效，建议重新转换。':
+        '⚠ Converted without a PS4 game folder; may miss stage effects. Please re-convert.',
+    '没有可删除的旧 Steam DLC 转换结果。': 'No previous Steam DLC conversion output to delete.',
+    '删除已转换的 Steam DLC 文件夹？\n\n{path}\n\n不会删除或修改你的 Steam 原版游戏文件，之后可以重新点击「转换 Steam DLC…」干净重转。':
+        'Delete the converted Steam DLC folder?\n\n{path}\n\nYour original Steam game files are not touched. You can click "Convert Steam DLC…" afterwards for a clean conversion.',
+    '已删除旧的 Steam DLC 转换结果': 'Deleted old Steam DLC conversion output',
+    '清理编译缓存': 'Clear build cache',
+    '只删除 UserData\\build 中的旧编译产物与源码缓存，保留已下载的工具链；怀疑编译异常或需要完全重编时使用。':
+        'Delete only the old build artifacts and source cache in UserData\\build while keeping the downloaded toolchain. Use when a clean rebuild is needed.',
+    '没有可清理的编译缓存。': 'No build cache to clear.',
+    '清理旧编译缓存 {build}？\n\n已下载的编译工具链会保留，下次点击「编译并安装运行时」将从头干净编译。':
+        'Clear the old build cache {build}?\n\nThe downloaded toolchain is kept; the next "Build and install the runtime" will run a clean build.',
+    '编译缓存已清理': 'Build cache cleared',
+    '- 运行时仍为旧版本编译产物，可能缺少最新修复。':
+        '- The runtime is still from an older build and may be missing recent fixes.',
+    '- Steam DLC 为旧版本转换结果，可能缺少最新修复或地图特效。':
+        '- The Steam DLC was converted by an older version and may be missing recent fixes or stage effects.',
+    '- Steam DLC 转换时未关联 PS4 游戏目录，可能缺少地图特效。':
+        '- The Steam DLC was converted without a PS4 game folder and may be missing stage effects.',
+    '检测到以下内容尚未随更新重新处理：\n\n{items}\n\n仍要直接启动游戏吗？（选「否」将跳转到对应页面更新）':
+        'The following items have not been updated for this release:\n\n{items}\n\nLaunch the game anyway? (Choose No to jump to the corresponding tab.)',
+    '模组设置…': 'Settings…',
+    '参数 {n}': 'Settings {n}',
+    '模组设置 — {name}': 'Mod settings — {name}',
+    '当前参数：': 'Current settings: ',
+    '以下参数将在下次启动游戏且该模组启用时生效：':
+        'These settings take effect on next launch when this mod is enabled:',
+    '恢复默认': 'Reset defaults',
+    '已保存模组设置：{name}': 'Saved mod settings: {name}',
+    'DW8E 原生 PS4 服装源（可选）：': 'DW8E native PS4 costume source (optional):',
+    '浏览文件夹…': 'Browse folder…',
+    '选 .zip…': 'Pick .zip…',
+    '可选：选择 PS4 版《真三国无双7 帝国》DLC 提取文件夹或 .zip 压缩包（无需手动解压）。'
+    '转换 Steam DLC 时会自动把匹配的服装和支援兽直接替换为原生 PS4 2K PBR 模型，'
+    '不匹配或不兼容的文件会自动回退到 Steam 转换。':
+        'Optional: choose the PS4 DW8E DLC extraction folder or .zip archive (no manual extraction needed). '
+        'During Steam DLC conversion, matching costumes and mounts are replaced directly with native PS4 2K PBR models, '
+        'and unmatched or incompatible files fall back safely to the Steam converter.',
+    '选择 DW8E 原生 PS4 服装 .zip': 'Choose DW8E native PS4 costume .zip',
+    '未设置（仅使用 Steam 版模型转换；如有 DW8E PS4 服装提取包或 .zip，选好后转换可自动替换为原生 2K PBR）':
+        'Not set (uses the Steam model converter only; if you have a DW8E PS4 costume folder or .zip, select it to upgrade matching models to native 2K PBR)',
+    '找不到这个文件夹或压缩包。': 'Folder or archive not found.',
+    '未识别到 DW8E 模型文件（需包含 e*.bin、.zip 或 .g1m/.g1t）。':
+        'No DW8E model files detected (expected e*.bin, .zip, or .g1m/.g1t).',
+    '已识别 {costumes} 套原生 PS4 服装、{mounts} 只支援兽（转换 Steam DLC 时自动替换匹配模型）。':
+        'Detected {costumes} native PS4 costume(s) and {mounts} mount(s) (automatically used during Steam DLC conversion).',
+    '\nDW8E 原生源：{dw8e}（已识别 {n} 个原生 PS4 模型）':
+        '\nDW8E native source: {dw8e} ({n} native PS4 models detected)',
+    '把 Steam 版 DLC 转换成 PS4 版目录？\n\n来源：{src}\n语言：{lang}（{count} 个数据包）\n输出：{out}{dw8e_line}\n\n'
+    '不会修改 Steam 原文件。支持服装、坐骑、武器、基地建筑、地图和音乐；少数格式不明的模型不能转换，'
+    '对应道具不会放进游戏列表。转换完成后会自动设为当前 DLC 目录并保存。':
+        'Convert the Steam DLC into PS4 folders?\n\nSource: {src}\nLanguage: {lang} ({count} packs)\nOutput: {out}{dw8e_line}\n\n'
+        'The original Steam files are not modified. Costumes, mounts, weapons, camp buildings, stages and music are '
+        'supported; a few models of unknown format cannot be converted and their items are not listed. '
+        'The output folder is then set and saved as the DLC folder.',
+    '\n其中 {dw8e} 个服装/坐骑已直接替换为 DW8E 原生 PS4 2K 模型。':
+        '\n{dw8e} costume(s)/mount(s) were replaced directly with native PS4 DW8E 2K models.',
+    'Steam DLC 转换完成：{kept} / {total} 个道具可用（共 {packs} 个数据包）。{dw8e_done}\n\n'
+    '已设为当前 DLC 目录并保存。不能转换的道具未放入列表，原因见 steam-dlc-convert.log。':
+        'Steam DLC conversion finished: {kept} / {total} items usable ({packs} packs).{dw8e_done}\n\n'
+        'The folder has been set and saved as the DLC folder. Items that could not be converted are not listed; steam-dlc-convert.log has the reasons.',
+    '⚠ 已选择 DW8E 原生源，但当前转换结果尚未包含原生模型，请重新点击下方「转换 Steam DLC…」。':
+        '⚠ A DW8E native source is selected, but the current conversion does not include it yet. Click "Convert Steam DLC…" below to apply it.',
+    '已选择 DW8E 原生 PS4 服装源，但当前 Steam DLC 尚未重新转换，请点「转换 Steam DLC…」使其生效。':
+        'A DW8E native PS4 costume source is selected, but the current Steam DLC has not been re-converted yet. Click "Convert Steam DLC…" to apply it.',
+    '- 已选择 DW8E 原生源，但当前 Steam DLC 尚未重新转换（未生效）。':
+        '- A DW8E native source is selected, but the current Steam DLC has not been re-converted yet (not active).',
+    '阴影细节': 'Shadow detail',
+    '游戏原样': 'Game default',
+    '中（省去小物体阴影）': 'Medium (skip small-object shadows)',
+    '低（省去更多）': 'Low (skip more)',
+    '大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」不画这些小物体的影子，老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能改。':
+        'In large battles, shadows from distant soldiers and small props take significant CPU and GPU time. Medium and Low skip shadows on these small objects, which can help on older CPUs or lower-end GPUs without affecting nearby characters. Can also be changed in-game.',
+    '运行时：未安装': 'Runtime: not installed',
 }
 
 LANG = choose_language()

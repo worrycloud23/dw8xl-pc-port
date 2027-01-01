@@ -62,8 +62,8 @@ def test_discover_conflicts_manifest_and_install(tmp_path):
 
     found = mods.discover(mods_dir)
     assert found == ['Alpha', 'Beta']
-    assert mods.mod_summary(a) == {'files': 0, 'patches': 0, 'textures': 1, 'linkdata': 1}
-    assert mods.mod_summary(b) == {'files': 0, 'patches': 1, 'textures': 1, 'linkdata': 2}
+    assert mods.mod_summary(a) == {'files': 0, 'patches': 0, 'textures': 1, 'linkdata': 1, 'settings': 0}
+    assert mods.mod_summary(b) == {'files': 0, 'patches': 1, 'textures': 1, 'linkdata': 2, 'settings': 0}
     # mod_files() yields nothing (no error) for slot/texture/patch-only mods
     assert list(mods.mod_files(a)) == []
     assert list(mods.mod_files(b)) == []

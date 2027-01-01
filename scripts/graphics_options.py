@@ -41,6 +41,8 @@ CAMERA_DISTANCE_RANGE = (50, 300)
 GAME_CAMERA_DISTANCE = (450.0, 500.0)
 # dw8xl.ini camera_steady (default 1): the battle camera settles without shaking (GitHub #51).
 STEADY_CAMERA_PATCH = 'Steady Camera'
+# dw8xl.ini fire_shadow_fix (default 1): shadows of fires do not flicker (GitHub #55).
+FIRE_SHADOW_PATCH = 'Fire Shadow Clear'
 # dw8xl.ini soldier_detail (percent, 100 = the game's own): how far away common soldiers keep their full
 # model with armour and helmet (GitHub #43). The Presets of patches/DW8XL.xml have the values.
 SOLDIER_DETAIL_PATCH = 'Soldier Detail'
@@ -282,6 +284,12 @@ def steady_camera_names(names, ini):
     return names if ini.get('camera_steady', '1').strip() == '0' else names + [STEADY_CAMERA_PATCH]
 
 
+def fire_shadow_names(names, ini):
+    """The patch list with the Fire Shadow Clear patch, unless dw8xl.ini has fire_shadow_fix=0."""
+    names = [n for n in names if n != FIRE_SHADOW_PATCH]
+    return names if ini.get('fire_shadow_fix', '1').strip() == '0' else names + [FIRE_SHADOW_PATCH]
+
+
 def soldier_names(names, ini):
     """The patch list with the patches of dw8xl.ini soldier_detail and soldier_shadow (none at 100)."""
     for key, patch, choices in (('soldier_detail', SOLDIER_DETAIL_PATCH, SOLDIER_DETAILS),
@@ -326,7 +334,8 @@ def free_value_patch(name, presets):
     if name.startswith(prefix) and custom_resolution(name[len(prefix):]) and RESOLUTION_PATCH in patches:
         return RESOLUTION_PATCH
     percent = camera_distance_percent(name)
-    if percent is not None and CAMERA_DISTANCE_RANGE[0] <= percent <= CAMERA_DISTANCE_RANGE[1]             and CAMERA_DISTANCE_PATCH in patches:
+    if percent is not None and CAMERA_DISTANCE_RANGE[0] <= percent <= CAMERA_DISTANCE_RANGE[1] \
+            and CAMERA_DISTANCE_PATCH in patches:
         return CAMERA_DISTANCE_PATCH
     return None
 

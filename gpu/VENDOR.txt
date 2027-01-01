@@ -3,6 +3,11 @@ Directories: src/video_core, src/shader_recompiler, src/common, src/core/librari
 Also: src/core/libraries/kernel/{orbis_error,posix_error,time,process,equeue}.h, equeue.cpp, src/core/libraries/error_codes.h, src/core/platform.h, src/core/libraries/system/{userservice,systemservice}.h.
 Also: src/core/libraries/avplayer (without the handle streamer), src/core/libraries/videodec/video_utils.{h,cpp}.
 Local changes are marked with "sanctuary:" comments.
+Removed 2027-01-01, never compiled or included here (take them from the commit above if a backport needs them):
+  src/common/{aes,bounded_threadsafe_queue,cstring,endian,fixed_value,ring_buffer_queue,sha1,slab_heap,slot_array,va_ctx}.h,
+  src/common/{discord_rpc_handler,key_manager,memory_patcher}.{h,cpp}, src/common/{assert,ntapi}.cpp,
+  src/common/logging/{formatter,log,log_file_sink}.h and log.cpp (gpu/shim/common has our assert and log),
+  src/core/libraries/system/systemservice.h, src/video_core/renderdoc.cpp.
 Backported from upstream after b4e7ae7 (2026-10-02), recompiler correctness fixes only:
   233562929 V_INTERP_MOV_F32 P10/P20 selectors (#5087), d96278e1e compute shader floating-point
   mode (#5126), e518a6515 S_SUBB_U32 SCC wrap (#5031), 282e5c792 S_ADDC_U32 SCC carry-out (#5030),

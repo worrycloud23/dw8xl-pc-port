@@ -144,8 +144,9 @@ def test_normal_maps_have_a_record():
 
 
 def test_surfaces_share_one_texture():
-    cells = dlc.owner_map({(10, 10): {('eye', False): 3, ('skin', True): 1}, (100, 100): {('skin', True): 1}})
-    assert cells[12 * dlc.GRID + 12] == ('eye', False) and cells[99 * dlc.GRID + 90] == ('skin', True)
+    s = dlc.GRID // 128
+    cells = dlc.owner_map({(10 * s, 10 * s): {('eye', False): 3, ('skin', True): 1}, (100 * s, 100 * s): {('skin', True): 1}})
+    assert cells[12 * s * dlc.GRID + 12 * s] == ('eye', False) and cells[99 * s * dlc.GRID + 90 * s] == ('skin', True)
     owners = list(dlc.block_owners(cells, 3, 5, 5))  # 32x32: 64, 16 and 4 blocks
     assert len(owners) == 84 and owners[0] == ('eye', False) and owners[54] == ('skin', True)
     normal = (3, bytes.fromhex('3006551000102110'), bytes(12), b'\x11' * 8 * 84)
@@ -296,8 +297,10 @@ def test_building_stays_inside_the_room_the_game_has():
 def test_items_tell_the_kind_of_pack():
     def item(number, *files):
         return dlc.join([struct.pack('<II', number, len(files)) + b''.join(struct.pack('<II', n, 4) for n in files)])
-    info = dlc.join([item(0xfa, 1, 2), item(0x1228, 3), item(0x776, 4), item(0x185a, 5)])
-    assert dlc.file_kinds(info) == {1: 'officer', 2: 'officer', 3: 'mount', 4: 'weapon'}
+    info = dlc.join([item(0xfa, 1, 2), item(0x1228, 3), item(0x776, 4), item(0x185a, 5),
+                     item(0x624, 6, 7), item(0x1446, 8)])
+    assert dlc.file_kinds(info) == {1: 'officer', 2: 'officer', 3: 'mount', 4: 'weapon',
+                                    6: 'wallpaper', 7: 'wallpaper', 8: 'wallpaper'}
 
 
 def test_models_are_never_copied_unconverted():
@@ -577,7 +580,7 @@ def test_main_jobs_one_writes_progress_file(tmp_path, monkeypatch):
     assert dlc.main() == 0
     data = __import__('json').loads(progress.read_text(encoding='utf-8'))
     assert data['finished'] is True and data['done'] == data['total'] == 2
-    assert data['summary'] == {'packs': 1, 'files_total': 2, 'files_failed': 1, 'items_kept': 1, 'items_total': 2}
+    assert data['summary'] == {'packs': 1, 'files_total': 2, 'files_failed': 1, 'items_kept': 1, 'items_total': 2, 'dw8e_used': 0}
     # music item 2 is dropped from INFO; unconverted DATA 00002 is not written
     assert dlc.data_numbers((output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC' / 'INFO' / '1.bin').read_bytes()) == {1}
     assert not (output / (dlc.LABEL % 1) / 'USRDIR' / 'DLC' / 'DATA' / '00002.bin').exists()
@@ -895,6 +898,63 @@ def test_title_and_wall_pictures_sizes_and_layout():
     assert raw0[0] == 0 and raw0[2] > 250
 
 
+def test_preview_of_a_wallpaper_is_not_compressed():
+    pytest.importorskip('PIL.Image')
+    src = dlc.write_textures([(0, bytes.fromhex('1008890000102110'), dlc.PIC_EXTRA,
+                               solid_bc3(512, 256, (200, 30, 10, 255)))], 0)
+    out = bytearray(dlc.convert(src, 'wallpaper'))
+    assert len(out) == 2097208 and struct.unpack_from('<I', out, 20)[0] == 11  # as slot 12649 of the PS4 version
+    struct.pack_into('<I', out, 20, 0)
+    (_, header, _, pixels), = dlc.read_textures(bytes(out))
+    assert header.hex() == '100a9a0011112110'
+    rows = untile32(pixels, 1024, 512)
+    blue, green, red, alpha = rows[:4]
+    assert red > 190 and green < 45 and blue < 25 and alpha > 250
+    assert rows[(383 * 1024 + 760) * 4 + 3] > 250  # the picture is 768x384
+    assert rows[(390 * 1024 + 10) * 4:][:4] == rows[(10 * 1024 + 780) * 4:][:4] == bytes(4)
+
+
+def test_titles_in_three_languages_stay_a_list():
+    pytest.importorskip('PIL.Image')
+    titles = [dlc.write_textures([(0, bytes.fromhex('1008690011112110'), dlc.PIC_EXTRA,
+                                   solid_bc3(512, 64, colour))], 0)
+              for colour in ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))]
+    out = dlc.convert(dlc.join(titles))
+    assert len(out) == 393412  # as the titles in the archive of CUSA00365
+    assert dlc.split(out) == [dlc.convert(title) for title in titles]
+
+
+def text_block(*strings):
+    head = b'\0' * len(strings) + b'\xff' * (-len(strings) % 4)
+    offsets, body = [], b''
+    for string in strings:
+        offsets.append(4 * len(strings) + len(body))
+        body += string + b'\0'
+    size = 16 + len(head) + 4 * len(strings) + len(body)
+    return struct.pack('<4sHHHHI', b'XL\x13\0', size, len(strings), 1, 4 * len(strings), 16 + len(head)) \
+        + head + struct.pack('<%dI' % len(strings), *offsets) + body
+
+
+def strings_of(text):
+    size, columns, _, _, head = struct.unpack_from('<HHHHI', text, 4)
+    assert size == len(text)
+    starts = [head + o for o in struct.unpack_from('<%dI' % columns, text, head)]
+    return [text[start:text.index(0, start)] for start in starts]
+
+
+def test_promotional_items_get_latin_names():
+    def item(number, text):
+        return dlc.join([struct.pack('<4I', number, 1, 7, 4), dlc.join([text, b'', b'']), b'settings'])
+    weapon, other = '\u8679\u62cd'.encode('big5'), text_block(b'Storm Runner')
+    info = dlc.join([item(0x1447, text_block(weapon, b'')), item(0x1a3, text_block(weapon)), item(0x5ca, other)])
+    named = dlc.split(dlc.with_latin_names(info))
+    texts = [dlc.split(dlc.split(i)[1]) for i in named]
+    assert [strings_of(t[0]) for t in texts] == [[b'Hong Pai', b''], [b'7UP Costume'], [b'Storm Runner']]
+    assert all(t[1:] == [b'', b''] for t in texts)
+    assert [dlc.split(i)[::2] for i in named] == [dlc.split(i)[::2] for i in dlc.split(info)]
+    assert named[2] == dlc.split(info)[2]
+
+
 def test_unknown_bare_g1t_left_unchanged():
     other = dlc.write_textures([(0, bytes.fromhex('1001040011112110'), dlc.PIC_EXTRA, bytes(1024))], 0)
     assert dlc.convert(other) == other
@@ -1071,6 +1131,21 @@ def test_stage_effect_colours_are_the_ambient_light_of_the_presets():
         assert len(colours) == 144 and struct.unpack_from('<4f', colours) == pytest.approx((.025, .025, .025, 1))
 
 
+def test_main_takes_the_language_of_the_game(tmp_path, monkeypatch):
+    src = tmp_path / 'RES'
+    src.mkdir()
+    for language in 'TE':
+        (src / ('316868%s.bin' % language)).write_bytes(dlc.join([make_info_item(0x185a, [(1, 1)])]))
+        (src / ('D00001%s.bin' % language)).write_bytes(language.encode() * 16)
+    for game, expected in (('E', b'E'), ('T', b'T')):
+        out = tmp_path / game
+        monkeypatch.setattr(dlc, 'find_ps4_gamedata', lambda folder: folder)
+        monkeypatch.setattr(dlc, 'game_language', lambda folder, game=game: game)
+        monkeypatch.setattr('sys.argv', ['steam_dlc.py', str(src), str(out), '--jobs', '1'])
+        assert dlc.main() == 0
+        assert (out / 'DW8XLDLC00316868' / 'USRDIR' / 'DLC' / 'DATA' / '00001.bin').read_bytes() == expected * 16
+
+
 def test_main_writes_stage_probe_data_and_info(tmp_path, monkeypatch):
     src = tmp_path / 'RES'
     out = tmp_path / 'out'
@@ -1193,3 +1268,187 @@ def test_a2g_motion_trimmed_padding_and_unknown_container_guard():
     unknown = b'XXXX' + bytes(12) + b'_A2G0300' + bytes(32)
     with pytest.raises(dlc.Unsupported, match='unconverted _A2G motion'):
         dlc.convert(unknown)
+
+
+def test_conversion_meta_and_status(tmp_path, monkeypatch):
+    import json
+    # Regular PS4 DLC folder is not flagged as Steam DLC.
+    ps4_dir = tmp_path / 'ps4'
+    (ps4_dir / 'UP0000-CUSA00159').mkdir(parents=True)
+    assert dlc.conversion_status(ps4_dir) == 'not_steam'
+
+    # Legacy Steam DLC output without stamp is reported outdated.
+    steam_out = tmp_path / 'steam-dlc'
+    (steam_out / 'DW8XLDLC00316866').mkdir(parents=True)
+    assert dlc.conversion_status(steam_out) == 'outdated'
+
+    # Current stamp with no gamedata stays 'current' if no PS4 gamedata is configured.
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', '', summary={'packs': 1})
+    meta = dlc.read_conversion_meta(steam_out)
+    assert meta['converter_version'] == dlc.CONVERTER_VERSION
+    assert meta['converter_fingerprint'] == dlc.converter_fingerprint()
+    assert meta['has_gamedata'] is False
+    monkeypatch.setattr(dlc, 'find_ps4_gamedata', lambda g: Path(g) if g else None)
+    assert dlc.conversion_status(steam_out, None) == 'current'
+    assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'missing_gamedata'
+
+    # Current stamp with gamedata is 'current'.
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', tmp_path / 'GameData')
+    assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'current'
+
+    # Stale fingerprint is 'outdated'.
+    stale_path = steam_out / dlc.STAMP_NAME
+    stale = json.loads(stale_path.read_text(encoding='utf-8'))
+    stale['converter_fingerprint'] = 'v1-000000000000'
+    stale_path.write_text(json.dumps(stale), encoding='utf-8')
+    assert dlc.conversion_status(steam_out, tmp_path / 'GameData') == 'outdated'
+
+
+def test_rasterize_owner_maps_prevents_metal_bleed_into_skin():
+    # Submesh 0 (skin): one large sparse-vertex triangle covering [0.05..0.55, 0.05..0.55].
+    # Submesh 1 (metal): dense vertices strictly along a narrow strip at u=[0.57..0.60].
+    verts = [
+        (0.05, 0.05), (0.55, 0.05), (0.05, 0.55),  # skin (3 vertices)
+        (0.57, 0.05), (0.60, 0.05), (0.57, 0.55), (0.60, 0.55),  # metal strip
+        (0.575, 0.25), (0.595, 0.25), (0.575, 0.30), (0.595, 0.30),
+    ]
+    vb_data = struct.pack('<4I', 0, 8, len(verts), 0) + b''.join(struct.pack('<2f', u, v) for u, v in verts)
+    ib0 = (0, 1, 2)
+    ib1 = (3, 4, 5, 6)
+    ib_data = (struct.pack('<3I', len(ib0), 16, 0) + struct.pack('<3H', *ib0) + b'\x00\x00' +
+               struct.pack('<3I', len(ib1), 16, 0) + struct.pack('<4H', *ib1))
+    layout = (struct.pack('<I1I', 1, 0) + struct.pack('<I', 1) +
+              struct.pack('<4H', 0, 0, dlc.FLOAT2, dlc.UV))
+    part = {
+        0x10004: [0x10004, 1, vb_data],
+        0x10005: [0x10005, 1, layout],
+        0x10007: [0x10007, 2, ib_data],
+    }
+    submeshes = [
+        [53, 0, 0, 0, 3, 0, 0, 0, 1, 3, 0, 3, 0, 3],
+        [53, 0, 0, 1, 3, 0, 0, 1, 1, 4, 3, 8, 0, 4],
+    ]
+    used = [(0, 1, None), (0, 1, None)]
+    uses = {0: ('PBB-ANSss', 'skin', 'STD-N'), 1: ('PBB-AN', 'metal', 'STD-EfN')}
+    normals = {0: 1}
+    maps = dlc.rasterize_owner_maps(part, submeshes, used, uses, normals, [(0, 1)])
+    cells = maps[(0, 1)]
+    # Point strictly inside the sparse skin triangle (u=0.25, v=0.20) must be skin, never metal!
+    sx, sy = int(0.25 * dlc.GRID), int(0.20 * dlc.GRID)
+    assert cells[sy * dlc.GRID + sx][0] == 'skin'
+    # Point inside the metal strip (u=0.585, v=0.25) must be metal.
+    mx, my = int(0.585 * dlc.GRID), int(0.25 * dlc.GRID)
+    assert cells[my * dlc.GRID + mx][0] == 'metal'
+
+
+def _ps4_dummy_g1t(kind='officer', platform=11):
+    textures = []
+    for w_exp, h_exp, mips in dlc.SLOTS[kind]:
+        hdr = bytes(((mips << 4) | 0, 8, (h_exp << 4) | w_exp, 0x10)) + bytes.fromhex('00102110')
+        textures.append((0, hdr, b'', bytes(16)))
+    return dlc.write_textures(textures, platform=platform)
+
+
+def _ps4_dummy_m1g(shader=b'PBB-AN', platform=b'PS4\x00', tex_idx=0):
+    vertices = b''.join(struct.pack('<8f', v, 0, 0, 0, 0, 1, 0.5, 0.5) for v in range(3))
+    group = [struct.pack('<9I', 0, 0, 0, 1, 0, 0, 1, 0xffffffff, 0) + shader.ljust(16, b'\0') +
+             struct.pack('<4I', 0, 0xffffffff, 1, 0)]
+    parts = [
+        section(0x10002, 1, struct.pack('<4I6H', 0, 1, 1, 0, tex_idx, 0, 1, 4, 4, 4)),
+        section(0x10004, 1, struct.pack('<4I', 0, 32, 3, 0) + vertices),
+        section(0x10005, 1, struct.pack('<III12H', 1, 0, 3, 0, 0, 2, 0, 0, 12, 2, 3, 0, 24, 1, 5)),
+        section(0x10008, 1, struct.pack('<14I', 53, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 3, 0, 3)),
+        section(0x10009, 1, b''.join(group))]
+    body = platform + bytes(28) + struct.pack('<I', len(parts)) + b''.join(parts)
+    geometry = b'GM1G4400' + struct.pack('<I', 12 + len(body)) + body
+    return b'_M1G6300' + struct.pack('<4I', 24 + len(geometry), 24, 0, 1) + geometry
+
+
+def test_dw8e_mapping_and_koei_unpack():
+    assert dlc.dw8e_number_for(250, 'officer') == 35578
+    assert dlc.dw8e_number_for(767, 'officer') == 36612
+    assert dlc.dw8e_number_for(12546, 'officer') == 39872
+    assert dlc.dw8e_number_for(13666, 'officer') == 42112
+    assert dlc.dw8e_number_for(3950, 'mount') == 17990
+    assert dlc.dw8e_number_for(3957, 'mount') == 17992
+    assert dlc.dw8e_number_for(1910, 'weapon') is None
+    assert dlc.dw8e_number_for(12546, None) is None
+
+    import mod_tool
+    raw = dlc.join([_ps4_dummy_m1g(), _ps4_dummy_g1t('officer')], align=16)
+    assert dlc.unpack_koei(raw) == raw
+    for chunk in (0x10000, 0x40000):
+        packed = mod_tool.pack_koei_bytes(raw, chunk_size=chunk)
+        assert dlc.unpack_koei(packed) == raw
+
+
+def test_dw8e_index_validation_and_fallback(tmp_path):
+    import zipfile
+    import mod_tool
+
+    valid_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('officer')], align=16)
+    bad_shader_raw = dlc.join([_ps4_dummy_m1g(b'STD'), _ps4_dummy_g1t('officer')], align=16)
+    bad_plat_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN', b'DX9\x00'), _ps4_dummy_g1t('officer')], align=16)
+    bad_g1t_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('officer', platform=0)], align=16)
+    bad_slot_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('mount')], align=16)
+
+    for bad in (bad_shader_raw, bad_plat_raw, bad_g1t_raw, bad_slot_raw):
+        with pytest.raises(dlc.Unsupported):
+            dlc.validate_ps4_model(bad, kind='officer')
+    assert dlc.validate_ps4_model(bad_shader_raw, kind='officer', allow_any_shader=True) == bad_shader_raw
+
+    # Index loose .bin, .zip, and .g1m+.g1t folder with correct priority.
+    root = tmp_path / 'dw8e'
+    bin_dir = root / 'costumes'
+    pair_dir = root / 'pairs' / 'e36612'
+    bin_dir.mkdir(parents=True)
+    pair_dir.mkdir(parents=True)
+    (bin_dir / 'e39872.bin').write_bytes(mod_tool.pack_koei_bytes(valid_raw))
+    zip_path = root / 'costumes.zip'
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+        zf.writestr('e36666.bin', mod_tool.pack_koei_bytes(bad_shader_raw))
+        zf.writestr('e39872.bin', b'lower-priority')
+        zf.writestr('e39860.bin', mod_tool.pack_koei_bytes(valid_raw))
+    (pair_dir / 'n1.g1m').write_bytes(_ps4_dummy_m1g(b'PBB-ANSss'))
+    (pair_dir / 'n1.g1t').write_bytes(_ps4_dummy_g1t('officer'))
+
+    idx = dlc.index_dw8e_source(root)
+    assert idx[39872][0] == 'file'
+    assert idx[36666][0] == 'zip'
+    assert idx[39860][0] == 'zip'
+    assert idx[36612][0] == 'pair'
+    assert dlc.summarize_dw8e_source(root) == {'total': 4, 'costumes': 4, 'mounts': 0}
+
+    # _convert_job uses DW8E native PS4 bytes directly for valid models...
+    steam_src = tmp_path / 'D12546T.bin'
+    colour = (2, bytes.fromhex('1008220000102110'), bytes.fromhex('0c0000000000000001000000'),
+              (alpha_block(255, 127, INDICES) + bytes(8)))
+    steam_bytes = dlc.join([eye_model(), dlc.write_textures([colour, dlc.plain_texture(0x1234)])])
+    steam_src.write_bytes(steam_bytes)
+    out_ok = tmp_path / 'out_ok.bin'
+    _s, err, used = dlc._convert_job((str(steam_src), str(out_ok), 'officer', None, True, idx[39872]))
+    assert err is None and used is True and out_ok.read_bytes() == valid_raw
+
+    # ...and falls back seamlessly to Steam conversion when DW8E validation rejects a model (e.g. STD shader).
+    out_fb = tmp_path / 'out_fb.bin'
+    _s, err, used = dlc._convert_job((str(steam_src), str(out_fb), 'officer', None, True, idx[36666]))
+    assert err is None and used is False and b'PBB-AN\0' in out_fb.read_bytes()
+
+    # mod_tool import-dw8e handles .zip --entry and --pack-koei.
+    imported = tmp_path / 'exclusive.bin'
+    assert mod_tool.main(['import-dw8e', str(zip_path), '--entry', 'e39860.bin', '-o', str(imported)]) == 0
+    assert imported.read_bytes() == valid_raw
+    packed_out = tmp_path / 'exclusive_packed.bin'
+    assert mod_tool.main(['import-dw8e', str(bin_dir / 'e39872.bin'), '--pack-koei', '-o', str(packed_out)]) == 0
+    assert dlc.unpack_koei(packed_out.read_bytes()) == valid_raw
+
+    # conversion_status flags 'missing_dw8e' when a valid DW8E source is configured but not used yet.
+    steam_out = tmp_path / 'steam-dlc'
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', tmp_path / 'GameData', dw8e=None)
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=root) == 'missing_dw8e'
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=None) == 'current'
+    empty_dir = tmp_path / 'empty-dw8e'
+    empty_dir.mkdir()
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=empty_dir) == 'current'
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', tmp_path / 'GameData', dw8e=root)
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=root) == 'current'

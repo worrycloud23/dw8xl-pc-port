@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Patch>
+    <TitleID>
+        <ID>CUSA00159</ID>
+    </TitleID>
+    <!-- Soldier crowd density (configurable mod). The engine's active actor table (D-table) holds
+         200 entries (0xc8), so soldier_budget stays <= 200. Distance tier thresholds (0x9fe8..0x9fea,
+         in units of 512) decide full/mid/cull priority buckets, and FUN_004c0de0 applies unconditional
+         2/3 and 3/5 squad thinning branches unless no_thinning=1 skips them (the proportional 200-cap
+         scaler remains active so nothing can overflow). -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Soldier Crowd" Params="tier_close tier_mid tier_far soldier_budget no_thinning" Note="Adjusts on-screen soldier density thresholds, actor budget (max 200), and squad thinning." Author="DW8XL Port" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
+        <PatchList>
+            <Line Type="bytes" Address="0x004c1ded" Value="{param:tier_close:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 48 81 c3" At="13"/>
+            <Line Type="bytes" Address="0x004c1df4" Value="{param:tier_mid:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 48 81 c3" At="20"/>
+            <Line Type="bytes" Address="0x004c1dfb" Value="{param:tier_far:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 48 81 c3" At="27"/>
+            <Line Type="bytes" Address="0x004c1ee6" Value="{param:tier_close:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 5b" At="13"/>
+            <Line Type="bytes" Address="0x004c1eed" Value="{param:tier_mid:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 5b" At="20"/>
+            <Line Type="bytes" Address="0x004c1ef4" Value="{param:tier_far:u8}" Pattern="81 78 24 bf 01 00 00 c6 83 e8 9f 00 00 04 c6 83 e9 9f 00 00 13 c6 83 ea 9f 00 00 16 c6 83 eb 9f 00 00 80 c7 83 ec 9f 00 00 c8 00 00 00 5b" At="27"/>
+            <Line Type="bytes" Address="0x004c3dab" Value="{param:soldier_budget:u32}" Pattern="0f 45 c8 b8 c8 00 00 00 31 d2 f7 f1 41 89 c6" At="4"/>
+            <Line Type="bytes" Address="0x004c3961" Value="9090" Pattern="f6 c3 08 75 3c 40 8a ac 07 a0 00 00 00" At="3" If="no_thinning"/>
+            <Line Type="bytes" Address="0x004c3972" Value="9090" Pattern="f6 c7 02 75 46 c4 e1 fa 2c d8" At="3" If="no_thinning"/>
+        </PatchList>
+    </Metadata>
+    <!-- Soldier spawn rate (configurable mod). FUN_004bf710 stops spawning actors after 30 (0x1e)
+         per frame; raising this signed imm8 cap (10..127) reduces pop-in when entering crowded bases. -->
+    <Metadata Title="Dynasty Warriors 8: Xtreme Legends" Name="Soldier Spawn Rate" Params="spawn_per_frame" Note="Adjusts max soldier actors spawned per frame (vanilla 30, safe range 10-127)." Author="DW8XL Port" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
+        <PatchList>
+            <Line Type="bytes" Address="0x004c2933" Value="{param:spawn_per_frame:u8}" Pattern="41 83 fe 1e 0f 87 ?? ?? ?? ?? 48 83 45 a8 08" At="3"/>
+        </PatchList>
+    </Metadata>
+</Patch>

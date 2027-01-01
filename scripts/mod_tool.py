@@ -232,6 +232,75 @@ def cmd_convert_steam(args):
     return 0
 
 
+def _resolve_dw8e_locator(src, entry=None):
+    src = Path(src)
+    if entry is not None:
+        text = str(entry).strip()
+        match = re.match(r'^e?(\d+)(?:\.bin)?$', text, re.IGNORECASE)
+        if match:
+            target_id = int(match.group(1))
+            index = dlc.index_dw8e_source(src)
+            if target_id in index:
+                return index[target_id]
+        if src.is_file() and src.suffix.lower() == '.zip':
+            with zipfile.ZipFile(src) as zf:
+                names = zf.namelist()
+            norm = text.replace('\\', '/').lower()
+            hit = next((n for n in names if n.replace('\\', '/').lower() == norm
+                        or n.replace('\\', '/').rsplit('/', 1)[-1].lower() == norm), None)
+            if hit:
+                return ('zip', str(src), hit)
+            raise ValueError(f'Entry {entry!r} not found in {src}')
+        raise ValueError(f'DW8E entry {entry!r} not found in {src}')
+    if src.is_file():
+        if src.suffix.lower() == '.zip':
+            index = dlc.index_dw8e_source(src)
+            if len(index) == 1:
+                return next(iter(index.values()))
+            raise ValueError(f'{src} is a .zip with {len(index)} entries; specify --entry (e.g. --entry e39860.bin)')
+        return ('file', str(src))
+    if src.is_dir():
+        sub_files = [p for p in src.iterdir() if p.is_file()]
+        g1ms = [p for p in sub_files if p.suffix.lower() == '.g1m']
+        g1ts = [p for p in sub_files if p.suffix.lower() == '.g1t']
+        if len(g1ms) == 1 and len(g1ts) == 1:
+            return ('pair', str(g1ms[0]), str(g1ts[0]))
+        index = dlc.index_dw8e_source(src)
+        if len(index) == 1:
+            return next(iter(index.values()))
+        raise ValueError(f'{src} contains {len(index)} DW8E models; specify --entry (e.g. --entry e39860.bin)')
+    raise FileNotFoundError(f'DW8E input not found: {src}')
+
+
+def cmd_import_dw8e(args):
+    locator = _resolve_dw8e_locator(args.input, args.entry)
+    kind = None if args.kind == 'none' else args.kind
+    data = dlc.load_dw8e_model(locator, kind=kind, allow_any_shader=args.allow_any_shader)
+    out_data = pack_koei_bytes(data) if args.pack_koei else data
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(out_data)
+    info = describe_blob(data)
+    tex_summary = ''
+    shaders = []
+    for p in info.get('container_parts', ()):
+        if 'g1t' in p and p['g1t']:
+            g = p['g1t']
+            tex_summary = ', '.join(f'{t["width"]}x{t["height"]}' for t in g['textures'])
+        if 'm1g' in p and p['m1g']:
+            for gm in p['m1g'].get('geometry', ()):
+                shaders.extend(gm.get('shaders', ()))
+    shaders = list(dict.fromkeys(shaders))
+    packed_note = ', Koei-packed' if args.pack_koei else ''
+    print(f'Imported DW8E native PS4 model ({len(data)} bytes -> {len(out_data)} bytes{packed_note}, '
+          f'kind={kind}) -> {out}')
+    if tex_summary:
+        print(f'  Textures: {tex_summary}')
+    if shaders:
+        print(f'  Shaders: {", ".join(shaders)}')
+    return 0
+
+
 def cmd_init(args):
     target = Path(args.mod_dir)
     if target.exists() and any(target.iterdir()):
@@ -600,6 +669,15 @@ def build_parser():
     p.add_argument('--kind', choices=('none', 'officer', 'mount', 'weapon'), default='none')
     p.add_argument('--gamedata', help='PS4 GameData folder (for stage shaders/effects)')
     p.set_defaults(func=cmd_convert_steam)
+
+    p = sub.add_parser('import-dw8e', help='Import a native PS4 DW8E model (e*.bin, .zip, or .g1m+.g1t folder)')
+    p.add_argument('input', help='DW8E e*.bin, .g1m+.g1t directory, extraction root, or .zip archive')
+    p.add_argument('-o', '--output', required=True)
+    p.add_argument('--entry', help='Entry name or numeric ID inside a .zip or folder (e.g. e39860.bin or 39860)')
+    p.add_argument('--kind', choices=('officer', 'mount', 'none'), default='officer')
+    p.add_argument('--pack-koei', action='store_true', help='Compress output into Koei chunked-zlib format')
+    p.add_argument('--allow-any-shader', action='store_true', help='Skip DW8XL PS4 shader whitelist check')
+    p.set_defaults(func=cmd_import_dw8e)
 
     p = sub.add_parser('init', help='Scaffold a new DW8XL mod folder')
     p.add_argument('mod_dir')

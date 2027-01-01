@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 import runtime_install  # noqa: E402
+import toolchain  # noqa: E402
 
 CLANG = Path(os.environ.get('MSYS2_ROOT', r'C:\msys64')) / 'clang64' / 'bin'
 DOCS = {'LICENSE': 'LICENSE.txt', 'NOTICE.md': 'NOTICE.md', 'THIRD_PARTY_NOTICES.md': 'THIRD_PARTY_NOTICES.md',
@@ -98,8 +99,9 @@ def main():
     version = subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=ROOT,
                              capture_output=True, text=True).stdout.strip()
     (runtime / 'VERSION').write_text((version or 'unknown') + '\n', encoding='utf-8')
-    for folder in ('scripts', 'patches', 'launcher'):
-        shutil.copytree(ROOT / folder, runtime / folder, ignore=ignore)
+    for folder in ('scripts', 'patches', 'launcher', 'mods'):
+        if (ROOT / folder).is_dir():
+            shutil.copytree(ROOT / folder, runtime / folder, ignore=ignore)
     if not args.no_runtime:
         exe = ROOT / 'out' / 'dw8xl-runtime.exe'
         if not exe.is_file():
@@ -122,6 +124,9 @@ def main():
     for name, target in DOCS.items():
         shutil.copy2(ROOT / name, out / target)
     source_archive(out / 'Source' / 'dw8xl-source.zip')
+    if not args.no_runtime:
+        toolchain.write_runtime_source_hash(
+            runtime, toolchain.source_zip_hash(out / 'Source' / 'dw8xl-source.zip'))
     (out / 'UserData').mkdir(exist_ok=True)
     for old in ('DW8XL Launcher.bat',):           # the earlier Python-based starter
         (out / old).unlink(missing_ok=True)

@@ -53,9 +53,23 @@ my-mod/
   "url": "https://example.com",
   "requires": [],
   "after": [],
-  "before": []
+  "before": [],
+  "settings": [
+    {
+      "key": "soldier_budget",
+      "label": "同屏活跃上限（人）",
+      "label_en": "Active soldier budget",
+      "type": "int",
+      "min": 60,
+      "max": 200,
+      "step": 10,
+      "default": 200
+    }
+  ]
 }
 ```
+
+> 可选的 `settings` 数组（支持 `int`、`float`、`bool`、`choice`）会在启动器「模组」页选中该模组后通过 **「模组设置…」** 按钮弹出图形化配置窗；保存后的值存储在 `UserData\mods.json` 的 `settings` 字段，并在启动时自动传给该模组 `patches/*.xml` 中声明的同名 `{param:KEY:...}` 参数（参见随附的 `soldier-crowd-spawn` 示例模组）。
 
 ### 覆盖优先级
 

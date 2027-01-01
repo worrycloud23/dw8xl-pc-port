@@ -76,16 +76,29 @@ def parse_ninja_progress(line):
     return min(done, total), total
 
 
+_SOURCE_HASH_CACHE = {}
+
+
 def source_zip_hash(archive):
-    """Returns the SHA-256 hex digest of `archive`, or '' if it does not exist."""
+    """Returns the SHA-256 hex digest of `archive` (cached by path, mtime and size), or '' if missing."""
     path = Path(archive)
+    try:
+        st = path.stat()
+    except OSError:
+        return ''
     if not path.is_file():
         return ''
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _SOURCE_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
         while chunk := handle.read(1 << 20):
             digest.update(chunk)
-    return digest.hexdigest()
+    result = digest.hexdigest()
+    _SOURCE_HASH_CACHE[key] = result
+    return result
 
 
 def runtime_source_hash(runtime_dir):

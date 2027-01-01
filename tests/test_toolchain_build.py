@@ -77,6 +77,8 @@ def test_source_hash_and_cache_helpers(tmp_path):
     _make_zip(archive, {'CMakeLists.txt': b'cmake\n'})
     digest = toolchain.source_zip_hash(archive)
     assert len(digest) == 64
+    with patch('builtins.open', side_effect=AssertionError('cache miss on unchanged zip')):
+        assert toolchain.source_zip_hash(archive) == digest
 
     toolchain.write_runtime_source_hash(runtime_dir, digest)
     assert toolchain.runtime_source_hash(runtime_dir) == digest

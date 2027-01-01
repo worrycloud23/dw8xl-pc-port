@@ -23,6 +23,18 @@ int main() {
     assert(P::CpuPercent(5000, 100, 4) == 100.0f);
     assert(P::CpuPercent(10, 0, 4) < 0.0f && P::CpuPercent(10, 100, 0) < 0.0f);
 
+    P::EngineUse use{2612};
+    assert(use.Percent() < 0.0f);
+    use.Add(L"pid_26120_luid_0x00000000_0x000159BD_phys_0_eng_0_engtype_3D", 90.0);
+    assert(use.Percent() < 0.0f); // another process
+    use.Add(L"pid_2612_luid_0x00000000_0x000159BD_phys_0_eng_0_engtype_3D", 0.0);
+    assert(use.Percent() == 0.0f);
+    use.Add(L"pid_2612_luid_0x00000000_0x000159BD_phys_0_eng_9_engtype_Graphics_1", 48.5);
+    use.Add(L"pid_2612_luid_0x00000000_0x000159BD_phys_0_eng_5_engtype_Copy", 3.0);
+    assert(use.Percent() == 48.5f); // the busiest engine, not the sum
+    use.Add(L"pid_2612_luid_0x00000000_0x000159BD_phys_0_eng_9_engtype_Graphics_1", 70.0);
+    assert(use.Percent() == 100.0f);
+
     P::Sample s;
     s.fps = 238.4f;
     s.frame_ms = 4.19f;

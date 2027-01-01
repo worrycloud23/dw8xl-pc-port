@@ -7,9 +7,16 @@
 #include "common/types.h"
 
 #include <cstddef>
+#include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace Serialization {
+
+struct CorruptedArchive : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 template <typename T>
 concept Container = requires(T t) {
@@ -41,9 +48,14 @@ struct Archive {
         return container.data() + offset;
     }
 
+    [[nodiscard]] size_t RemainingBytes() const {
+        return offset <= container.size() ? container.size() - offset : 0;
+    }
+
     void Advance(size_t size) {
-        ASSERT_MSG(offset + size <= container.size(),
-                   "Invalid or corrupted deserialization container/shader cache");
+        if (size > RemainingBytes()) {
+            throw CorruptedArchive("Invalid or corrupted deserialization container/shader cache");
+        }
         offset += size;
     }
 
@@ -105,8 +117,9 @@ struct Writer {
 struct Reader {
     template <typename T>
     void Read(T* ptr, size_t size) {
-        ASSERT_MSG(ar.offset + size <= ar.container.size(),
-                   "Invalid or corrupted deserialization container/shader cache");
+        if (size > ar.RemainingBytes()) {
+            throw CorruptedArchive("Invalid or corrupted deserialization container/shader cache");
+        }
         std::memcpy(reinterpret_cast<void*>(ptr), ar.CurrPtr(), size);
         ar.Advance(size);
     }
@@ -121,7 +134,10 @@ struct Reader {
     void Read(auto& v) {
         size_t num_elements{};
         Read(num_elements);
-        for (int i = 0; i < num_elements; ++i) {
+        if (num_elements > ar.RemainingBytes()) {
+            throw CorruptedArchive("Corrupted container element count");
+        }
+        for (size_t i = 0; i < num_elements; ++i) {
             v.emplace_back();
             Read(v.back());
         }
@@ -130,6 +146,9 @@ struct Reader {
     void Read(std::string& s) {
         size_t length{};
         Read(length);
+        if (length > ar.RemainingBytes()) {
+            throw CorruptedArchive("Corrupted string length");
+        }
         s.resize(length);
         Read(s.data(), length);
     }

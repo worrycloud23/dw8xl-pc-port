@@ -429,10 +429,13 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
-    const u32 phases = scaled_session ? Motion::JitterPhases(render_width, target_width)
-        : d3_jitter_sizes[0] ? Motion::JitterPhases(d3_jitter_sizes[0], d3_jitter_sizes[1])
-        : Motion::JitterPhases(scene_targets.Size().width,
-                               scene_targets.PostGeometry().raster.width);
+    const u32 jitter_render_w = scaled_session ? render_width
+        : d3_jitter_sizes[0] ? d3_jitter_sizes[0]
+        : scene_targets.Size().width;
+    const u32 jitter_output_w = scaled_session ? target_width
+        : d3_jitter_sizes[0] ? d3_jitter_sizes[1]
+        : scene_targets.PostGeometry().raster.width;
+    const u32 phases = Motion::JitterPhases(jitter_render_w, jitter_output_w);
     // sanctuary (GitHub #21): the jitter spans half a pixel, not a full one. Far ground shadows
     // come from a coarse shadow cascade whose acne pattern changes with the sub-pixel position;
     // at full amplitude it toggled between lit and black every frame and the upscaler showed it
@@ -456,9 +459,21 @@ bool TemporalUpscaler::OnFrameStart() {
         }
         return 0.0f;
     }();
+    // sanctuary (GitHub #60): keep world/output-space jitter amplitude constant across upscaler
+    // quality presets (Quality/Balanced/Performance). At equal render-pixel jitter, lower render
+    // resolutions shift the shadow cascade 1.5x-2.0x farther in world space, crossing the #21
+    // acne-toggle threshold on distant ground shadows that stayed steady at Native.
+    float preset_jitter_factor = 1.0f;
+    if (jitter_render_w > 0 && jitter_output_w > jitter_render_w) {
+        preset_jitter_factor =
+            std::clamp(float(jitter_render_w) / float(jitter_output_w), 0.35f, 1.0f);
+    }
     const float jitter_scale =
-        env_scale > 0.0f ? env_scale
-                         : float(SanctuarySettings::Get().jitter_amount.load(std::memory_order_relaxed)) / 100.0f;
+        env_scale > 0.0f
+            ? env_scale
+            : (float(SanctuarySettings::Get().jitter_amount.load(std::memory_order_relaxed)) /
+               100.0f) *
+                  preset_jitter_factor;
     const u32 used_phases = phase_cap ? std::min(phases, phase_cap) : phases;
     jitter_index = jitter_index % used_phases + 1;
     jitter = {(Halton(jitter_index, 2) - 0.5f) * jitter_scale,
