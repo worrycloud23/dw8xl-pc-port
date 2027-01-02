@@ -195,18 +195,18 @@ if [[ ${1:-} == --test ]]; then
     out/pad-coop-test
     "$CC" -std=c11 -O2 -g -UNDEBUG -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad_map.c "${libraries[@]}" -lm -o out/pad-map-test
     out/pad-map-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${miniz_inc[@]}" -I. -Isrc tests/test_runtime.c "${runtime[@]}" "${ngs2[@]}" out/libatrac9.a "${miniz_lib[@]}" -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o out/runtime-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" "${miniz_inc[@]}" -I. -Isrc tests/test_runtime.c "${runtime[@]}" "${ngs2[@]}" out/libatrac9.a "${miniz_lib[@]}" -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o out/runtime-test
     out/runtime-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c -o out/file-mods-test
     out/file-mods-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_app0_layers.c -o out/app0-layers-test
     out/app0-layers-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${miniz_inc[@]}" -I. -Isrc tests/test_sema.c "${runtime[@]}" "${ngs2[@]}" out/libatrac9.a "${miniz_lib[@]}" -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o out/sema-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" "${miniz_inc[@]}" -I. -Isrc tests/test_sema.c "${runtime[@]}" "${ngs2[@]}" out/libatrac9.a "${miniz_lib[@]}" -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o out/sema-test
     out/sema-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/content-test
     out/content-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_addons.c src/runtime_content.c -o out/addons-test
-    out/addons-test
+    rm -rf out/addons-work && out/addons-test out/addons-work
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_mp3.c src/runtime_mp3.c out/libatrac9.a -lm "${libraries[@]}" -o out/mp3-test
     out/mp3-test tests/data/sine.mp3
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_videodec.c "${libraries[@]}" -o out/videodec-test

@@ -43,6 +43,8 @@ int main() {
     Image flat{};
     flat.type = static_cast<u64>(ImageType::Color2D);
     flat.last_level = 3;
+    flat.width = 1919; // NumLevels() stops at the full mip chain of the extent
+    flat.height = 1079;
     ColorBuffer color{};
     color.attrib.num_fragments_log2 = 1;
     color.info.format = static_cast<u32>(DataFormat::Format8_8_8_8);

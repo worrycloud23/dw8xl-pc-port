@@ -1037,9 +1037,11 @@ int runtime_pad_describe(void) {
     return g!=NULL;
 }
 
-/* GitHub #56: on Windows USB, a DualShock 4 routes ch 0-1 to the 3.5mm headphone jack by default
- * and mutes the built-in speaker unless USB Output Report 0x05 updates the volume registers:
- * report[1] = 0x10 (L) | 0x20 (R) | 0x80 (speaker), report[19..20] = L/R, report[22] = speaker.
+/* GitHub #56: on Windows USB, a DualShock 4 (second model; the first has no USB audio) plays its
+ * audio device on the 3.5mm headphone jack. Feature report 0xE0 selects the output: E0 00 03 is the
+ * right channel on the built-in speaker, E0 00 00 the jack. Output report 0x05 only holds volumes
+ * (report[1] bit 0x80: report[22] is the speaker's); the jack's stay as they are, so a controller
+ * that refuses the feature report still plays there.
  * Returns 1 if sent, 0 if not connected over USB (e.g. Bluetooth), -1 on HID error. */
 static int ds4_send_speaker_usb(SDL_Gamepad *g, int enable) {
     const unsigned short vid = SDL_GetGamepadVendor(g);
@@ -1081,21 +1083,18 @@ static int ds4_send_speaker_usb(SDL_Gamepad *g, int enable) {
     SDL_hid_device *dev = SDL_hid_open_path(match);
     SDL_hid_free_enumeration(devs);
     if (!dev) return -1;
-    uint8_t report[32] = {0};
-    report[0] = 0x05;               /* USB output report ID */
-    report[1] = 0x10 | 0x20 | 0x80; /* update headphone L/R + speaker volume only (keep rumble/LED) */
-    if (enable) {
-        report[19] = 0x00; /* ucVolumeLeft (3.5mm jack muted) */
-        report[20] = 0x00; /* ucVolumeRight (3.5mm jack muted) */
-        report[22] = 0x4F; /* ucVolumeSpeaker (built-in mono speaker max; PCM gain already applied) */
-    } else {
-        report[19] = 0x4F; /* restore 3.5mm jack left */
-        report[20] = 0x4F; /* restore 3.5mm jack right */
-        report[22] = 0x00; /* mute built-in speaker */
+    const uint8_t route[3] = {0xE0, 0x00, enable ? 0x03 : 0x00};
+    int ok = SDL_hid_send_feature_report(dev, route, sizeof(route)) >= 0;
+    if (ok && enable) {
+        uint8_t report[32] = {0};
+        report[0] = 0x05;  /* USB output report ID */
+        report[1] = 0x80;  /* update the speaker volume only (keep rumble/LED) */
+        report[22] = 0x4F; /* ucVolumeSpeaker: max (PCM gain already applied) */
+        report[23] = 0x85; /* sent with the speaker volume by other DualShock 4 software */
+        ok = SDL_hid_write(dev, report, sizeof(report)) == (int)sizeof(report);
     }
-    int wrote = SDL_hid_write(dev, report, sizeof(report));
     SDL_hid_close(dev);
-    return wrote == (int)sizeof(report) ? 1 : -1;
+    return ok ? 1 : -1;
 }
 
 /* GitHub #56: on Windows USB, DualSense and DualShock 4 route ch 0-1 to the 3.5mm headphone jack

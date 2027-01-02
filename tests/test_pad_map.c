@@ -165,7 +165,10 @@ int main(void) {
     assert(!wheel_held(1,t1));
     /* Notches beyond the limit are dropped, and the menu drops the rest. */
     SDL_Event spin={0};
-    spin.type=SDL_EVENT_MOUSE_WHEEL; spin.wheel.integer_y=-10;
+    spin.type=SDL_EVENT_MOUSE_WHEEL; spin.wheel.y=-10.0f;
+#if SDL_VERSION_ATLEAST(3, 2, 12)
+    spin.wheel.integer_y=-10; /* older SDL has no such field (runtime_pad.c reads y there) */
+#endif
     mouse_watch(NULL,&spin);
     assert(SDL_GetAtomicInt(&wheel_ticks[1])==WHEEL_MAX_PENDING);
     drop_wheel();
