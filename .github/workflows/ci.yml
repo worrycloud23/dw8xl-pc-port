@@ -72,6 +72,7 @@ jobs:
         run: bash build.sh
       - name: Verify binary and run headless C tests
         env:
+          PKG_CONFIG_PATH: ${{ env.SDL3_PREFIX }}/lib/pkgconfig
           LD_LIBRARY_PATH: ${{ env.SDL3_PREFIX }}/lib
         run: |
           out/dw8xl-runtime --cpu-features || test $? -eq 20

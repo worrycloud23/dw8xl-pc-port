@@ -9,6 +9,15 @@ uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     for (size_t i=0;i<n;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;
     return 0;
 }
+void runtime_voice_paths(unsigned pack,const char *index,const char *bin) { (void)pack; (void)index; (void)bin; }
+int runtime_voice_kind(const char *guest) { (void)guest; return VOICE_NONE; }
+uint64_t runtime_voice_size(int kind) { (void)kind; return 0; }
+int64_t runtime_voice_pread(int kind,int fd,void *buffer,uint64_t size,uint64_t offset) {
+    (void)kind; (void)fd; (void)buffer; (void)size; (void)offset; return -1;
+}
+int runtime_voice_movie(const char *rest,char *out,size_t size) { (void)rest; (void)out; (void)size; return 0; }
+void runtime_model_init(int file,int index,int bin) { (void)file; (void)index; (void)bin; }
+void runtime_model_read(int file,void *buffer,uint64_t size,uint64_t offset) { (void)file; (void)buffer; (void)size; (void)offset; }
 static void put(const char *root,const char *relative,const char *text) {
     char path[1024]; snprintf(path,sizeof(path),"%s/%s",root,relative);
     FILE *f=fopen(path,"w"); assert(f); assert(fputs(text,f)>=0); assert(!fclose(f));
