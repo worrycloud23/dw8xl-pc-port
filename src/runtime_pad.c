@@ -364,7 +364,11 @@ static bool SDLCALL mouse_watch(void *userdata, SDL_Event *event) {
         return true;
     }
     if (event->type!=SDL_EVENT_MOUSE_WHEEL) return true;
+#if SDL_VERSION_ATLEAST(3, 2, 12)
     int steps=event->wheel.integer_y;
+#else
+    int steps=(int)event->wheel.y;
+#endif
     if (event->wheel.direction==SDL_MOUSEWHEEL_FLIPPED) steps=-steps;
     SDL_AtomicInt *ticks=&wheel_ticks[steps<0];
     for (int n=steps<0 ? -steps : steps; n>0 && SDL_GetAtomicInt(ticks)<WHEEL_MAX_PENDING; --n) SDL_AddAtomicInt(ticks,1);

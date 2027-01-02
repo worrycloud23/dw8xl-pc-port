@@ -118,9 +118,9 @@ static void scan_addon_dir(const char *dir) {
         for (uint32_t i=0; i<addon_count && !known; ++i) known=!memcmp(addon_labels[i],e->d_name,16);
         if (known) continue;
         memcpy(addon_labels[addon_count],e->d_name,16); addon_labels[addon_count][16]=0;
-        char host[4096];
+        char host[4608];
         struct stat s;
-        snprintf(host,sizeof(host),"%s/%s/USRDIR/DLC/INFO",dir,e->d_name);
+        if (snprintf(host,sizeof(host),"%s/%s/USRDIR/DLC/INFO",dir,e->d_name)>=(int)sizeof(host)) continue;
         const int data=!stat(host,&s) && S_ISDIR(s.st_mode);
         host[strlen(host)-strlen("/USRDIR/DLC/INFO")]=0;
         addon_hosts[addon_count]=strdup(host);
@@ -181,7 +181,9 @@ static ABI int32_t addon_mount(uint32_t service,const char *label,char *mount_po
     for (uint32_t i=0; i<addon_count; ++i) {
         if (strncmp(addon_labels[i],label,17)) continue;
         char guest[MOUNT_POINT_SIZE]={0};
-        snprintf(guest,sizeof(guest),"/addcont%u",i);
+        if (snprintf(guest,sizeof(guest),"/addcont%u",i)>=(int)sizeof(guest)) {
+            result=ADDCONT_MOUNT_FULL; break;
+        }
         if (!addon_mounts[i] && runtime_file_mount(guest,addon_hosts[i])) {
             printf("Runtime: AppContent cannot mount %s (path too long or too many mounts): %s\n",label,addon_hosts[i]);
             result=ADDCONT_MOUNT_FULL; break;
@@ -202,7 +204,7 @@ static ABI int32_t addon_unmount(const char *mount_point) {
     pthread_mutex_lock(&addon_lock);
     for (uint32_t i=0; i<addon_count; ++i) {
         char guest[MOUNT_POINT_SIZE];
-        snprintf(guest,sizeof(guest),"/addcont%u",i);
+        if (snprintf(guest,sizeof(guest),"/addcont%u",i)>=(int)sizeof(guest)) continue;
         if (!addon_mounts[i] || strncmp(guest,mount_point,sizeof(guest))) continue;
         if (!--addon_mounts[i]) runtime_file_unmount(guest);
         result=0; break;

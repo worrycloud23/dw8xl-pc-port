@@ -154,7 +154,7 @@ gpu=(-Lout/gpu -lsanctuarygpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu"
 miniz_inc=()
 miniz_lib=()
 if [[ -f out/gpu/third_party/miniz/libminiz.a ]]; then
-    miniz_inc=(-Igpu/third_party/miniz)
+    miniz_inc=(-Igpu/third_party/miniz -Iout/gpu/third_party/miniz -DMINIZ_STATIC_DEFINE)
     miniz_lib=(out/gpu/third_party/miniz/libminiz.a)
 elif pkg-config --exists miniz 2>/dev/null; then
     read -r -a miniz_inc <<< "$(pkg-config --cflags miniz)"

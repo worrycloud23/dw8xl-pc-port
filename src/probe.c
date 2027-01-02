@@ -1163,7 +1163,9 @@ void runtime_log_drain(void) {
     fflush(NULL);
     log_wait_written(2000);
 }
+#ifdef _WIN32
 static void log_drain_at_exit(void) { runtime_log_drain(); }
+#endif
 static void log_start_writer(void) {
 #ifdef _WIN32
     const char *sync = getenv("SANCTUARY_SYNC_STDOUT");
