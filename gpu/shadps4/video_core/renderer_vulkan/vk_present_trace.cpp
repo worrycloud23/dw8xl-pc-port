@@ -110,6 +110,7 @@ void PresentTrace::Report() {
     if (next_row < reported + Pending + 2) {
         return;
     }
+    u64 deviation = 0;
 #ifdef _WIN32
     // Anew every report: the two clocks drift apart.
     const std::array<vk::CalibratedTimestampInfoEXT, 2> infos{
@@ -117,7 +118,6 @@ void PresentTrace::Report() {
         vk::CalibratedTimestampInfoEXT{.timeDomain = vk::TimeDomainEXT::eQueryPerformanceCounter},
     };
     std::array<u64, 2> now{};
-    u64 deviation = 0;
     if (device.getCalibratedTimestampsEXT(u32(infos.size()), infos.data(), now.data(),
                                           &deviation) != vk::Result::eSuccess) {
         return;
