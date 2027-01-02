@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       SDL3_VERSION: 3.2.8
+      VULKAN_HEADERS_VERSION: 1.4.363
       SDL3_PREFIX: ${{ github.workspace }}/.local/sdl3
     steps:
       - uses: actions/checkout@v4
@@ -38,13 +39,13 @@ jobs:
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
             libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
-      - name: Cache SDL3
+      - name: Cache SDL3 and Vulkan headers
         id: cache-sdl3
         uses: actions/cache@v4
         with:
           path: ${{ env.SDL3_PREFIX }}
-          key: sdl3-${{ runner.os }}-${{ env.SDL3_VERSION }}
-      - name: Build SDL3
+          key: deps-${{ runner.os }}-sdl${{ env.SDL3_VERSION }}-vk${{ env.VULKAN_HEADERS_VERSION }}
+      - name: Build SDL3 and install Vulkan headers
         if: steps.cache-sdl3.outputs.cache-hit != 'true'
         run: |
           curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o /tmp/sdl3.tar.gz
@@ -55,10 +56,18 @@ jobs:
             -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
           cmake --build /tmp/sdl3-build --target install
           rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-build "/tmp/SDL3-${SDL3_VERSION}"
+          curl -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_HEADERS_VERSION}.tar.gz" -o /tmp/vk-headers.tar.gz
+          tar -xzf /tmp/vk-headers.tar.gz -C /tmp
+          cp -r "/tmp/Vulkan-Headers-${VULKAN_HEADERS_VERSION}/include/." "${SDL3_PREFIX}/include/"
+          curl -fsSL "https://github.com/KhronosGroup/Vulkan-Hpp/archive/refs/tags/v${VULKAN_HEADERS_VERSION}.tar.gz" -o /tmp/vk-hpp.tar.gz
+          tar -xzf /tmp/vk-hpp.tar.gz -C /tmp
+          cp -r "/tmp/Vulkan-Hpp-${VULKAN_HEADERS_VERSION}/vulkan/." "${SDL3_PREFIX}/include/vulkan/"
+          rm -rf /tmp/vk-headers.tar.gz "/tmp/Vulkan-Headers-${VULKAN_HEADERS_VERSION}" /tmp/vk-hpp.tar.gz "/tmp/Vulkan-Hpp-${VULKAN_HEADERS_VERSION}"
       - name: Build DW8XL runtime
         env:
           PKG_CONFIG_PATH: ${{ env.SDL3_PREFIX }}/lib/pkgconfig
           CMAKE_PREFIX_PATH: ${{ env.SDL3_PREFIX }}
+          VULKAN_SDK: ${{ env.SDL3_PREFIX }}
           SANCTUARY_BUILD_PROGRESS: '1'
         run: bash build.sh
       - name: Verify binary and run headless C tests
