@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'launcher'))
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 
 import dw8e_models  # noqa: E402
 import koei_format  # noqa: E402

@@ -38,9 +38,16 @@ static bool g_surface_capabilities2 = false;
 static const char* const VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
 static const char* const CRASH_DIAGNOSTIC_LAYER_NAME = "VK_LAYER_LUNARG_crash_diagnostic";
 
+#if VK_HEADER_VERSION >= 301
 static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
     vk::DebugUtilsMessageSeverityFlagBitsEXT severity, vk::DebugUtilsMessageTypeFlagsEXT type,
     const vk::DebugUtilsMessengerCallbackDataEXT* callback_data, void* user_data) {
+#else
+static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT raw_severity, VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT* callback_data, void* user_data) {
+    const auto severity = static_cast<vk::DebugUtilsMessageSeverityFlagBitsEXT>(raw_severity);
+#endif
 
     spdlog::level level{};
     switch (severity) {
@@ -143,7 +150,8 @@ static auto GetLayerExtensions(std::vector<const char*>&& extensions,
         }
         auto found = false;
         for (const auto& extension : layer_extensions) {
-            if (extension.extensionName == std::string_view(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) {
+            if (std::string_view(extension.extensionName.data()) ==
+                VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) {
                 found = true;
                 all_missing_vk_settings = false;
                 break;
@@ -306,7 +314,11 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
 #endif
 
+#if VK_HEADER_VERSION >= 301
     static vk::detail::DynamicLoader dl;
+#else
+    static vk::DynamicLoader dl;
+#endif
     VULKAN_HPP_DEFAULT_DISPATCHER.init(
         dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
 

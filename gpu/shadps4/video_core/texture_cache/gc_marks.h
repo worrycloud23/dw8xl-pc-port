@@ -24,8 +24,9 @@ struct Marks {
 };
 
 // budget: the driver's current budget (or SANCTUARY_GC_BUDGET_MB); usage: the process's device
-// memory usage; images: the bytes of the cache's registered images.
-constexpr Marks Compute(uint64_t budget, uint64_t usage, uint64_t images) {
+// memory usage; images: the bytes of the cache's registered images; low_vram: tighter thresholds
+// for 4 GB GPUs so unused textures are evicted before spilling to system RAM.
+constexpr Marks Compute(uint64_t budget, uint64_t usage, uint64_t images, bool low_vram = false) {
     const uint64_t other = usage > images ? usage - images : 0;
     // The images keep at least 30% of the budget: when other allocations alone fill it, evicting
     // every image would not make room, only thrash.
@@ -36,6 +37,14 @@ constexpr Marks Compute(uint64_t budget, uint64_t usage, uint64_t images) {
         const uint64_t at_least = room / 100 * percent_floor;
         return std::max(room > bytes ? room - bytes : 0, at_least);
     };
+    if (low_vram) {
+        return Marks{
+            .room = room,
+            .trigger = below(6 * margin, 35),
+            .pressure = below(3 * margin, 50),
+            .critical = below(margin + margin / 2, 68),
+        };
+    }
     return Marks{
         .room = room,
         .trigger = below(4 * margin, 50),

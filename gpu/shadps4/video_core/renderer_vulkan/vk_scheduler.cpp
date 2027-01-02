@@ -194,6 +194,7 @@ void Scheduler::EndRenderingScope() {
         return;
     }
     is_rendering = false;
+    InvalidateBindings();
     Record([](vk::CommandBuffer cmdbuf) {
         cmdbuf.endRendering();
         if (FullBarriers()) {
@@ -516,6 +517,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+    InvalidateBindings();
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();

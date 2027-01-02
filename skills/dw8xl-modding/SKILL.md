@@ -11,7 +11,7 @@ Use this skill to build and verify mods cleanly **without ever modifying the pla
 
 Use either Python from the repository root or the packaged launcher executable:
 
-- Source tree: `python scripts/mod_tool.py <command> ...`
+- Source tree: `python scripts/modding/mod_tool.py <command> ...`
 - Packaged release: `DW8XL.exe --mod-tool <command> ...`
 
 Always prefer `--json` on `inspect`, `validate`, and `conflicts` so results are easy to parse reliably.
@@ -28,8 +28,13 @@ Always prefer `--json` on `inspect`, `validate`, and `conflicts` so results are 
 │   ├── LINKDATA1/<slot>[_label].bin   # Pack 1 slot override (officers, stages, effects)
 │   ├── LINKDATA2/<slot>[_label].bin   # Pack 2 slot override
 │   └── LINKDATA3/<slot>[_label].bin   # Pack 3 slot override
+├── tables/
+│   └── <PACK>_<slot>[_label].json     # Declarative byte/typed writes merged conflict-free on launch
+├── addcont/
+│   └── <16-char-label>/               # Standalone DLC pack (USRDIR/DLC/INFO + DATA/)
 ├── textures/
-│   └── <16-hex-hash>.dds              # Runtime DDS texture override (highest priority after user/textures)
+│   ├── <16-hex-hash>.dds              # Runtime DDS texture override (highest priority after user/textures)
+│   └── <16-hex-hash>.png              # Auto-encoded to DX9 BC3 .dds & cached on launch (dimensions % 4 == 0)
 ├── patches/
 │   └── *.xml                          # Executable XML patches (same format as patches/DW8XL.xml)
 └── PATCH/DATA/<file>                  # Optional loose-file override (e.g. 1.04 updated models)
@@ -41,43 +46,45 @@ Load order is automatic: declare `requires` / `after` / `before` in `mod.json` w
 
 ### 1. Inspect and extract an existing game slot
 ```bash
-python scripts/mod_tool.py inspect <GameData> LINKDATA1 7602 --json
-python scripts/mod_tool.py extract <GameData> LINKDATA1 7602 -o work/7602.bin
+python scripts/modding/mod_tool.py inspect <GameData> LINKDATA1 7602 --json
+python scripts/modding/mod_tool.py extract <GameData> LINKDATA1 7602 -o work/7602.bin
 ```
 Check `flags` (`1` = Koei chunked-zlib, `0` = uncompressed), `g1t.textures`, and `m1g.geometry[].submesh_flags`.
 
 ### 2. Scaffold a new mod
 ```bash
-python scripts/mod_tool.py init UserData/mods/my-mod --name "My Mod" --author "You" --version "1.0" --desc "Short description"
+python scripts/modding/mod_tool.py init UserData/mods/my-mod --name "My Mod" --author "You" --version "1.0" --desc "Short description"
 ```
 
 ### 3. Convert a Steam/PC DW8XL asset or loose PC model to PS4 format
 ```bash
-python scripts/mod_tool.py convert-steam pc_asset.bin -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --kind officer
-python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --kind officer
+python scripts/modding/mod_tool.py convert-steam pc_asset.bin -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --kind officer
+python scripts/modding/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --kind officer
+python scripts/modding/mod_tool.py encode-dds recolor.png -o UserData/mods/my-mod/textures/8735cec612345678.dds
+python scripts/modding/mod_tool.py convert-audio bgm.ogg -o UserData/mods/my-mod/linkdata/LINKDATA/123.bin --loop-sample 0
 ```
 Use `--kind officer` (6 fixed textures), `mount` (4 fixed textures), `weapon` (4 fixed textures), or `none` (arbitrary size / motions / UI / music / stage).
 Pass `--gamedata <GameData>` when converting stages or stage effects.
 
 ### 3b. Scan 1.04 `PATCH/DATA` shadows and `LINKDATA` slots
 ```bash
-python scripts/mod_tool.py scan-update <UpdateData> --filter Ryoreiki --json
-python scripts/mod_tool.py scan-slots <GameData> LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
+python scripts/modding/mod_tool.py scan-update <UpdateData> --filter Ryoreiki --json
+python scripts/modding/mod_tool.py scan-slots <GameData> LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
 ```
 
 ### 4. Recompress a modified slot file (optional, matches PS4 layout)
 ```bash
-python scripts/mod_tool.py pack-koei work/7602_edited.bin -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --chunk 0x40000
+python scripts/modding/mod_tool.py pack-koei work/7602_edited.bin -o UserData/mods/my-mod/linkdata/LINKDATA1/7602.bin --chunk 0x40000
 ```
-`scripts/mods.py` automatically detects Koei chunked-zlib (`flags=1`) and reads the unpacked size from the header.
+`scripts/modding/mods.py` automatically detects Koei chunked-zlib (`flags=1`) and reads the unpacked size from the header.
 
 ### 5. Validate, check conflicts, and pack for distribution
 ```bash
-python scripts/mod_tool.py validate UserData/mods/my-mod --game <GameData> --json
-python scripts/mod_tool.py conflicts UserData/mods --config UserData/mods.json --game <GameData> --json
-python scripts/mod_tool.py pack UserData/mods/my-mod -o dist/my-mod.zip --game <GameData>
+python scripts/modding/mod_tool.py validate UserData/mods/my-mod --game <GameData> --json
+python scripts/modding/mod_tool.py conflicts UserData/mods --config UserData/mods.json --game <GameData> --json
+python scripts/modding/mod_tool.py pack UserData/mods/my-mod -o dist/my-mod.zip --game <GameData>
 ```
-`validate` also verifies `mod.json` `settings`/`requires`/`conflicts`/`preview`, cross-checks `settings` keys against `patches/*.xml` `Params=`, and rejects `_M1G` bone palettes exceeding the PS4 32-bone limit. Fix every item in `errors` before asking the user to launch the game. The launcher's **Mods** tab also provides search/filtering, right-click actions, **New mod…**, **Validate**, and **Export .zip…**.
+`validate` also verifies `mod.json` `settings`/`presets`/`requires`/`conflicts`/`preview`, validates `.png` texture dimensions (multiples of 4, `>= 4x4`), cross-checks `settings` keys against `patches/*.xml` `Params=`, and rejects `_M1G` bone palettes exceeding the PS4 32-bone limit. Fix every item in `errors` before asking the user to launch the game. The launcher's **Mods** tab also provides search/filtering, right-click actions, **New mod…**, **Validate**, and **Export .zip…**.
 
 ## Critical DW8XL Pitfalls
 

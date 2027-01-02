@@ -11,6 +11,8 @@ from pathlib import Path
 
 from paths import ROOT
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 import discord_presence as dp  # noqa: E402
 
 

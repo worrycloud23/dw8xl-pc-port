@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-spec = importlib.util.spec_from_file_location('bbmods', ROOT / 'scripts/mods.py')
+spec = importlib.util.spec_from_file_location('bbmods', ROOT / 'scripts/modding/mods.py')
 mods = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mods)
 
@@ -264,7 +264,7 @@ class ModTests(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / 'a.wad').write_bytes(b'legacy')
         for enabled, expected in [('1', b'legacy'), ('0', b'original')]:
-            result = subprocess.run([sys.executable, str(ROOT / 'scripts/mods.py'), str(self.game),
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/modding/mods.py'), str(self.game),
                 '--out', str(self.root / 'out'), '--mods-dir', str(self.moddir), '--enabled', enabled],
                 capture_output=True, text=True, check=True)
             self.assertEqual((Path(result.stdout.strip()) / 'dvdroot_ps4/data/a.wad').read_bytes(), expected)
@@ -313,8 +313,9 @@ class ModTests(unittest.TestCase):
         port = self.root / 'port'
         shutil.copytree(ROOT / 'scripts', port / 'scripts')
         shutil.copy(ROOT / 'run.py', port / 'run.py')
+        (port / 'scripts' / 'binary').mkdir(parents=True, exist_ok=True)
         for name in ('prepare', 'link_libc', 'link_modules', 'content_profile'):
-            (port / 'scripts' / f'{name}.py').write_text('')
+            (port / 'scripts' / 'binary' / f'{name}.py').write_text('')
         probe = self.root / 'probe'
         probe.write_text(f'#!{sys.executable}\nimport json,sys,os\nfrom pathlib import Path\n'
             'game=Path(sys.argv[sys.argv.index("--app0")+1])\n'
@@ -616,3 +617,196 @@ class ModSettingsTest(unittest.TestCase):
         self.assertEqual(kept, ['Soldier Crowd', 'Soldier Spawn Rate'])
         run_names, _vals, _chosen = graphics_options.with_values(kept, patches.preset_choices(merged, '01.00'))
         self.assertEqual(run_names, ['Soldier Crowd', 'Soldier Spawn Rate'])
+
+    def test_mod_settings_presets_coercion_and_validation(self):
+        import mod_tool
+        folder = self.mods_dir / 'preset-mod'
+        folder.mkdir(parents=True)
+        (folder / 'mod.json').write_text(json.dumps({
+            'id': 'preset-mod',
+            'name': 'Preset Mod',
+            'settings': [
+                {'key': 'budget', 'type': 'int', 'min': 60, 'max': 200, 'default': 120},
+                {'key': 'fast', 'type': 'bool', 'default': False},
+            ],
+            'presets': [
+                {
+                    'id': 'clamped',
+                    'label': '极高',
+                    'label_en': 'Ultra',
+                    'values': {'budget': 999, 'fast': 'yes', 'ignored_key': 1},
+                },
+                {'label': '   ', 'values': {'budget': 100}},
+                {'label': '空值', 'values': {'unknown_only': 1}},
+            ],
+        }), encoding='utf-8')
+        presets = mods.mod_settings_presets(folder)
+        self.assertEqual(len(presets), 1)
+        self.assertEqual(presets[0]['id'], 'clamped')
+        self.assertEqual(presets[0]['label_en'], 'Ultra')
+        self.assertEqual(presets[0]['values'], {'budget': 200, 'fast': True})
+
+        errors, warnings = [], []
+        mod_tool._validate_mod_json(folder, json.loads((folder / 'mod.json').read_text(encoding='utf-8')),
+                                    errors, warnings)
+        self.assertTrue(any('ignored_key' in e for e in errors))
+        self.assertTrue(any('missing non-empty "label"' in e for e in errors))
+        self.assertTrue(any('unknown_only' in e for e in errors))
+
+        # Warning when presets declared without settings.
+        errors, warnings = [], []
+        mod_tool._validate_mod_json(folder, {'presets': [{'label': 'A', 'values': {'x': 1}}]}, errors, warnings)
+        self.assertTrue(any('without "settings"' in w for w in warnings))
+        self.assertTrue(any("unknown setting key 'x'" in e for e in errors))
+
+    def test_real_soldier_crowd_spawn_mod_validates_with_presets(self):
+        import mod_tool
+        repo_root = Path(__file__).resolve().parents[1]
+        mod_dir = repo_root / 'mods' / 'soldier-crowd-spawn'
+        presets = mods.mod_settings_presets(mod_dir)
+        self.assertEqual([p['id'] for p in presets], ['light', 'balanced', 'max'])
+        report = mod_tool._validate_folder(mod_dir)
+        self.assertTrue(report['ok'], report['errors'])
+        self.assertEqual(report['errors'], [])
+        self.assertEqual(report['warnings'], [])
+
+    def test_declared_conflicts_detected_and_deduped(self):
+        a = self.mods_dir / 'mod-a'
+        b = self.mods_dir / 'mod-b'
+        (a / 'patches').mkdir(parents=True)
+        (b / 'patches').mkdir(parents=True)
+        (a / 'mod.json').write_text(json.dumps({'id': 'alpha', 'name': 'A', 'conflicts': ['beta']}), encoding='utf-8')
+        (b / 'mod.json').write_text(json.dumps({'id': 'beta', 'name': 'B', 'conflicts': ['alpha']}), encoding='utf-8')
+        issues = mods.dependency_issues(self.mods_dir, ['mod-a', 'mod-b'])
+        self.assertEqual(issues['declared_conflicts'], [('mod-a', 'mod-b')])
+
+    def test_png_texture_support_conflict_normalization_and_validation(self):
+        import mod_tool
+        from PIL import Image
+        mod_png = self.mods_dir / 'png-mod'
+        tex_dir = mod_png / 'textures'
+        tex_dir.mkdir(parents=True)
+        png_path = tex_dir / '0123456789abcdef.png'
+        Image.new('RGBA', (8, 8), (200, 40, 20, 255)).save(png_path)
+        self.assertEqual([p.name for p in mods.texture_files(mod_png)], ['0123456789abcdef.png'])
+
+        mod_dds = self.mods_dir / 'dds-mod'
+        (mod_dds / 'textures').mkdir(parents=True)
+        (mod_dds / 'textures' / '0123456789abcdef.dds').write_bytes(b'DDS ' + b'\x00' * 124)
+        # PNG and DDS with same hash collide cleanly.
+        found = mods.conflicts(self.mods_dir, ['mod_missing', 'dds-mod', 'png-mod'])
+        self.assertEqual(found, [('textures/0123456789abcdef.dds', ['dds-mod', 'png-mod'])])
+
+        # prepare_texture_packs encodes the winning PNG to a valid DX9 DDS and caches it.
+        out_dir = self.root / 'tex_out'
+        dirs = mods.prepare_texture_packs(self.mods_dir, ['dds-mod', 'png-mod'], out_dir)
+        self.assertEqual(dirs[-1], out_dir)
+        encoded = out_dir / '0123456789abcdef.dds'
+        self.assertTrue(encoded.is_file())
+        raw = encoded.read_bytes()
+        self.assertEqual(raw[:4], b'DDS ')
+        self.assertEqual(raw[84:88], b'DXT5')
+        cache_files = list((self.root / 'png-dds-cache').glob('*.dds'))
+        self.assertEqual(len(cache_files), 1)
+        mtime_before = cache_files[0].stat().st_mtime_ns
+        mods.prepare_texture_packs(self.mods_dir, ['dds-mod', 'png-mod'], out_dir)
+        self.assertEqual(cache_files[0].stat().st_mtime_ns, mtime_before)
+
+        # Validation passes for valid 8x8 PNG and rejects non-multiple-of-4 PNG.
+        report = mod_tool._validate_folder(mod_png)
+        self.assertTrue(report['ok'], report['errors'])
+        bad_png = tex_dir / 'fedcba9876543210.png'
+        Image.new('RGBA', (6, 6), (0, 0, 0, 255)).save(bad_png)
+        bad_report = mod_tool._validate_folder(mod_png)
+        self.assertFalse(bad_report['ok'])
+        self.assertTrue(any('multiples of 4' in e for e in bad_report['errors']))
+
+    def test_addcont_discovery_conflicts_and_materialization(self):
+        import mod_tool
+        m1 = self.mods_dir / 'dlc-a'
+        m2 = self.mods_dir / 'dlc-b'
+        label = 'MYMODDLC00000001'
+        for mod_root, payload in ((m1, b'from-a'), (m2, b'from-b')):
+            info_dir = mod_root / 'addcont' / label / 'USRDIR' / 'DLC' / 'INFO'
+            info_dir.mkdir(parents=True)
+            (info_dir / '000001.bin').write_bytes(payload)
+        self.assertEqual(mods.discover(self.mods_dir), ['dlc-a', 'dlc-b'])
+        self.assertEqual(mods.mod_summary(m1)['addcont'], 1)
+        self.assertEqual(mods.conflicts(self.mods_dir, ['dlc-a', 'dlc-b']),
+                         [(f'addcont/{label}', ['dlc-a', 'dlc-b'])])
+        out_ac = self.root / 'mod-addcont'
+        count, out_dir = mods.prepare_addcont_dir(
+            self.mods_dir, ['dlc-a', 'dlc-b'], out_ac,
+            winners={f'addcont/{label.casefold()}': 'dlc-a'},
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(out_dir, out_ac)
+        self.assertEqual((out_ac / label / 'USRDIR' / 'DLC' / 'INFO' / '000001.bin').read_bytes(), b'from-a')
+        report = mod_tool._validate_folder(m1)
+        self.assertTrue(report['ok'], report['errors'])
+        self.assertEqual(report['warnings'], [])
+
+    def test_table_patches_conflict_free_merge_overlap_and_expect(self):
+        import mod_tool
+        import struct
+        # Build a synthetic uncompressed LINKDATA1.IDX/.BIN with 1 slot of 32 bytes.
+        gd = self.root / 'GameData'
+        gd.mkdir()
+        base_slot = bytearray(range(32))
+        (gd / 'LINKDATA1.BIN').write_bytes(base_slot)
+        (gd / 'LINKDATA1.IDX').write_bytes(struct.pack('<QQQQ', 0, len(base_slot), len(base_slot), 0))
+
+        m1 = self.mods_dir / 'tbl-a'
+        m2 = self.mods_dir / 'tbl-b'
+        (m1 / 'tables').mkdir(parents=True)
+        (m2 / 'tables').mkdir(parents=True)
+        # Disjoint writes: m1 edits offset 0 (u32), m2 edits offset 8 (u16).
+        (m1 / 'tables' / 'LINKDATA1_0_a.json').write_text(json.dumps({
+            'writes': [{'offset': '0x0', 'type': 'u32', 'value': 0x11223344, 'expect': 0x03020100}],
+        }), encoding='utf-8')
+        (m2 / 'tables' / 'LINKDATA1_0_b.json').write_text(json.dumps({
+            'pack': 'LINKDATA1',
+            'slot': 0,
+            'writes': [
+                {'offset': 8, 'type': 'u16', 'value': 0xBEEF},
+                # Wrong expect guard must be skipped safely without crashing or corrupting offset 16.
+                {'offset': 16, 'type': 'u16', 'value': 0xDEAD, 'expect': 0x0000},
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(mods.discover(self.mods_dir), ['tbl-a', 'tbl-b'])
+        self.assertEqual(mods.mod_summary(m1)['tables'], 1)
+        # Zero conflicts for disjoint offsets on the same slot!
+        self.assertEqual(mods.conflicts(self.mods_dir, ['tbl-a', 'tbl-b']), [])
+        manifest = self.root / 'linkdata-mods.txt'
+        table_out = self.root / 'mod-tables'
+        count, overrides = mods.write_linkdata_manifest(
+            self.mods_dir, ['tbl-a', 'tbl-b'], manifest, game_dir=gd, table_out_dir=table_out,
+        )
+        self.assertEqual(count, 1)
+        merged = Path(overrides[(1, 0)][3]).read_bytes()
+        self.assertEqual(struct.unpack_from('<I', merged, 0)[0], 0x11223344)
+        self.assertEqual(struct.unpack_from('<H', merged, 8)[0], 0xBEEF)
+        self.assertEqual(merged[16:18], bytes(base_slot[16:18]))  # expect mismatch skipped
+
+        # Overlapping write triggers conflict and respects winner selection.
+        (m2 / 'tables' / 'LINKDATA1_0_ov.json').write_text(json.dumps({
+            'pack': 'LINKDATA1', 'slot': 0,
+            'writes': [{'offset': 2, 'type': 'u16', 'value': 0xAAAA}],
+        }), encoding='utf-8')
+        ov_conflicts = mods.conflicts(self.mods_dir, ['tbl-a', 'tbl-b'])
+        self.assertEqual(ov_conflicts, [('table/LINKDATA1/0@0x2', ['tbl-a', 'tbl-b'])])
+        count, overrides = mods.write_linkdata_manifest(
+            self.mods_dir, ['tbl-a', 'tbl-b'], manifest,
+            winners={'table/linkdata1/0@0x2': 'tbl-a'},
+            game_dir=gd, table_out_dir=table_out,
+        )
+        self.assertEqual(count, 1)
+        merged_win = Path(overrides[(1, 0)][3]).read_bytes()
+        self.assertEqual(struct.unpack_from('<I', merged_win, 0)[0], 0x11223344)
+
+        # Validation passes for m1 and warns on m2's expect mismatch against GameData.
+        r1 = mod_tool._validate_folder(m1, gd)
+        self.assertTrue(r1['ok'], r1['errors'])
+        r2 = mod_tool._validate_folder(m2, gd)
+        self.assertTrue(r2['ok'], r2['errors'])
+        self.assertTrue(any('expect bytes mismatch' in w for w in r2['warnings']))

@@ -23,6 +23,11 @@ if WINDOWS:
     import ctypes
 
 PORT = Path(__file__).resolve().parent
+_SCRIPTS_DIR = str(PORT / 'scripts')
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import script_paths  # noqa: E402
+script_paths.add_script_paths(PORT / 'scripts')
 
 
 def fail(message):
@@ -76,7 +81,7 @@ def isa_rewrite_wanted(missing, env):
 def run_script(name, *args, capture=False, check=True):
     # Inside the packaged launcher executable (PyInstaller) the executable runs scripts itself.
     script = ['--script'] if getattr(sys, 'frozen', False) else []
-    command = [sys.executable, *script, str(PORT / 'scripts' / name), *map(str, args)]
+    command = [sys.executable, *script, str(script_paths.resolve_script(name, PORT / 'scripts')), *map(str, args)]
     env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
     if capture:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
@@ -168,9 +173,7 @@ def startup_summary(env, graphics, applied_patches=(), enabled_mods=(), ini=None
 def port_version():
     """The release's tag (Runtime/VERSION, written by tools/make_release.py); from git in a
     source checkout."""
-    scripts_dir = str(PORT / 'scripts')
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
+    script_paths.add_script_paths(PORT / 'scripts')
     import port_version as pv
     return pv.get_version(PORT, include_source_tag=True)
 
@@ -243,7 +246,7 @@ def main():
     for key in env.pop('SANCTUARY_DERIVED', '').split(','):
         env.pop(key, None)
     derived = []
-    sys.path.insert(0, str(PORT / 'scripts'))
+    script_paths.add_script_paths(PORT / 'scripts')
     import graphics_options
     try:
         import discord_presence
@@ -259,6 +262,7 @@ def main():
     mods_game = env.get('SANCTUARY_GAME_DIR', PORT.parent / 'CUSA00159')
     mod_patch_files = mods.enabled_patch_files(mods_dir, mods_config, mods_enabled, mods_game)
     mod_texture_dirs = []
+    mod_addcont_dir = None
     enabled_mod_names = []
     mod_manifest = out / 'linkdata-mods.txt'
     if mods_enabled:
@@ -268,13 +272,20 @@ def main():
             mods_dir, enabled_mod_names, out / 'mod-texture-winners', mod_winners, mods_game)
         if mod_texture_dirs:
             print(f'Mods: {len(mod_texture_dirs)} texture pack(s)', flush=True)
-        ld_count, _ = mods.write_linkdata_manifest(mods_dir, enabled_mod_names, mod_manifest, mod_winners)
+        ld_count, _ = mods.write_linkdata_manifest(
+            mods_dir, enabled_mod_names, mod_manifest, mod_winners,
+            game_dir=mods_game, table_out_dir=out / 'mod-tables',
+        )
         if ld_count:
             env['SANCTUARY_LINKDATA_MODS'] = str(mod_manifest.resolve())
             derived.append('SANCTUARY_LINKDATA_MODS')
             print(f'Mods: {ld_count} LINKDATA slot override(s)', flush=True)
         else:
             env.pop('SANCTUARY_LINKDATA_MODS', None)
+        ac_count, mod_addcont_dir = mods.prepare_addcont_dir(
+            mods_dir, enabled_mod_names, out / 'mod-addcont', mod_winners)
+        if ac_count:
+            print(f'Mods: {ac_count} add-on DLC pack(s)', flush=True)
     else:
         mod_manifest.unlink(missing_ok=True)
         env.pop('SANCTUARY_LINKDATA_MODS', None)
@@ -447,6 +458,12 @@ def main():
                     break
             if found:
                 env['SANCTUARY_ADDCONT_DIR'] = os.pathsep.join(str(f) for f in found[:1])
+        if mod_addcont_dir:
+            existing_ac = [p for p in env.get('SANCTUARY_ADDCONT_DIR', '').split(os.pathsep) if p]
+            mod_ac_str = str(mod_addcont_dir.resolve())
+            if mod_ac_str not in existing_ac:
+                existing_ac.append(mod_ac_str)
+            env['SANCTUARY_ADDCONT_DIR'] = os.pathsep.join(existing_ac)
 
         from patches import game_profile_for, patch_requirements, patch_status, selected_patches
         profile = game_profile_for(game)

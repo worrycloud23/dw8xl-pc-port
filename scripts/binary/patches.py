@@ -39,6 +39,12 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+
 EBOOT_BASE=0x400000
 
 
@@ -528,7 +534,7 @@ def check_overlaps(writes, layout):
                                  f'across the edge of the cave {name}')
 
 
-PATCHES_DIR=Path(__file__).resolve().parent.parent/'patches'
+PATCHES_DIR=Path(__file__).resolve().parents[2]/'patches'
 # Built-in patch file per game: its title IDs, the AppVer its metadata is tagged with and the
 # title that also recognizes a release under an ID not listed. The signatures find the sites in
 # any region or version whose code matches, so the eboot.bin build is not checked.
@@ -783,7 +789,7 @@ def main():
     p.add_argument('--extra',default='',help='additional patch names, separated by ";"')
     p.add_argument('--param',action='append',default=[],metavar='NAME=VALUE',
                    help='a value of a parameterised patch (repeat; see the module docstring)')
-    p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
+    p.add_argument('--out',type=Path,default=Path(__file__).resolve().parents[2]/'out')
     p.add_argument('--game-dir',type=Path,default=Path(os.environ.get('SANCTUARY_GAME_DIR','../CUSA00159')))
     a=p.parse_args()
     try:

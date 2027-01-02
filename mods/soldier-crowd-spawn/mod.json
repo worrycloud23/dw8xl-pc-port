@@ -74,5 +74,52 @@
       "step": 5,
       "default": 90
     }
+  ],
+  "presets": [
+    {
+      "id": "light",
+      "label": "轻量省配置（120人）",
+      "label_en": "Light / Low-end (120)",
+      "description": "适合老 CPU、核显或掌机，保留原版分队减员保护并降低同屏预算与刷出速率。",
+      "description_en": "Best for older CPUs, iGPUs, or handhelds: lowers active crowd cap and spawn rate.",
+      "values": {
+        "soldier_budget": 120,
+        "tier_close": 6,
+        "tier_mid": 24,
+        "tier_far": 32,
+        "no_thinning": false,
+        "spawn_per_frame": 45
+      }
+    },
+    {
+      "id": "balanced",
+      "label": "均衡推荐（160人）",
+      "label_en": "Balanced (160)",
+      "description": "兼顾割草密度与帧率稳定性，适合多数中端设备。",
+      "description_en": "Balances crowd density and steady frame pacing for mid-range hardware.",
+      "values": {
+        "soldier_budget": 160,
+        "tier_close": 10,
+        "tier_mid": 32,
+        "tier_far": 42,
+        "no_thinning": true,
+        "spawn_per_frame": 65
+      }
+    },
+    {
+      "id": "max",
+      "label": "满载割草（200人）",
+      "label_en": "Maximum crowd (200)",
+      "description": "引擎安全上限 200 人，最远距离保留与高刷新率。",
+      "description_en": "Engine-safe 200-actor cap with wide visibility radius and high spawn rate.",
+      "values": {
+        "soldier_budget": 200,
+        "tier_close": 12,
+        "tier_mid": 36,
+        "tier_far": 48,
+        "no_thinning": true,
+        "spawn_per_frame": 90
+      }
+    }
   ]
 }

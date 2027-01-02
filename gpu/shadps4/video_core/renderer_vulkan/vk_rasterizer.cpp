@@ -118,7 +118,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() = default;
 
-inline const AmdGpu::Regs& Rasterizer::Regs() const {
+const AmdGpu::Regs& Rasterizer::Regs() const {
     return stage_regs ? *stage_regs : liverpool->regs;
 }
 
@@ -370,124 +370,6 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     return image_id;
 }
 
-float Rasterizer::Dw8DepthScale() {
-    const auto& regs = Regs();
-    return regs.viewport_control.zscale_enable ? regs.viewports[0].zscale : 1.0f;
-}
-
-float Rasterizer::Dw8DepthOffset() {
-    const auto& regs = Regs();
-    return regs.viewport_control.zoffset_enable ? regs.viewports[0].zoffset : 0.0f;
-}
-
-/// sanctuary (#21 bisect): a comma separated list of 16-digit shader hashes in `variable`.
-static std::vector<u64> HashList(const char* variable) {
-    std::vector<u64> out;
-    if (const char* v = std::getenv(variable)) {
-        for (const char* p = v; *p;) {
-            char* end = nullptr;
-            const u64 hash = std::strtoull(p, &end, 16);
-            if (end == p) {
-                break; // not a number: stop rather than loop
-            }
-            if (hash != 0) {
-                out.push_back(hash);
-            }
-            p = *end == ',' ? end + 1 : end;
-        }
-        if (!out.empty()) {
-            std::printf("DW8XL (#21): %s keeps %zu shader(s) off the jitter\n", variable,
-                        out.size());
-        }
-    }
-    return out;
-}
-
-static const std::vector<u64>& NoJitterPs() {
-    static const std::vector<u64> list = HashList("SANCTUARY_NO_JITTER_PS");
-    return list;
-}
-
-static const std::vector<u64>& NoJitterVs() {
-    static const std::vector<u64> list = HashList("SANCTUARY_NO_JITTER_VS");
-    return list;
-}
-
-// sanctuary (GitHub #41): DW8XL's own screen-space AO. One full-screen draw samples the lighting
-// (RGBA16F), the linear depth (R32F), the normals (RGBA8) and a 4x4 RGBA8 rotation texture over
-// the whole screen, and writes lighting x AO to an RGBA16F target; the next draw copies that
-// target back into the lighting. The rotation texture is stretched over the screen (no tiling by
-// screen size) and decoded as 0.5n-1, so every pixel offsets its depth samples the same way and
-// a faint copy of each character's outline shows beside it; Dw8AoNoisePass gives each
-// pixel of a 2x2 quad its own rotation and averages the quad instead. With the menu's "Game ambient occlusion" off both draws are skipped:
-// the lighting keeps its value without the AO.
-bool Rasterizer::Dw8GameAoDraw(const GraphicsPipeline* pipeline) {
-    if (!Dw8Layout() || Regs().num_indices != 4) {
-        return false;
-    }
-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    if (!ps) {
-        return false;
-    }
-    const VAddr target = Regs().color_buffers[0] ? Regs().color_buffers[0].Address() : 0;
-    const bool enabled = SanctuarySettings::Get().game_ao.load(std::memory_order_relaxed);
-    if (ps->images.size() == 1) {
-        // The copy back into the lighting, right after a skipped AO draw.
-        const VAddr skipped = dw8_ao_skipped_target;
-        dw8_ao_skipped_target = 0;
-        return skipped && ps->images[0].GetSharp(*ps).Address() == skipped;
-    }
-    dw8_ao_skipped_target = 0;
-    if (enabled || ps->images.size() != 4 || !target) {
-        return false;
-    }
-    bool rotation = false, depth = false, half_float = false, rgba8_full = false;
-    u32 width = 0, height = 0;
-    for (const auto& image : ps->images) {
-        const auto sharp = image.GetSharp(*ps);
-        const u32 w = u32(sharp.width) + 1, h = u32(sharp.height) + 1;
-        const auto fmt = sharp.GetDataFmt();
-        if (w == 4 && h == 4 && fmt == AmdGpu::DataFormat::Format8_8_8_8) {
-            rotation = true;
-            continue;
-        }
-        if (width == 0) {
-            width = w;
-            height = h;
-        } else if (w != width || h != height) {
-            return false;
-        }
-        depth |= fmt == AmdGpu::DataFormat::Format32;
-        half_float |= fmt == AmdGpu::DataFormat::Format16_16_16_16;
-        rgba8_full |= fmt == AmdGpu::DataFormat::Format8_8_8_8;
-    }
-    if (!rotation || !depth || !half_float || !rgba8_full || width < 64 || height < 64) {
-        return false;
-    }
-    dw8_ao_skipped_target = target;
-    return true;
-}
-
-// sanctuary (GitHub #42): DW8XL draws its shadow casters into one 2048x4096 depth target without
-// colour targets, about 400 draws in a battle, most of them small (distant soldiers' low-detail
-// models, props). Medium/low shadow detail leaves casters under 500/1500 indices out: both draw
-// threads skip them and the GPU draws less. The full-screen clears of that target (3-4 indices)
-// stay. Checked before the pipeline lookup, so a skipped draw costs almost nothing.
-bool Rasterizer::Dw8ShadowSkip() const {
-    const int level = SanctuarySettings::Get().shadow_detail.load(std::memory_order_relaxed);
-    if (level <= 0 || !Dw8Layout()) {
-        return false;
-    }
-    const auto& regs = Regs();
-    const u32 indices = regs.num_indices;
-    if (indices <= 6 || indices >= (level == 1 ? 500u : 1500u) || regs.color_buffers[0] ||
-        !regs.depth_control.depth_write_enable) {
-        return false;
-    }
-    const auto& db = regs.depth_buffer;
-    return db.DepthValid() && db.Pitch() == 2048 && db.Height() >= 4096;
-}
-
 // sanctuary (GitHub #51): SANCTUARY_CAMERA_LOG=<file> writes the camera the game gives its sun light
 // pass (ps 19e86724f4b34677: right/up/back axes and the position, floats 84..98), one line per
 // frame with the flip number and the time, to tell a moving game camera from uneven frames.
@@ -514,59 +396,6 @@ static void LogDw8Camera(const float* data) {
     if (++lines % 60 == 0) {
         std::fflush(file);
     }
-}
-
-bool Rasterizer::Dw8Jittered(const GraphicsPipeline* pipeline) {
-    // sanctuary (#21 bisect): SANCTUARY_NO_JITTER_PS=<ps,...> / SANCTUARY_NO_JITTER_VS=<vs,...>
-    // exclude a shader from the sub-pixel jitter without a rebuild, to find the pass whose jitter
-    // makes the ground shadow edge flicker: bisect by pass (each pass has its own vertex shader),
-    // then by draw. Checked first: it has to override even the G-buffer rule.
-    if (pipeline && (!NoJitterPs().empty() || !NoJitterVs().empty())) {
-        const auto stages = pipeline->GetStages();
-        const Shader::Info* ps = stages[u32(Shader::SwStage::Fragment)];
-        const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
-        const auto listed = [](const std::vector<u64>& list, const Shader::Info* stage) {
-            return stage && std::find(list.begin(), list.end(), stage->pgm_hash) != list.end();
-        };
-        const bool ps_off = listed(NoJitterPs(), ps);
-        if (ps_off || listed(NoJitterVs(), vs)) {
-            const std::pair<u64, u64> pair{ps ? ps->pgm_hash : 0, vs ? vs->pgm_hash : 0};
-            if (no_jitter_logged.size() < 24 &&
-                std::find(no_jitter_logged.begin(), no_jitter_logged.end(), pair) ==
-                    no_jitter_logged.end()) {
-                no_jitter_logged.push_back(pair);
-                std::printf("DW8XL (#21): no jitter for ps %016llx vs %016llx%s\n",
-                            static_cast<unsigned long long>(pair.first),
-                            static_cast<unsigned long long>(pair.second),
-                            ps_off ? " (pixel shader listed)" : " (vertex shader listed)");
-            }
-            return false;
-        }
-    }
-    // DW8XL: geometry that writes the scene depth or is opaque (G-buffer, material pass, the
-    // second geometry layer) is jittered; blended effects without depth writes are not: they
-    // have no motion of their own and their edges crawled when jittered.
-    if (!Dw8Layout() || gbuffer_draw) {
-        return true;
-    }
-    const auto& regs = Regs();
-    const bool blended = regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass;
-    if (blended && !regs.depth_control.depth_write_enable) {
-        // sanctuary (#21): the light volume. Blended geometry drawn with the scene depth into the
-        // lighting targets (2 RGBA16F, not the scene color), one pass per light: its silhouette is
-        // depth tested against the jittered scene depth. Left unjittered it puts the edge between
-        // lit and shadowed ground on a different sub-pixel than the geometry that casts it, and
-        // the upscaler cannot accumulate that edge: it flickered on the ground. The scene color
-        // (blended effects drawn on the finished frame) keeps the old rule.
-        // Off by default: SANCTUARY_JITTER_LIGHTS=1 turns it on.
-        if (SanctuarySettings::Get().jitter_lights.load(std::memory_order_relaxed) &&
-            (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) &&
-            cb_descs[0].first && cb_descs[0].first != upscaler->SceneColor()) {
-            return true;
-        }
-    }
-    return regs.depth_control.depth_write_enable || !blended ||
-           SanctuarySettings::Get().jitter_effects.load(std::memory_order_relaxed);
 }
 
 void Rasterizer::NoteDisplayDraw(u64 vs_hash) {
@@ -1958,6 +1787,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (Dw8GameAoDraw(pipeline)) {
         return;
     }
+    if (Dw8DofSkip(pipeline)) {
+        return;
+    }
     DiagPassBoundary(false);
     DiagDrawCheck(nullptr);
     const auto& regs = Regs();
@@ -2226,9 +2058,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // BeginRendering, whose memo keeps the plain scene size.
     if (const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         ps && ps->pgm_hash == Shader::Optimization::Dw8LightShadowPs) {
-        push_data.scene_size |=
-            u32(SanctuarySettings::Get().light_shadows.load(std::memory_order_relaxed))
-            << Shader::PushData::LightShadowModeShift;
+        const int ls = SanctuarySettings::Get().light_shadows.load(std::memory_order_relaxed);
+        const u32 shader_mode = (ls == 0 || ls == 3) ? 0u : 2u;
+        push_data.scene_size |= shader_mode << Shader::PushData::LightShadowModeShift;
     }
     CpuProfile::Mark(CpuProfile::Motion);
     pipeline->BindResources(set_writes, push_data);
@@ -2273,6 +2105,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Pipeline square = SquarePass(*pipeline);
+    const bool bind_pipeline = scheduler.NeedBindGraphicsPipeline(handle);
+    if (square) [[unlikely]] {
+        (void)scheduler.NeedBindGraphicsPipeline(square);
+    }
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
@@ -2291,7 +2127,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
             }
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (bind_pipeline) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         if (xfb) {
             cmdbuf.bindTransformFeedbackBuffersEXT(0, xfb->buffer, xfb->offset, xfb->size);
             if (xfb->resume) {
@@ -2574,6 +2412,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                  : sizeof(VkDrawIndirectCommand)));
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Pipeline square = SquarePass(*pipeline);
+    const bool bind_pipeline = scheduler.NeedBindGraphicsPipeline(handle);
+    if (square) [[unlikely]] {
+        (void)scheduler.NeedBindGraphicsPipeline(square);
+    }
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
@@ -2584,11 +2426,15 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         SCOPE_EXIT {
             Checkpoints::Finish(cmdbuf, checkpoint);
         };
+        bool first = true;
         for (const vk::Pipeline bound : {handle, square}) {
             if (!bound) {
                 break;
             }
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, bound);
+            if (!first || bind_pipeline) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, bound);
+            }
+            first = false;
             if (is_indexed) {
                 if (counts) {
                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3016,7 +2862,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     };
     if (!pipeline->IsCompute() && !SanctuaryToggle::Disabled(SanctuaryToggle::SceneMipBias) &&
         scene_material()) {
-        sampler_lod_bias = upscaler->SceneMipBias();
+        const auto& st = SanctuarySettings::Get();
+        const int lod_pct = st.texture_lod_bias.load(std::memory_order_relaxed);
+        const float extra_bias = lod_pct > 0
+                                     ? (lod_pct / 100.0f)
+                                     : (st.low_vram_active.load(std::memory_order_relaxed) ? 0.5f : 0.0f);
+        sampler_lod_bias = upscaler->SceneMipBias() + extra_bias;
         // Reported when it changes (0 after the upscale, the post chain's draws, is not news).
         static float reported = 0.0f;
         if (sampler_lod_bias != 0.0f && sampler_lod_bias != reported) {
@@ -3152,10 +3003,23 @@ void Rasterizer::EmitVertexBuffers() {
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
+    const bool need_vi = dynamic_input &&
+                         scheduler.NeedSetVertexInput({v.bindings.data(), v.bindings.size()},
+                                                      {v.attributes.data(), v.attributes.size()});
+    const bool need_vb = num_buffers > 0 &&
+                         scheduler.NeedBindVertexBuffers(
+                             num_buffers, v.host_buffers.data(), v.host_offsets.data(),
+                             v.host_sizes.data(), v.host_strides.data(), dynamic_input);
+    if (!need_vi && !need_vb) {
+        return;
+    }
+    const size_t reserve_bytes =
+        (need_vi ? (v.bindings.size() * sizeof(v.bindings[0]) +
+                    v.attributes.size() * sizeof(v.attributes[0]))
+                 : 0) +
+        (need_vb ? num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) : 0) + 128;
+    scheduler.ReserveRecordData(reserve_bytes);
+    if (need_vi) {
         scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
                               v.attributes.data(), v.attributes.size()})](
@@ -3163,7 +3027,7 @@ void Rasterizer::EmitVertexBuffers() {
             cmdbuf.setVertexInputEXT(bindings, attributes);
         });
     }
-    if (num_buffers == 0) {
+    if (!need_vb) {
         return;
     }
     const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
@@ -3397,6 +3261,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
+    if (!scheduler.NeedBindIndexBuffer(index_bind.handle, index_bind.offset, index_bind.type)) {
+        return;
+    }
     scheduler.Record([handle = index_bind.handle, offset = index_bind.offset,
                       type = index_bind.type](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindIndexBuffer(handle, offset, type);

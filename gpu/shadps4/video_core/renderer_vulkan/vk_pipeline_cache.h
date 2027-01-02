@@ -189,6 +189,8 @@ private:
     void PublishGraphics(bool wait = false);
     void FinishCompilations();
     void SeedWorkerCaches();
+    void LoadDriverPipelineCache();
+    void SaveDriverPipelineCache();
     bool CheckCacheProfile();
     struct BackgroundWarmup;
     struct WarmStage;
@@ -221,6 +223,7 @@ private:
     AmdGpu::Liverpool* liverpool;
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
+    size_t saved_driver_cache_size = 0;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
     Shader::Pools pools;

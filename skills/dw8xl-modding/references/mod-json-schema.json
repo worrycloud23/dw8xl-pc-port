@@ -63,6 +63,22 @@
         },
         "required": ["key", "type"]
       }
+    },
+    "presets": {
+      "type": "array",
+      "description": "Optional one-click parameter presets displayed above the controls in the launcher's Mod settings dialog.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "label_en": { "type": "string" },
+          "description": { "type": "string" },
+          "description_en": { "type": "string" },
+          "values": { "type": "object" }
+        },
+        "required": ["label", "values"]
+      }
     }
   },
   "required": ["name"],

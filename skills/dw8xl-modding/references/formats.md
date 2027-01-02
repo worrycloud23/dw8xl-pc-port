@@ -31,7 +31,7 @@ Model package: `[part0: _M1G, part1: GT1G]`.
 ## 4. Textures (`GT1G`, Platform `11`)
 - PS4 models use `platform = 11` with 8×8-block Morton-tiled layout (`steam_dlc.tile_order`).
 - Formats: `0x60` (BC1), `0x62` (BC3).
-- Fixed pool sizes (`SLOTS` in `scripts/steam_dlc.py`):
+- Fixed pool sizes (`SLOTS` in `scripts/dlc/steam_dlc.py`):
   - `officer`: 6 textures — `(2048² m10, 2048² m10, 1024² m9, 2048² m10, 1024×512 m1, 1024² m9)`
   - `mount`: 4 textures — `4 × 2048² m10`
   - `weapon`: 4 textures — `4 × 512² m8`

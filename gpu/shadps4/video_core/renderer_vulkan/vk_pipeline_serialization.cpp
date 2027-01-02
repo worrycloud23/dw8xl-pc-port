@@ -1217,6 +1217,13 @@ bool PipelineCache::StartBackgroundWarmUp() {
     for (u32 i = 0; i < warm.threads; ++i) {
         auto [result, cache] = instance.GetDevice().createPipelineCacheUnique({});
         ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create warm-up pipeline cache");
+        if (saved_driver_cache_size > 0 && pipeline_cache) {
+            const auto merge_res = instance.GetDevice().mergePipelineCaches(*cache, *pipeline_cache);
+            if (merge_res != vk::Result::eSuccess) {
+                LOG_WARNING(Render_Vulkan, "Warm-up cache seed failed: {}",
+                            vk::to_string(merge_res));
+            }
+        }
         warm.caches.push_back(std::move(cache));
     }
     warm.pool = std::make_unique<WarmupPool>(warm.threads, true);
@@ -1500,6 +1507,8 @@ void PipelineCache::PumpWarmUp() {
         const auto result = instance.GetDevice().mergePipelineCaches(*pipeline_cache, sources);
         if (result != vk::Result::eSuccess) {
             LOG_WARNING(Render_Vulkan, "Warm-up cache merge failed: {}", vk::to_string(result));
+        } else {
+            SaveDriverPipelineCache();
         }
     }
     {

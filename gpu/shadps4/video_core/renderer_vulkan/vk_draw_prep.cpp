@@ -226,9 +226,13 @@ DrawPreparation::~DrawPreparation() {
     scanner = {};
 }
 
+bool DrawPreparation::Active() const noexcept {
+    return Enabled() && !SanctuaryToggle::Disabled(SanctuaryToggle::DrawPreparation);
+}
+
 std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     std::span<const u32> commands) {
-    if (!Enabled()) {
+    if (!Active()) {
         return {};
     }
     auto submission = std::make_shared<Submission>();
@@ -248,6 +252,7 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
     {
         std::scoped_lock lk{mutex};
         submissions.push_back(std::move(submission));
+        has_queued_state.store(true, std::memory_order_release);
     }
     cv.notify_all();
 }
@@ -255,7 +260,15 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
 void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg_checksum) {
     current_draw = 0;
     current.reset();
-    if (!Enabled()) {
+    if (!Active()) {
+        gpu_seq.store(seq, std::memory_order_release);
+        if (has_queued_state.load(std::memory_order_acquire)) {
+            std::scoped_lock lk{mutex};
+            submissions.clear();
+            baseline_ready = false;
+            has_queued_state.store(false, std::memory_order_release);
+            cv.notify_all();
+        }
         return;
     }
     gpu_seq.store(seq, std::memory_order_release);
@@ -266,6 +279,7 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
         initial_checksum = tail_checksum = reg_checksum;
         baseline_seq = tail_seq = seq;
         baseline_ready = true;
+        has_queued_state.store(true, std::memory_order_release);
         cv.notify_all();
     }
     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
@@ -293,7 +307,7 @@ void DrawPreparation::EndSubmission() {
         current->gpu_done.store(true, std::memory_order_release);
         current.reset();
     }
-    if (Enabled()) {
+    if (Active() || has_queued_state.load(std::memory_order_acquire)) {
         Collect();
     }
 }
@@ -336,27 +350,36 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
     std::unique_ptr<AmdGpu::Regs> regs;
     u64 checksum = 0;
     u64 next_seq = 0;
-    {
-        std::unique_lock lk{mutex};
-        cv.wait(lk, stop, [&] { return baseline_ready; });
-        if (stop.stop_requested()) {
-            return;
-        }
-        regs = std::make_unique<AmdGpu::Regs>(*initial_regs);
-        checksum = initial_checksum;
-        next_seq = baseline_seq;
-    }
+    bool need_baseline = true;
     AmdGpu::RegDirty dirty;
     while (!stop.stop_requested()) {
         std::shared_ptr<Submission> submission;
         {
             std::unique_lock lk{mutex};
+            if (need_baseline || !baseline_ready) {
+                cv.wait(lk, stop, [&] { return baseline_ready; });
+                if (stop.stop_requested()) {
+                    return;
+                }
+                if (!regs) {
+                    regs = std::make_unique<AmdGpu::Regs>(*initial_regs);
+                } else {
+                    *regs = *initial_regs;
+                }
+                checksum = initial_checksum;
+                next_seq = baseline_seq;
+                need_baseline = false;
+            }
             cv.wait(lk, stop, [&] {
-                return next_seq < tail_seq ||
+                return !baseline_ready || next_seq < tail_seq ||
                        (!submissions.empty() && submissions.back()->seq >= next_seq);
             });
             if (stop.stop_requested()) {
                 return;
+            }
+            if (!baseline_ready) {
+                need_baseline = true;
+                continue;
             }
             if (next_seq < tail_seq) {
                 // Rebased by the GPU thread: continue from its state.
@@ -418,7 +441,10 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         // CpuProfile role, so it was charged to stage A and inflated its per-lookup numbers.
         // The toggle is re-read every 250 ms: sleep, do not claim, and resume if it is cleared.
         if (SanctuaryToggle::Disabled(SanctuaryToggle::DrawPreparation)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            std::unique_lock lk{mutex};
+            cv.wait_for(lk, stop, std::chrono::milliseconds(250), [&] {
+                return !SanctuaryToggle::Disabled(SanctuaryToggle::DrawPreparation);
+            });
             continue;
         }
         std::shared_ptr<Submission> target;

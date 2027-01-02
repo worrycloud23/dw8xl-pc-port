@@ -14,10 +14,17 @@ SLOTS = {
     'mount': ((11, 11, 10),) * 4,
     'weapon': ((9, 9, 8),) * 4,
 }
+# Verified native PS4 layouts allowed when importing/passing through DW8E models.
+# Dian Wei (U001), Zhang Fei (U012), Lu Bu (U016), and Han Dang (U070) have a 7th 2048x2048 BC1 slot.
+ALLOWED_SLOTS = {
+    'officer': (SLOTS['officer'], SLOTS['officer'] + ((11, 11, 10),)),
+    'mount': (SLOTS['mount'],),
+    'weapon': (SLOTS['weapon'],),
+}
 # Native PS4 shaders verified present in both DW8XL 1.00 and 1.04 eboots.
 PS4_SHADERS = frozenset((
-    'PBB-AN', 'PBAS-AN', 'PBB-ANbSss', 'PBB-ANSss',
-    'PBB-ACN', 'PBAS-ACN', 'PBB-ACcrNbSss',
+    'PBB', 'PBB-AN', 'PBAS-AN', 'PBB-ANbSss', 'PBB-ANSss',
+    'PBB-ACN', 'PBAS-ACN', 'PBB-ACcrNbSss', 'THAIR', 'SMTHAIR',
 ))
 # DW8XL PS4's skinning constant buffer holds at most 32 bone matrices per draw call.
 MAX_PS4_BONES = 32

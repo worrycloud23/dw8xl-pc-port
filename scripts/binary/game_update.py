@@ -7,10 +7,16 @@ a 47 GB game costs a handful of links. Names are matched without regard to case.
 """
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
-import mods
-from mods import is_link, make_link, remove_link
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+import mods  # noqa: E402
+from mods import is_link, make_link, remove_link  # noqa: E402
 
 
 def overlay(source, dest):

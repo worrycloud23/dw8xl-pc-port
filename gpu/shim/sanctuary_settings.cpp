@@ -128,13 +128,31 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "shadow_detail") {
         v.shadow_detail = std::clamp(i, 0, 2);
     } else if (key == "light_shadows") {
-        v.light_shadows = value.empty() || i != 0 ? 2 : 0; // 1 was "More samples" (v0.2.10-test1 to -test3)
+        v.light_shadows = value.empty() ? 1 : std::clamp(i, 0, 3);
     } else if (key == "game_ao") {
         v.game_ao = value.empty() || i != 0;
     } else if (key == "depth_of_field") {
         v.depth_of_field = value.empty() || i != 0;
     } else if (key == "dof_strength") {
         v.dof_strength = value.empty() ? 100 : std::clamp(i, 0, 100);
+    } else if (key == "low_vram") {
+        if (value == "auto" || value == "0" || value.empty()) {
+            v.low_vram = 0;
+        } else if (value == "off" || value == "1") {
+            v.low_vram = 1;
+        } else if (value == "on" || value == "2") {
+            v.low_vram = 2;
+        } else {
+            v.low_vram = std::clamp(i, 0, 2);
+        }
+    } else if (key == "texture_lod_bias") {
+        if (value.empty()) {
+            v.texture_lod_bias = 0;
+        } else if (f > 0.0f && f <= 2.0f && (value.find('.') != std::string::npos || i <= 2)) {
+            v.texture_lod_bias = std::clamp(int(f * 100.0f + 0.5f), 0, 150);
+        } else {
+            v.texture_lod_bias = std::clamp(i, 0, 150);
+        }
     } else if (key == "rcas_strength") {
         v.rcas_strength = SanctuaryGraphics::ParseRcasStrength(value.empty() ? -1 : i);
     } else if (key == "frames_queued") {
@@ -413,6 +431,10 @@ static void SaveOwnKeys(FILE* file) {
     std::fprintf(file, "game_ao=%d\n", int(v.game_ao.load()));
     std::fprintf(file, "shadow_detail=%d\n", v.shadow_detail.load());
     std::fprintf(file, "light_shadows=%d\n", v.light_shadows.load());
+    std::fprintf(file, "depth_of_field=%d\ndof_strength=%d\n",
+                 int(v.depth_of_field.load()), v.dof_strength.load());
+    std::fprintf(file, "low_vram=%d\ntexture_lod_bias=%d\n",
+                 v.low_vram.load(), v.texture_lod_bias.load());
     std::fprintf(file, "block_title_combo=%d\n", int(v.block_title_combo.load()));
     std::fprintf(file, "pad_speaker=%d\nmouse_camera=%d\n", v.pad_speaker.load(),
                  int(v.mouse_camera.load()));

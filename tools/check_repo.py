@@ -19,13 +19,15 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def check_syntax():
+    scripts_py = sorted(p for p in (ROOT / 'scripts').rglob('*.py') if '__pycache__' not in p.parts)
+    launcher_py = sorted(p for p in (ROOT / 'launcher').rglob('*.py') if '__pycache__' not in p.parts)
     files = [
         ROOT / 'run.py',
         ROOT / 'tools' / 'make_release.py',
         ROOT / 'tools' / 'make_linux_release.py',
         ROOT / 'tools' / 'check_repo.py',
-        *sorted((ROOT / 'scripts').glob('*.py')),
-        *sorted((ROOT / 'launcher').glob('*.py')),
+        *scripts_py,
+        *launcher_py,
         ROOT / 'launcher' / 'dw8xl_launcher.pyw',
     ]
     for path in files:
@@ -41,7 +43,8 @@ def check_i18n():
         sys.path.insert(0, str(launcher_dir))
     import i18n
     missing = {}
-    targets = [*sorted(launcher_dir.glob('*.py')), launcher_dir / 'dw8xl_launcher.pyw']
+    targets = [*sorted(p for p in launcher_dir.rglob('*.py') if '__pycache__' not in p.parts),
+               launcher_dir / 'dw8xl_launcher.pyw']
     for path in targets:
         if not path.is_file() or path.name == 'i18n.py':
             continue
@@ -70,6 +73,8 @@ def check_bundled_mods():
     scripts_dir = str(ROOT / 'scripts')
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+    import script_paths
+    script_paths.add_script_paths(ROOT / 'scripts')
     import mod_tool
     ok = True
     checked = 0

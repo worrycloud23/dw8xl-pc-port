@@ -11,6 +11,7 @@
 #include <xxhash.h>
 #include "video_core/amdgpu/liverpool.h"
 
+#include "sanctuary_settings.h"
 #include "sanctuary_toggles.h"
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -71,6 +72,17 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     }
 
     const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
+    {
+        constexpr u64 LowVramAutoThreshold = 4600ull << 20;
+        const int lv = SanctuarySettings::Get().low_vram.load(std::memory_order_relaxed);
+        const bool is_low_vram = (lv == 2) || (lv == 0 && device_local_memory > 0 &&
+                                               static_cast<u64>(device_local_memory) <= LowVramAutoThreshold);
+        SanctuarySettings::Get().low_vram_active.store(is_low_vram, std::memory_order_relaxed);
+        if (is_low_vram) {
+            std::printf("GPU: low-VRAM protection mode active (budget %.0f MiB)\n",
+                        device_local_memory / (1024.0 * 1024.0));
+        }
+    }
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
     const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
@@ -2216,7 +2228,11 @@ void TextureCache::GarbageCollectImages() {
         }();
         const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
         if (budget != 0) {
-            const auto marks = GcMarks::Compute(budget, usage, total_used_memory);
+            constexpr u64 LowVramAutoThreshold = 4600ull << 20;
+            const int lv = SanctuarySettings::Get().low_vram.load(std::memory_order_relaxed);
+            const bool is_low_vram = (lv == 2) || (lv == 0 && budget <= LowVramAutoThreshold);
+            SanctuarySettings::Get().low_vram_active.store(is_low_vram, std::memory_order_relaxed);
+            const auto marks = GcMarks::Compute(budget, usage, total_used_memory, is_low_vram);
             trigger_gc_memory = marks.trigger;
             pressure_gc_memory = marks.pressure;
             critical_gc_memory = marks.critical;

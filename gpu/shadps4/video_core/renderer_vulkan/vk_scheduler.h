@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -748,7 +749,117 @@ public:
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
             TraceDirectRecording(__builtin_return_address(0));
         }
+        InvalidateBindings();
         return current_cmdbuf;
+    }
+
+    /// sanctuary: per-render-pass graphics binding deduplication (cleared on pass end,
+    /// new command buffer, or direct CommandBuffer() access).
+    void InvalidateBindings() noexcept {
+        bound_state.graphics_pipeline = nullptr;
+        bound_state.has_index_buffer = false;
+        bound_state.has_vb = false;
+        bound_state.has_vi = false;
+    }
+
+    [[nodiscard]] bool NeedBindGraphicsPipeline(vk::Pipeline handle) noexcept {
+        if (bound_state.graphics_pipeline == handle) {
+            return false;
+        }
+        bound_state.graphics_pipeline = handle;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedBindIndexBuffer(vk::Buffer handle, vk::DeviceSize offset,
+                                            vk::IndexType type) noexcept {
+        if (bound_state.has_index_buffer && bound_state.index_buffer == handle &&
+            bound_state.index_offset == offset && bound_state.index_type == type) {
+            return false;
+        }
+        bound_state.index_buffer = handle;
+        bound_state.index_offset = offset;
+        bound_state.index_type = type;
+        bound_state.has_index_buffer = true;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedSetVertexInput(
+        std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+        std::span<const vk::VertexInputAttributeDescription2EXT> attribs) noexcept {
+        if (bindings.size() > bound_state.vi_bindings.capacity() ||
+            attribs.size() > bound_state.vi_attribs.capacity()) {
+            bound_state.has_vi = false;
+            return true;
+        }
+        bool same = bound_state.has_vi && bound_state.vi_bindings.size() == bindings.size() &&
+                    bound_state.vi_attribs.size() == attribs.size();
+        if (same) {
+            for (size_t i = 0; i < bindings.size(); ++i) {
+                const auto& a = bound_state.vi_bindings[i];
+                const auto& b = bindings[i];
+                if (a.binding != b.binding || a.stride != b.stride ||
+                    a.inputRate != b.inputRate || a.divisor != b.divisor) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) {
+            for (size_t i = 0; i < attribs.size(); ++i) {
+                const auto& a = bound_state.vi_attribs[i];
+                const auto& b = attribs[i];
+                if (a.location != b.location || a.binding != b.binding || a.format != b.format ||
+                    a.offset != b.offset) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) {
+            return false;
+        }
+        bound_state.vi_bindings.assign(bindings.begin(), bindings.end());
+        bound_state.vi_attribs.assign(attribs.begin(), attribs.end());
+        bound_state.has_vi = true;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedBindVertexBuffers(u32 count, const vk::Buffer* buffers,
+                                             const vk::DeviceSize* offsets,
+                                             const vk::DeviceSize* sizes,
+                                             const vk::DeviceSize* strides,
+                                             bool dynamic_input) noexcept {
+        if (count > 32) {
+            bound_state.has_vb = false;
+            return true;
+        }
+        bool same = bound_state.has_vb && bound_state.vb_dynamic_input == dynamic_input &&
+                    bound_state.vb_count == count;
+        if (same) {
+            same = std::memcmp(bound_state.vb_handles.data(), buffers,
+                               count * sizeof(vk::Buffer)) == 0 &&
+                   std::memcmp(bound_state.vb_offsets.data(), offsets,
+                               count * sizeof(vk::DeviceSize)) == 0;
+            if (same && !dynamic_input) {
+                same = std::memcmp(bound_state.vb_sizes.data(), sizes,
+                                   count * sizeof(vk::DeviceSize)) == 0 &&
+                       std::memcmp(bound_state.vb_strides.data(), strides,
+                                   count * sizeof(vk::DeviceSize)) == 0;
+            }
+        }
+        if (same) {
+            return false;
+        }
+        std::memcpy(bound_state.vb_handles.data(), buffers, count * sizeof(vk::Buffer));
+        std::memcpy(bound_state.vb_offsets.data(), offsets, count * sizeof(vk::DeviceSize));
+        if (!dynamic_input) {
+            std::memcpy(bound_state.vb_sizes.data(), sizes, count * sizeof(vk::DeviceSize));
+            std::memcpy(bound_state.vb_strides.data(), strides, count * sizeof(vk::DeviceSize));
+        }
+        bound_state.vb_count = count;
+        bound_state.vb_dynamic_input = dynamic_input;
+        bound_state.has_vb = true;
+        return true;
     }
 
     /// SANCTUARY_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
@@ -940,6 +1051,23 @@ private:
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
+    struct BoundState {
+        vk::Pipeline graphics_pipeline{};
+        vk::Buffer index_buffer{};
+        vk::DeviceSize index_offset{};
+        vk::IndexType index_type{};
+        bool has_index_buffer{false};
+        u32 vb_count{0};
+        std::array<vk::Buffer, 32> vb_handles{};
+        std::array<vk::DeviceSize, 32> vb_offsets{};
+        std::array<vk::DeviceSize, 32> vb_sizes{};
+        std::array<vk::DeviceSize, 32> vb_strides{};
+        bool vb_dynamic_input{false};
+        bool has_vb{false};
+        boost::container::static_vector<vk::VertexInputBindingDescription2EXT, 32> vi_bindings{};
+        boost::container::static_vector<vk::VertexInputAttributeDescription2EXT, 32> vi_attribs{};
+        bool has_vi{false};
+    } bound_state{};
     SubmitFunc on_submit{};
     CmdbufHook before_end{};
     CmdbufHook after_begin{};

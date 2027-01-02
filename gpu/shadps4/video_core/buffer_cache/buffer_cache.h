@@ -256,6 +256,17 @@ private:
     std::unordered_set<VAddr> share_refused;           ///< region starts not to share again
     u64 shared_bytes{};
     std::optional<std::pair<const Buffer*, u64>> SharedBinding(VAddr device_addr, u64 size);
+    void PublishSharedSnapshotLocked();
+    struct SharedFastEntry {
+        VAddr start{};
+        VAddr end{};
+        VAddr buffer_cpu_addr{};
+        const Buffer* buffer{};
+    };
+    static constexpr size_t MaxFastSharedRegions = 64;
+    std::array<SharedFastEntry, MaxFastSharedRegions> shared_fast{};
+    std::atomic<u32> shared_fast_count{0}; // > MaxFastSharedRegions falls back to shared_mutex
+    std::atomic<u64> shared_seq{0};        // seqlock: odd while updating, even when stable
     bool OverlapsShared(VAddr device_addr, u64 size);
     bool MakeShared(VAddr device_addr, u64 size);
     void DropShared(VAddr start, VAddr end);

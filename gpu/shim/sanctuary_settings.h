@@ -111,13 +111,23 @@ struct Values {
     /// soldiers' low-detail models, small props) out of the shadow map, which saves CPU time on
     /// both draw threads and GPU time (Rasterizer::Dw8ShadowSkip). Live.
     std::atomic<int> shadow_detail{0};
-    /// DW8XL point light shadows (dw8xl.ini `light_shadows`, GitHub #46): 0 the game's (few samples and
-    /// a visible dither), 2 (default) more samples averaged over 2x2 pixels (Dw8LightShadowPass). Live.
-    std::atomic<int> light_shadows{2};
+    /// DW8XL point light shadows (dw8xl.ini `light_shadows`, GitHub #46):
+    /// 0 original penumbra, 1 smooth + fast (skips small casters < 1500 indices in 256x256 fire cubes),
+    /// 2 smooth (full casters), 3 off (clears each fire cube face once and skips all fire shadow draws,
+    /// keeping fire light illumination). Live.
+    std::atomic<int> light_shadows{1};
     /// DW8XL depth of field (dw8xl.ini `depth_of_field`, `dof_strength` in percent): scales the
-    /// circle of confusion the game writes (vk_pipeline_cache.cpp Dw8DofCocScale). At start.
+    /// circle of confusion the game writes (vk_pipeline_cache.cpp Dw8DofCocScale). Live.
     std::atomic<bool> depth_of_field{true};
     std::atomic<int> dof_strength{100};
+    /// Low-VRAM protection (dw8xl.ini `low_vram`): 0 auto (on when VRAM budget <= 4.5 GiB),
+    /// 1 off, 2 on. Tightens texture GC marks, shrinks stream buffer to 64 MiB at start, and
+    /// applies a mild +0.5 scene texture LOD bias when texture_lod_bias is 0. Live (except stream size).
+    std::atomic<int> low_vram{0};
+    std::atomic<bool> low_vram_active{false}; ///< runtime-computed effective state
+    /// Extra 3D-scene texture LOD bias in hundredths (dw8xl.ini `texture_lod_bias`: 0, 50, 100, 150
+    /// for 0.0, +0.5, +1.0, +1.5; float values <= 2.0 are also accepted on load). Live.
+    std::atomic<int> texture_lod_bias{0};
     std::atomic<int> rcas_strength{75};
     /// Set by the presenter: sharpening ran on the last frame (it needs FSR 1 when the game's
     /// image is smaller than the window).

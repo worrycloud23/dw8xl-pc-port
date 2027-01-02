@@ -1,7 +1,7 @@
 # Officer & Weapon ↔ LINKDATA Slot Reference
 
 > Verified from `UpdateData/PATCH/DATA/UnitModelRsc.bin`, `LINKDATA0..3.IDX`, `LINKDATA` slot 1, and 1.04 `PATCH/DATA/`.
-> Quick CLI lookup: `python scripts/mod_tool.py lookup <query>` (supports English/Chinese names, `U081`, `W081`, or slot numbers; add `--json` for scripts/agents).
+> Quick CLI lookup: `python scripts/modding/mod_tool.py lookup <query>` (supports English/Chinese names, `U081`, `W081`, or slot numbers; add `--json` for scripts/agents).
 
 ## Placement Rules
 

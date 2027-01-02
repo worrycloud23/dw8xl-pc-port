@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -394,8 +396,14 @@ private:
     /// sanctuary (GitHub #41): the game's own AO draw or its copy back into the lighting, skipped
     /// while the menu's "Game ambient occlusion" is off.
     bool Dw8GameAoDraw(const GraphicsPipeline* pipeline);
-    /// sanctuary (GitHub #42): a small shadow caster left out at the menu's lower shadow detail.
-    bool Dw8ShadowSkip() const;
+    /// sanctuary: skips DW8XL's half-res DOF bokeh gather pass (973e17d4) after clearing its
+    /// target once with zero CoC when Depth of Field is turned off.
+    bool Dw8DofSkip(const GraphicsPipeline* pipeline);
+    /// sanctuary (GitHub #42): a small shadow caster left out at the menu's lower shadow detail,
+    /// or fire/brazier cube shadow draws/clears skipped by `light_shadows`.
+    bool Dw8ShadowSkip();
+    std::unordered_set<VAddr> dw8_fire_cleared; ///< 256x256 fire cube faces already cleared when off
+    std::unordered_set<VAddr> dw8_dof_blur_cleared; ///< DOF blur targets already cleared with CoC=0
     VAddr dw8_ao_skipped_target = 0; ///< target of the AO draw just skipped
     /// sanctuary (#21 bisect): the shader pairs already reported as kept off the jitter.
     std::vector<std::pair<u64, u64>> no_jitter_logged;

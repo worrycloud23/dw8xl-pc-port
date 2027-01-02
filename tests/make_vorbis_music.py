@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(Path(__file__).resolve().parents[1] / 'scripts')
 import steam_dlc as dlc  # noqa: E402
 
 

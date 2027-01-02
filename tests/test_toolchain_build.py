@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 
 import runtime_install  # noqa: E402
 import toolchain  # noqa: E402

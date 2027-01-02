@@ -16,7 +16,13 @@ import hashlib
 from pathlib import Path
 import struct
 import sys
-from prepare import span, unpack
+
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+from prepare import span, unpack  # noqa: E402
 
 try:
     import iced_x86
@@ -177,7 +183,7 @@ def fixture_code():
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('boot', type=Path)
-    p.add_argument('--out', type=Path, default=Path(__file__).resolve().parent.parent / 'out')
+    p.add_argument('--out', type=Path, default=Path(__file__).resolve().parents[2] / 'out')
     a = p.parse_args(argv)
     try:
         if iced_x86 is None:

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <mutex>
@@ -15,6 +17,7 @@
 #include <unordered_set>
 #include "sanctuary_threads.h"
 
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/thread.h"
 #include "common/io_file.h"
@@ -508,10 +511,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                     same_spirv ? " (SANCTUARY_SAME_SPIRV)" : "");
     }
 
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+    LoadDriverPipelineCache();
     // sanctuary: the compiler threads always exist; the in-game menu switches async compilation live
     // (SanctuarySettings::async_shaders, SANCTUARY_ASYNC_SHADERS at start).
     {
@@ -538,6 +538,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 PipelineCache::~PipelineCache() {
     StopWarmUp();
     FinishCompilations();
+    SaveDriverPipelineCache();
 }
 
 // sanctuary: shader/pipeline compile time on the GPU thread, reported by SANCTUARY_FRAME_STATS.
@@ -868,6 +869,100 @@ bool PipelineCache::AsyncCompilation() const {
     constexpr u32 LightFrameDraws = 200;
     return compiler && SanctuarySettings::Get().async_shaders.load(std::memory_order_relaxed) &&
            g_sanctuary_last_frame_draws.load(std::memory_order_relaxed) >= LightFrameDraws;
+}
+
+namespace {
+std::filesystem::path DriverPipelineCachePath() {
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+           Common::ElfInfo::Instance().GameSerial() / "driver.vkcache";
+}
+} // namespace
+
+void PipelineCache::LoadDriverPipelineCache() {
+    constexpr uintmax_t MaxDriverCacheBytes = 256ull * 1024 * 1024;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        std::error_code ec;
+        const auto path = DriverPipelineCachePath();
+        const auto size = std::filesystem::is_regular_file(path, ec)
+                              ? std::filesystem::file_size(path, ec)
+                              : 0;
+        if (!ec && size > 0 && size <= MaxDriverCacheBytes) {
+            std::ifstream in{path, std::ios::binary};
+            std::vector<u8> data(static_cast<size_t>(size));
+            if (in && in.read(reinterpret_cast<char*>(data.data()),
+                              static_cast<std::streamsize>(data.size()))) {
+                vk::PipelineCacheCreateInfo info{
+                    .initialDataSize = data.size(),
+                    .pInitialData = data.data(),
+                };
+                auto [result, loaded] = instance.GetDevice().createPipelineCacheUnique(info);
+                if (result == vk::Result::eSuccess) {
+                    pipeline_cache = std::move(loaded);
+                    saved_driver_cache_size = data.size();
+                    std::printf("GPU: loaded driver pipeline cache (%.2f MB)\n",
+                                data.size() / (1024.0 * 1024.0));
+                    return;
+                }
+                LOG_WARNING(Render_Vulkan,
+                            "Driver pipeline cache load failed ({}); starting fresh",
+                            vk::to_string(result));
+            }
+        }
+    }
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+               vk::to_string(cache_result));
+    pipeline_cache = std::move(cache);
+}
+
+void PipelineCache::SaveDriverPipelineCache() {
+    if (!EmulatorSettings.IsPipelineCacheEnabled() || !pipeline_cache) {
+        return;
+    }
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (result != vk::Result::eSuccess || data.empty() || data.size() == saved_driver_cache_size) {
+        return;
+    }
+    const auto path = DriverPipelineCachePath();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        LOG_WARNING(Render_Vulkan, "Failed to create driver cache directory: {}", ec.message());
+        return;
+    }
+    auto tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
+        if (!out || !out.write(reinterpret_cast<const char*>(data.data()),
+                               static_cast<std::streamsize>(data.size()))) {
+            LOG_WARNING(Render_Vulkan, "Failed to write driver pipeline cache: {}",
+                        tmp.string());
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        out.flush();
+        if (!out) {
+            LOG_WARNING(Render_Vulkan, "Failed to flush driver pipeline cache: {}",
+                        tmp.string());
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code remove_ec;
+        std::filesystem::remove(path, remove_ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+    }
+    if (ec) {
+        LOG_WARNING(Render_Vulkan, "Failed to replace driver pipeline cache: {}", ec.message());
+        std::error_code cleanup_ec;
+        std::filesystem::remove(tmp, cleanup_ec);
+        return;
+    }
+    saved_driver_cache_size = data.size();
 }
 
 void PipelineCache::SeedWorkerCaches() {
@@ -1204,6 +1299,24 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     key.alpha_to_src1 = !skip_cb_binding && AlphaToSrc1(regs, key.color_buffers[0]);
 
+    // SANCTUARY_MOTION_SELECT_LOG=1: each G-buffer vertex shader once, with its buffer sizes
+    // and the selection, to find animated models that the size rule leaves out.
+    static const bool select_log = [] {
+        const char* value = std::getenv("SANCTUARY_MOTION_SELECT_LOG");
+        return value && value[0] == '1';
+    }();
+    // Keep the old broad path available for visual A/B tests.
+    static const bool all_motion = [] {
+        const char* value = std::getenv("SANCTUARY_OBJECT_MOTION_ALL");
+        return value && value[0] == '1';
+    }();
+    // DW8XL: every G-buffer draw (soldiers and the hero are skinned with buffers of many
+    // sizes; the scenery is cheap to keep). Select motion before the first stage lookup
+    // so we do not refresh every stage twice per G-buffer draw.
+    if (motion_possible && !select_log && (all_motion || Dw8Layout())) {
+        sel.motion = true;
+    }
+
     // Compile and bind shader stages
     if (key_start) {
         CpuProfile::Add(CpuProfile::KeyRegs, __rdtsc() - key_start);
@@ -1211,7 +1324,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     if (!RefreshGraphicsStages(sel)) {
         return false;
     }
-    if (motion_possible) {
+    if (motion_possible && !sel.motion) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
         if (vs) {
             // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
@@ -1227,12 +1340,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                 }
             }
         }
-        // SANCTUARY_MOTION_SELECT_LOG=1: each G-buffer vertex shader once, with its buffer sizes
-        // and the selection, to find animated models that the size rule leaves out.
-        static const bool select_log = [] {
-            const char* value = std::getenv("SANCTUARY_MOTION_SELECT_LOG");
-            return value && value[0] == '1';
-        }();
         if (select_log && vs) {
             std::string sizes;
             for (const auto& resource : vs->buffers) {
@@ -1249,13 +1356,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             sel.motion ? "ON " : "off", sizes.c_str());
             }
         }
-        // Keep the old broad path available for visual A/B tests.
-        static const bool all_motion = [] {
-            const char* value = std::getenv("SANCTUARY_OBJECT_MOTION_ALL");
-            return value && value[0] == '1';
-        }();
-        // DW8XL: every G-buffer draw (soldiers and the hero are skinned with buffers of many
-        // sizes; the scenery is cheap to keep).
         if (all_motion || Dw8Layout()) {
             sel.motion = true;
         }

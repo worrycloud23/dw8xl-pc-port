@@ -24,11 +24,17 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import urllib.request
 import zipfile
 from pathlib import Path
 
-import portable_msvc
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+import portable_msvc  # noqa: E402
 
 try:
     from i18n import tr          # launcher/i18n.py: the launcher's UI language
@@ -242,7 +248,7 @@ def compile_bridge(msvc, sdk, vulkan, bridge, out, log=print):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--data', type=Path, required=True, help='the data folder (UserData)')
-    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parent.parent,
+    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2],
                         help='the source tree or the release source zip')
     parser.add_argument('--mirror', choices=sorted(MIRRORS), default='ghfast')
     parser.add_argument('--install', type=Path, help='copy the DLLs into this folder (Runtime/bin)')

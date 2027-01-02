@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'launcher'))
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 sys.path.insert(0, str(ROOT / 'tools'))
 
 import check_repo  # noqa: E402

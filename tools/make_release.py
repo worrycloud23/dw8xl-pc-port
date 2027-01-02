@@ -25,6 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 import runtime_install  # noqa: E402
 import toolchain  # noqa: E402
 
@@ -37,10 +39,11 @@ EXTRA_PACKAGES = ['cryptography', 'PIL', 'iced_x86']
 
 
 def script_imports():
-    """Top-level modules imported by run.py and scripts/*.py that are not scripts themselves."""
-    own = {p.stem for p in (ROOT / 'scripts').glob('*.py')} | {'run'}
+    """Top-level modules imported by run.py and scripts/**/*.py that are not scripts themselves."""
+    script_files = sorted(p for p in (ROOT / 'scripts').rglob('*.py') if '__pycache__' not in p.parts)
+    own = {p.stem for p in script_files} | set(script_paths.SCRIPT_SUBDIRS) | {'run'}
     names = set()
-    for path in [ROOT / 'run.py', *(ROOT / 'scripts').glob('*.py')]:
+    for path in [ROOT / 'run.py', *script_files]:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if isinstance(node, ast.Import):
                 names.update(a.name for a in node.names)
@@ -64,9 +67,10 @@ def build_launcher(python, out):
     env = dict(os.environ)
     if base and (Path(base) / 'Library' / 'bin').is_dir():
         env['PATH'] = str(Path(base) / 'Library' / 'bin') + os.pathsep + env.get('PATH', '')
+    script_path_args = [arg for d in script_paths.script_dirs(ROOT / 'scripts') for arg in ('--paths', str(d))]
     subprocess.run([python, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
                     '--name', 'DW8XL', '--icon', str(ROOT / 'launcher' / 'dw8xl.ico'),
-                    '--paths', str(ROOT / 'scripts'), '--paths', str(ROOT / 'launcher'), '--distpath', str(out), '--workpath', str(work / 'build'),
+                    *script_path_args, '--paths', str(ROOT / 'launcher'), '--distpath', str(out), '--workpath', str(work / 'build'),
                     '--specpath', str(work), *hidden, *collect,
                     str(ROOT / 'launcher' / 'dw8xl_launcher.pyw')], check=True, env=env)
 

@@ -308,6 +308,24 @@ void SliderRow(const char* label, std::atomic<int>& value, int lo, int hi, const
     ImGui::PopID();
 }
 
+void DofStrengthRow(std::atomic<int>& value) {
+    Row("Depth of field strength");
+    static int drag_val = -1;
+    int v = (drag_val >= 0) ? drag_val : value.load();
+    const bool changed = ImGui::SliderInt("##value", &v, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemActive()) {
+        drag_val = v;
+    } else if (drag_val >= 0) {
+        const int snapped = std::clamp(((drag_val + 2) / 5) * 5, 0, 100);
+        drag_val = -1;
+        Store(value, snapped, true);
+    } else if (changed || ImGui::IsItemDeactivatedAfterEdit()) {
+        Store(value, std::clamp(v, 0, 100), true);
+    }
+    Help("Applied in 5% steps when released so dragging does not stutter.");
+    ImGui::PopID();
+}
+
 const char* UpscalerLabel(int upscaler) {
     return upscaler == SanctuarySettings::UpscalerOff ? ""
                                                       : SanctuarySettings::UpscalerDisplayName(upscaler);
@@ -507,13 +525,32 @@ void ImageTab() {
             static const char* const shadow_labels[] = {"Original", "Medium", "Low"};
             static const int shadow_values[] = {0, 1, 2};
             ChoiceRow("Shadow detail", s.shadow_detail, shadow_labels, shadow_values, 3,
-                      "Medium and Low leave small objects (distant soldiers, small props) out of the "
-                      "shadows: less CPU and GPU work in big battles. Low drops more.");
-            static const char* const light_labels[] = {"Original", "Smooth"};
-            static const int light_values[] = {0, 2};
-            ChoiceRow("Fire light shadows", s.light_shadows, light_labels, light_values, 2,
-                      "Shadows from fires and lamps. The game's show a grid of dots on bright "
-                      "characters; Smooth removes it, for some GPU time.");
+                      "Medium and Low leave small objects (distant soldiers, small props) out of "
+                      "both sun and fire shadows: less CPU and GPU work in big battles. Low drops more.");
+            static const char* const light_labels[] = {
+                "Smooth (Fast)", "Smooth (Full)", "Original", "Off (Keep fire light)"};
+            static const int light_values[] = {1, 2, 0, 3};
+            ChoiceRow("Fire light shadows", s.light_shadows, light_labels, light_values, 4,
+                      "Shadows from braziers and lamps. Smooth (Fast) removes dots and skips small "
+                      "soldier shadows in fires for much higher FPS; Off skips all fire shadow passes "
+                      "while keeping fire lighting.");
+            CheckRow("Depth of field", s.depth_of_field,
+                     "Global blur of far/near background (0-100%). The game's own Display Settings "
+                     "toggle (requires 1.04 update) turns off battle blur only while keeping cutscenes.");
+            ImGui::BeginDisabled(!s.depth_of_field);
+            DofStrengthRow(s.dof_strength);
+            ImGui::EndDisabled();
+            static const char* const vram_labels[] = {"Auto (<=4GB)", "Off", "On"};
+            static const int vram_values[] = {0, 1, 2};
+            ChoiceRow("Low-VRAM mode", s.low_vram, vram_labels, vram_values, 3,
+                      "Protects 4GB GPUs by evicting unused textures earlier, shrinking the stream "
+                      "buffer on restart, and applying a mild 3D texture LOD bias (+0.5) when LOD bias is Default.");
+            static const char* const lod_labels[] = {
+                "Default", "+0.5 (Light)", "+1.0 (Medium)", "+1.5 (Strong)"};
+            static const int lod_values[] = {0, 50, 100, 150};
+            ChoiceRow("Texture LOD bias", s.texture_lod_bias, lod_labels, lod_values, 4,
+                      "Shifts 3D scene texture mip levels to reduce VRAM usage and bandwidth on "
+                      "older or 4GB GPUs. UI, text, and shadows are unaffected.");
         } else {
             static const char* const gtao_labels[] = {"Off (game SSAO)", "Low", "High"};
             static const int gtao_values[] = {SanctuarySettings::GtaoOff, SanctuarySettings::GtaoLow,

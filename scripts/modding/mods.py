@@ -17,9 +17,22 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+
 # A module flag, not os.name at call time: tests simulate Windows by patching this alone (patching
 # os.name itself makes pathlib build Windows paths on Python 3.13+).
 WINDOWS = os.name == 'nt'
+TEXTURE_EXTS = ('.dds', '.png')
+TABLE_VALUE_FMTS = {
+    'u8': 'B', 'u16': 'H', 'u32': 'I', 'u64': 'Q',
+    'i8': 'b', 'i16': 'h', 'i32': 'i', 'i64': 'q',
+    'f32': 'f', 'f64': 'd',
+}
+_TABLE_NAME_RE = re.compile(r'^(LINKDATA[123]?)_(\d+)(?:[_\-].*)?$', re.IGNORECASE)
 
 
 def child(folder, name):
@@ -242,7 +255,7 @@ def patch_files(folder):
 
 
 def texture_dir(folder):
-    """<mod>/textures folder (with single wrapper support) if it contains at least one .dds file."""
+    """<mod>/textures folder (with single wrapper support) if it contains at least one .dds or .png file."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
@@ -253,18 +266,18 @@ def texture_dir(folder):
         for entry in found.iterdir():
             if _is_unsafe_link(entry):
                 raise ValueError(f'Mod links are unsupported: {entry}')
-            if entry.is_file() and entry.suffix.casefold() == '.dds':
+            if entry.is_file() and entry.suffix.casefold() in TEXTURE_EXTS:
                 return found
     inner = _single_wrapper(folder)
     return texture_dir(inner) if inner else None
 
 
 def texture_files(folder):
-    """Sorted list of .dds replacement files inside <mod>/textures/."""
+    """Sorted list of .dds / .png replacement files inside <mod>/textures/."""
     found = texture_dir(folder)
     if not found:
         return []
-    return sorted((f for f in found.iterdir() if f.is_file() and f.suffix.casefold() == '.dds'),
+    return sorted((f for f in found.iterdir() if f.is_file() and f.suffix.casefold() in TEXTURE_EXTS),
                   key=lambda f: f.name.casefold())
 
 
@@ -340,10 +353,29 @@ def detect_koei_compressed(path):
     return file_size, 0
 
 
+def _convert_png_cached(src, cache_dir):
+    """Converts a PNG texture to BC3 .dds bytes cached by (path, mtime_ns, size)."""
+    import hashlib
+    st = src.stat()
+    digest = hashlib.sha256(f'{src.resolve()}|{st.st_mtime_ns}|{st.st_size}'.encode('utf-8')).hexdigest()[:24]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f'{digest}.dds'
+    if cached.is_file():
+        return cached
+    script_paths.add_script_paths()
+    import steam_media
+    dds_bytes = steam_media.encode_dds_bytes(src)
+    tmp = cached.with_name(f'{cached.name}.tmp.{os.getpid()}')
+    tmp.write_bytes(dds_bytes)
+    os.replace(tmp, cached)
+    return cached
+
+
 def prepare_texture_packs(root, names, out_dir, winners=None, game=None):
     """Return texture folders for SANCTUARY_TEXTURE_PACKS in load order.
-    When `winners` selects a specific mod for any colliding .dds filename, materialize only
-    those winning files into `out_dir` and append it last so per-texture choices win."""
+    - Converts winning .png textures to DX9 DXT5 .dds into `out_dir` (cached across launches).
+    - When `winners` selects a specific mod for any colliding texture hash (`.dds` or `.png`),
+      materializes that winner into `out_dir` and appends it last so per-texture choices win."""
     root = Path(root)
     dirs = []
     owners = {}
@@ -354,33 +386,362 @@ def prepare_texture_packs(root, names, out_dir, winners=None, game=None):
             continue
         if not found:
             continue
-        dirs.append(found)
+        if any(f.suffix.casefold() == '.dds' for f in texture_files(root / name)):
+            dirs.append(found)
+        # Within one mod, prefer .dds over .png if both exist for the same stem.
+        per_mod = {}
         for tex in texture_files(root / name):
-            owners.setdefault(tex.name.casefold(), []).append((name, tex))
+            stem_key = tex.stem.casefold()
+            prev = per_mod.get(stem_key)
+            if prev is None or tex.suffix.casefold() == '.dds':
+                per_mod[stem_key] = tex
+        for stem_key, tex in per_mod.items():
+            owners.setdefault(stem_key, []).append((name, tex))
     out_dir = Path(out_dir)
     shutil.rmtree(out_dir, ignore_errors=True)
-    if winners:
-        overrides = []
-        for tex_key, entries in sorted(owners.items()):
-            if len(entries) < 2:
-                continue
-            label = f'textures/{entries[-1][1].name}'
-            mod_names = [m for m, _ in entries]
+    cache_dir = out_dir.parent / 'png-dds-cache'
+    materialized = []
+    for stem_key, entries in sorted(owners.items()):
+        mod_names = [m for m, _ in entries]
+        label = f'textures/{entries[-1][1].stem.lower()}.dds'
+        if len(entries) >= 2:
             win = resolved_winner(label, mod_names, winners)
-            if win and win != mod_names[-1]:
-                src = next(p for m, p in entries if m == win)
-                overrides.append((src.name, src))
-        if overrides:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for fname, src in overrides:
-                make_link(out_dir / fname, src)
-            dirs.append(out_dir)
+            src = next(p for m, p in reversed(entries) if m == win)
+            is_explicit_override = (win != mod_names[-1])
+        else:
+            src = entries[0][1]
+            is_explicit_override = False
+        if src.suffix.casefold() == '.png':
+            try:
+                cached = _convert_png_cached(src, cache_dir)
+                materialized.append((f'{src.stem}.dds', cached))
+            except (OSError, ValueError) as err:
+                print(f'Mods: skipping invalid PNG texture {src}: {err}', file=sys.stderr)
+        elif is_explicit_override:
+            materialized.append((src.name, src))
+    if materialized:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for fname, src in materialized:
+            make_link(out_dir / fname, src)
+        dirs.append(out_dir)
     return dirs
 
 
-def write_linkdata_manifest(root, names, manifest_path, winners=None):
+def addcont_entries(folder):
+    """[(label, path)] for <mod>/addcont/<16-char-label>/ directories (single wrapper supported)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    found = child(folder, 'addcont')
+    if found.is_dir():
+        if _is_unsafe_link(found):
+            raise ValueError(f'Mod links are unsupported: {found}')
+        entries = []
+        for entry in sorted(found.iterdir(), key=lambda p: p.name.casefold()):
+            if _is_unsafe_link(entry):
+                raise ValueError(f'Mod links are unsupported: {entry}')
+            if entry.is_dir() and len(entry.name) == 16:
+                entries.append((entry.name, entry))
+        if entries:
+            return entries
+    inner = _single_wrapper(folder)
+    return addcont_entries(inner) if inner else []
+
+
+def prepare_addcont_dir(root, names, out_dir, winners=None):
+    """Materializes winning <mod>/addcont/<16-char-label>/ folders into `out_dir`.
+    Returns (count, out_dir) when at least one add-on folder exists, else (0, None)."""
+    root = Path(root)
+    by_label = {}
+    for name in names:
+        try:
+            entries = addcont_entries(root / name)
+        except (OSError, ValueError):
+            continue
+        for label, src in entries:
+            by_label.setdefault(label, []).append((name, src))
+    out_dir = Path(out_dir)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    if not by_label:
+        return 0, None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for label, entries in sorted(by_label.items()):
+        mod_names = [m for m, _ in entries]
+        win = resolved_winner(f'addcont/{label}', mod_names, winners)
+        src = next(p for m, p in reversed(entries) if m == win)
+        dst = out_dir / label
+        try:
+            make_link(dst, src)
+        except (OSError, ValueError):
+            shutil.copytree(src, dst)
+    return len(by_label), out_dir
+
+
+def table_patch_files(folder):
+    """Sorted list of declarative table patch files (<mod>/tables/*.json)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    found = child(folder, 'tables')
+    if found.is_dir():
+        if _is_unsafe_link(found):
+            raise ValueError(f'Mod links are unsupported: {found}')
+        files = []
+        for entry in sorted(found.iterdir(), key=lambda p: p.name.casefold()):
+            if _is_unsafe_link(entry):
+                raise ValueError(f'Mod links are unsupported: {entry}')
+            if entry.is_file() and entry.suffix.casefold() == '.json':
+                files.append(entry)
+        if files:
+            return files
+    inner = _single_wrapper(folder)
+    return table_patch_files(inner) if inner else []
+
+
+def _parse_int_field(raw, field_name):
+    if isinstance(raw, bool):
+        raise ValueError(f'{field_name} must be an integer')
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        return int(text, 0)
+    raise ValueError(f'{field_name} must be an integer or hex string')
+
+
+def _encode_table_value(kind, raw, endian='<'):
+    kind = str(kind or '').strip().lower()
+    if kind == 'bytes':
+        if isinstance(raw, str):
+            hex_text = raw.replace(' ', '').replace('_', '').replace('-', '')
+            if hex_text.lower().startswith('0x'):
+                hex_text = hex_text[2:]
+            return bytes.fromhex(hex_text)
+        if isinstance(raw, list):
+            return bytes(int(x) & 0xFF for x in raw)
+        raise ValueError('bytes value must be a hex string or list of ints')
+    if kind not in TABLE_VALUE_FMTS:
+        raise ValueError(f'Unsupported table value type {kind!r}')
+    fmt = endian + TABLE_VALUE_FMTS[kind]
+    if kind in ('f32', 'f64'):
+        if isinstance(raw, bool):
+            raise ValueError(f'{kind} value must be numeric')
+        return struct.pack(fmt, float(raw))
+    return struct.pack(fmt, _parse_int_field(raw, f'{kind} value'))
+
+
+def parse_table_patch(path):
+    """Parses a declarative <mod>/tables/*.json binary patch file."""
+    path = Path(path)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError(f'{path.name}: table patch must be a JSON object')
+    pack_raw = data.get('pack')
+    slot_raw = data.get('slot')
+    if pack_raw is None or slot_raw is None:
+        m = _TABLE_NAME_RE.match(path.stem)
+        if m:
+            if pack_raw is None:
+                pack_raw = m.group(1)
+            if slot_raw is None:
+                slot_raw = int(m.group(2))
+    if not isinstance(pack_raw, str) or pack_raw.strip().casefold() not in LINKDATA_PACKS:
+        raise ValueError(f'{path.name}: missing or invalid "pack" (expected LINKDATA..LINKDATA3)')
+    pack_index = LINKDATA_PACKS[pack_raw.strip().casefold()]
+    if slot_raw is None:
+        raise ValueError(f'{path.name}: missing "slot"')
+    slot = _parse_int_field(slot_raw, 'slot')
+    if slot < 0:
+        raise ValueError(f'{path.name}: slot must be >= 0 (got {slot})')
+    raw_writes = data.get('writes')
+    if not isinstance(raw_writes, list) or not raw_writes:
+        raise ValueError(f'{path.name}: "writes" must be a non-empty list')
+    writes = []
+    for idx, item in enumerate(raw_writes):
+        if not isinstance(item, dict):
+            raise ValueError(f'{path.name}: writes[{idx}] must be an object')
+        if 'offset' not in item or 'type' not in item or 'value' not in item:
+            raise ValueError(f'{path.name}: writes[{idx}] requires offset, type, and value')
+        endian_raw = str(item.get('endian') or 'little').strip().lower()
+        if endian_raw in ('little', 'le', '<'):
+            endian = '<'
+        elif endian_raw in ('big', 'be', '>'):
+            endian = '>'
+        else:
+            raise ValueError(f'{path.name}: writes[{idx}] invalid endian {endian_raw!r}')
+        offset = _parse_int_field(item['offset'], f'writes[{idx}].offset')
+        if offset < 0:
+            raise ValueError(f'{path.name}: writes[{idx}].offset must be >= 0')
+        payload = _encode_table_value(item['type'], item['value'], endian)
+        if not payload:
+            raise ValueError(f'{path.name}: writes[{idx}] produced empty payload')
+        expect = None
+        if 'expect' in item and item['expect'] is not None:
+            expect = _encode_table_value(item['type'], item['expect'], endian)
+            if len(expect) != len(payload):
+                raise ValueError(f'{path.name}: writes[{idx}] expect length differs from value length')
+        writes.append((offset, payload, expect))
+    return {
+        'pack_index': pack_index,
+        'pack_name': LINKDATA_NAMES[pack_index],
+        'slot': slot,
+        'writes': writes,
+        'path': path,
+    }
+
+
+def _read_game_slot_unpacked(game_dir, pack_index, slot):
+    if not game_dir:
+        return None
+    gd = Path(game_dir)
+    pname = LINKDATA_NAMES[pack_index]
+    idx_path = gd / f'{pname}.IDX'
+    bin_path = gd / f'{pname}.BIN'
+    if not idx_path.is_file() or not bin_path.is_file():
+        return None
+    idx_data = idx_path.read_bytes()
+    rec_off = slot * 32
+    if rec_off + 32 > len(idx_data):
+        return None
+    offset, unpacked, stored, flags = struct.unpack_from('<QQQQ', idx_data, rec_off)
+    if stored == 0 and unpacked == 0:
+        return None
+    with open(bin_path, 'rb') as f:
+        f.seek(offset)
+        blob = f.read(stored if flags else unpacked)
+    if not flags:
+        return bytearray(blob)
+    script_paths.add_script_paths()
+    import koei_format
+    raw = koei_format.linkdata_unpack(blob, unpacked, flags)
+    return bytearray(raw) if raw is not None else None
+
+
+def _table_overlap_conflicts(root, names):
+    """Detects overlapping byte-range writes from distinct mods on the same (pack, slot)."""
+    per_slot = {}
+    for name in names:
+        try:
+            files = table_patch_files(Path(root) / name)
+        except (OSError, ValueError):
+            continue
+        for tfile in files:
+            try:
+                patch = parse_table_patch(tfile)
+            except (OSError, ValueError, struct.error):
+                continue
+            key = (patch['pack_index'], patch['slot'])
+            for offset, payload, _expect in patch['writes']:
+                per_slot.setdefault(key, []).append((name, offset, offset + len(payload)))
+    found = {}
+    for (pack_index, slot), items in per_slot.items():
+        pname = LINKDATA_NAMES[pack_index]
+        for i in range(len(items)):
+            m1, s1, e1 = items[i]
+            for j in range(i + 1, len(items)):
+                m2, s2, e2 = items[j]
+                if m1 == m2:
+                    continue
+                if s1 < e2 and s2 < e1:
+                    ov = max(s1, s2)
+                    label = f'table/{pname}/{slot}@0x{ov:x}'
+                    owners = found.setdefault(label.casefold(), (label, []))[1]
+                    if m1 not in owners:
+                        owners.append(m1)
+                    if m2 not in owners:
+                        owners.append(m2)
+    return found
+
+
+def apply_table_patches(root, names, game_dir, out_dir, overrides, winners=None):
+    """Merges declarative <mod>/tables/*.json patches on top of existing slot overrides or
+    base-game LINKDATA slots. Non-overlapping writes merge cleanly with zero conflicts;
+    overlapping writes honor `winners` for `table/<PACK>/<slot>@0x<off>`."""
+    root = Path(root)
+    grouped = {}
+    for name in names:
+        try:
+            files = table_patch_files(root / name)
+        except (OSError, ValueError):
+            continue
+        for tfile in files:
+            try:
+                patch = parse_table_patch(tfile)
+            except (OSError, ValueError, struct.error) as err:
+                print(f'Mods: skipping invalid table patch {tfile}: {err}', file=sys.stderr)
+                continue
+            key = (patch['pack_index'], patch['slot'])
+            grouped.setdefault(key, []).append((name, patch))
+    if not grouped:
+        return 0
+    out_dir = Path(out_dir)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script_paths.add_script_paths()
+    import koei_format
+    patched_count = 0
+    for (pack_index, slot), entries in sorted(grouped.items()):
+        pname = LINKDATA_NAMES[pack_index]
+        buf = None
+        if (pack_index, slot) in overrides:
+            _owner, unpacked, flags, resolved = overrides[(pack_index, slot)]
+            blob = Path(resolved).read_bytes()
+            if flags:
+                raw = koei_format.linkdata_unpack(blob, unpacked, flags)
+                buf = bytearray(raw) if raw is not None else None
+            else:
+                buf = bytearray(blob)
+        else:
+            buf = _read_game_slot_unpacked(game_dir, pack_index, slot)
+        if buf is None:
+            print(f'Mods: table patch target {pname} slot {slot} unavailable; skipped', file=sys.stderr)
+            continue
+        # Flatten all writes in load order, then apply winning writes per overlapping range.
+        all_writes = []
+        for mod_name, patch in entries:
+            for offset, payload, expect in patch['writes']:
+                all_writes.append((mod_name, offset, payload, expect))
+        # Determine winning mod for any overlapping pair.
+        suppressed = set()
+        for i in range(len(all_writes)):
+            m1, s1, p1, _ = all_writes[i]
+            e1 = s1 + len(p1)
+            for j in range(i + 1, len(all_writes)):
+                m2, s2, p2, _ = all_writes[j]
+                if m1 == m2:
+                    continue
+                e2 = s2 + len(p2)
+                if s1 < e2 and s2 < e1:
+                    label = f'table/{pname}/{slot}@0x{max(s1, s2):x}'
+                    win = resolved_winner(label, [m1, m2], winners)
+                    suppressed.add(j if win == m1 else i)
+        applied_any = False
+        for idx, (mod_name, offset, payload, expect) in enumerate(all_writes):
+            if idx in suppressed:
+                continue
+            end = offset + len(payload)
+            if end > len(buf):
+                print(f'Mods: table patch {mod_name} {pname}/{slot}+0x{offset:x} out of bounds ({end} > {len(buf)}); skipped',
+                      file=sys.stderr)
+                continue
+            if expect is not None and bytes(buf[offset:end]) != expect:
+                print(f'Mods: table patch {mod_name} {pname}/{slot}+0x{offset:x} expect mismatch; skipped',
+                      file=sys.stderr)
+                continue
+            buf[offset:end] = payload
+            applied_any = True
+        if applied_any:
+            out_file = out_dir / f'{pname}_{slot}.bin'
+            out_file.write_bytes(buf)
+            overrides[(pack_index, slot)] = ('tables-merged', len(buf), 0, out_file.resolve())
+            patched_count += 1
+    return patched_count
+
+
+def write_linkdata_manifest(root, names, manifest_path, winners=None, game_dir=None, table_out_dir=None):
     """Write SANCTUARY_LINKDATA_MODS manifest for `names` in load order.
     When `winners` specifies an enabled mod for `linkdata/LINKDATA*/<slot>`, that mod wins.
+    When `game_dir` and `table_out_dir` are provided, merges <mod>/tables/*.json patches on top.
     Returns (count, {(pack, slot): (mod_name, unpacked_size, flags, resolved_path)})."""
     root = Path(root)
     by_slot = {}
@@ -399,6 +760,8 @@ def write_linkdata_manifest(root, names, manifest_path, winners=None):
         source = next(p for m, p in reversed(entries) if m == win)
         unpacked, flags = detect_koei_compressed(source)
         overrides[(pack_index, slot)] = (win, unpacked, flags, source.resolve())
+    if game_dir and table_out_dir:
+        apply_table_patches(root, names, game_dir, table_out_dir, overrides, winners)
     manifest_path = Path(manifest_path)
     if not overrides:
         manifest_path.unlink(missing_ok=True)
@@ -417,7 +780,8 @@ def _is_mod_dir(folder, roots):
         return False
     try:
         return bool(content_root(folder, roots) or patch_files(folder)
-                    or texture_files(folder) or linkdata_slots(folder))
+                    or texture_files(folder) or linkdata_slots(folder)
+                    or addcont_entries(folder) or table_patch_files(folder))
     except (OSError, ValueError):
         return False
 
@@ -483,6 +847,7 @@ def mod_relations(folder, game=None):
         'requires': str_list('requires'),
         'after': str_list('after'),
         'before': str_list('before'),
+        'conflicts': str_list('conflicts'),
     }
 
 
@@ -544,10 +909,11 @@ def resolve_order(root, names, game=None):
 
 
 def dependency_issues(root, names, game=None):
-    """Return {'missing_requires': [(mod, dep), ...], 'cycles': [mod, ...]}."""
+    """Return {'missing_requires': [(mod, dep), ...], 'cycles': [mod, ...],
+               'declared_conflicts': [(mod_a, mod_b), ...]}."""
     names = list(dict.fromkeys(names))
     if not names:
-        return {'missing_requires': [], 'cycles': []}
+        return {'missing_requires': [], 'cycles': [], 'declared_conflicts': []}
     adj, missing = _dependency_graph(root, names, game)
     indeg = {name: 0 for name in names}
     for src, targets in adj.items():
@@ -563,7 +929,26 @@ def dependency_issues(root, names, game=None):
             if indeg[dst] == 0:
                 queue.append(dst)
     cycles = [name for name in names if name not in done]
-    return {'missing_requires': missing, 'cycles': cycles}
+    alias = {}
+    rels = {}
+    root = Path(root)
+    for name in names:
+        rel = mod_relations(root / name, game)
+        rels[name] = rel
+        alias.setdefault(name.casefold(), name)
+        alias.setdefault(rel['id'].casefold(), name)
+    seen_pairs = set()
+    declared = []
+    for name in names:
+        for ref in rels[name].get('conflicts', ()):
+            other = alias.get(ref.casefold())
+            if other is None or other == name:
+                continue
+            pair_key = tuple(sorted((name.casefold(), other.casefold())))
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                declared.append((name, other))
+    return {'missing_requires': missing, 'cycles': cycles, 'declared_conflicts': declared}
 
 
 def resolved_winner(path, owners, winners=None):
@@ -603,8 +988,9 @@ def mod_files(folder, game=None):
     roots = data_roots(game)
     layout = content_root(folder, roots)
     if not layout:
-        if patch_files(folder) or texture_files(folder) or linkdata_slots(folder):
-            return  # patches, textures, or LINKDATA slots only
+        if (patch_files(folder) or texture_files(folder) or linkdata_slots(folder)
+                or addcont_entries(folder) or table_patch_files(folder)):
+            return  # patches, textures, LINKDATA slots, addcont, or table patches only
         raise ValueError(f'{folder}: expected CPKs, Data or dvdroot_ps4 inside the mod folder')
     root, prefix = layout
     root = root.resolve()
@@ -644,8 +1030,13 @@ def conflicts(root, names, game=None):
         except (OSError, ValueError):
             pass
         try:
+            seen_tex = set()
             for tex in texture_files(folder):
-                label = f'textures/{tex.name}'
+                stem_key = tex.stem.casefold()
+                if stem_key in seen_tex:
+                    continue
+                seen_tex.add(stem_key)
+                label = f'textures/{tex.stem.lower()}.dds'
                 owners.setdefault(label.casefold(), (label, []))[1].append(name)
         except (OSError, ValueError):
             pass
@@ -659,13 +1050,21 @@ def conflicts(root, names, game=None):
                 owners.setdefault(label.casefold(), (label, []))[1].append(name)
         except (OSError, ValueError):
             pass
+        try:
+            for ac_label, _path in addcont_entries(folder):
+                label = f'addcont/{ac_label}'
+                owners.setdefault(label.casefold(), (label, []))[1].append(name)
+        except (OSError, ValueError):
+            pass
+    for key, entry in _table_overlap_conflicts(root, names).items():
+        owners[key] = entry
     return sorted((path, mods) for path, mods in owners.values() if len(mods) > 1)
 
 
 def mod_summary(folder, game=None):
     """Counts of each asset kind inside a mod folder."""
     folder = Path(folder)
-    counts = {'files': 0, 'patches': 0, 'textures': 0, 'linkdata': 0, 'settings': 0}
+    counts = {'files': 0, 'patches': 0, 'textures': 0, 'linkdata': 0, 'addcont': 0, 'tables': 0, 'settings': 0}
     try:
         counts['files'] = sum(1 for _ in mod_files(folder, game))
     except (OSError, ValueError):
@@ -680,6 +1079,14 @@ def mod_summary(folder, game=None):
         pass
     try:
         counts['linkdata'] = len(linkdata_slots(folder))
+    except (OSError, ValueError):
+        pass
+    try:
+        counts['addcont'] = len(addcont_entries(folder))
+    except (OSError, ValueError):
+        pass
+    try:
+        counts['tables'] = len(table_patch_files(folder))
     except (OSError, ValueError):
         pass
     try:
@@ -781,6 +1188,42 @@ def mod_settings_schema(folder, game=None):
         seen.add(key)
         schema.append(spec)
     return schema
+
+
+def mod_settings_presets(folder, game=None):
+    """Normalized list of quick parameter presets declared in mod.json's 'presets' array."""
+    schema = mod_settings_schema(folder, game)
+    if not schema:
+        return []
+    spec_by_key = {spec['key']: spec for spec in schema}
+    fields = _read_mod_json(folder, game)
+    raw_list = fields.get('presets')
+    if not isinstance(raw_list, list):
+        return []
+    presets = []
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get('label') or '').strip()
+        raw_values = item.get('values')
+        if not label or not isinstance(raw_values, dict):
+            continue
+        values = {}
+        for key, raw_val in raw_values.items():
+            if key in spec_by_key:
+                values[key] = coerce_setting_value(spec_by_key[key], raw_val)
+        if not values:
+            continue
+        preset_id = str(item.get('id') or f'preset-{idx + 1}').strip() or f'preset-{idx + 1}'
+        presets.append({
+            'id': preset_id,
+            'label': label,
+            'label_en': str(item.get('label_en') or label).strip(),
+            'description': str(item.get('description') or '').strip(),
+            'description_en': str(item.get('description_en') or item.get('description') or '').strip(),
+            'values': values,
+        })
+    return presets
 
 
 def coerce_setting_value(spec, raw, fallback=None):

@@ -9,6 +9,13 @@ import datetime
 from pathlib import Path
 import re
 import shutil
+import sys
+
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / "script_paths.py").is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
 
 KEEP = 10
 STAMP = '%Y%m%d-%H%M%S'
@@ -111,6 +118,7 @@ def _param_from_sfo(sfo_path):
     import struct
     param = bytearray(PARAM_SIZE)
     try:
+        script_paths.add_script_paths()
         from prepare import sfo
         values = sfo(sfo_path.read_bytes())
     except Exception:  # noqa: BLE001  (missing or damaged: an empty param, as a new save)

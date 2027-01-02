@@ -133,6 +133,7 @@ private:
     void ScannerLoop(std::stop_token stop);
     void WorkerLoop(std::stop_token stop, u32 index);
     void Collect();
+    [[nodiscard]] bool Active() const noexcept;
 
     PipelineCache& pipeline_cache;
     std::unique_ptr<AmdGpu::Regs> initial_regs; ///< state at the start of `baseline_seq`
@@ -149,6 +150,7 @@ private:
     std::condition_variable_any cv;
     std::deque<std::shared_ptr<Submission>> submissions; ///< ordered by seq
     std::atomic<u64> gpu_seq{0};
+    std::atomic<bool> has_queued_state{false};
     std::shared_ptr<Submission> current;
 
 public:

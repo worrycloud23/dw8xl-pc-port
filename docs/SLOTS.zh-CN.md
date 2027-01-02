@@ -1,7 +1,7 @@
 # 武将 / 武器 ↔ LINKDATA 槽位速查表
 
 > 本文由 `UpdateData/PATCH/DATA/UnitModelRsc.bin`、`LINKDATA0..3.IDX`、`LINKDATA` 槽位 1 与 1.04 `PATCH/DATA/` 实测生成。
-> 命令行实时检索：`python scripts/mod_tool.py lookup <关键词>`（支持中文名、英文名、`U081`、`W081`、槽位号，可加 `--json`）。
+> 命令行实时检索：`python scripts/modding/mod_tool.py lookup <关键词>`（支持中文名、英文名、`U081`、`W081`、槽位号，可加 `--json`）。
 
 ## 放置规则
 

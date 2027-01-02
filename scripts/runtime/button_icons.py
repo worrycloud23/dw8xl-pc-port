@@ -17,7 +17,7 @@ names and formats as launcher/button_icons/xbox; a missing piece falls back to t
 import struct
 from pathlib import Path
 
-ICON_DIR = Path(__file__).resolve().parents[1] / 'launcher' / 'button_icons' / 'xbox'
+ICON_DIR = Path(__file__).resolve().parents[2] / 'launcher' / 'button_icons' / 'xbox'
 VARIANT_DIRS = {'pc': ICON_DIR.parent / 'xbox_pc'}
 _variant_dir = None  # set by build()
 LABELS = ('A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'LS', 'RS', 'MENU', 'VIEW')

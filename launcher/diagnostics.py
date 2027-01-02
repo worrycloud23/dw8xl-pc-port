@@ -237,6 +237,8 @@ def create(app, data, config, runtime_exe=None, now=None, version=None):
             scripts_dir = str(ver_root / 'scripts')
             if scripts_dir not in sys.path:
                 sys.path.insert(0, scripts_dir)
+            import script_paths
+            script_paths.add_script_paths(ver_root / 'scripts')
             import port_version
             version = port_version.get_version(ver_root)
         except Exception:

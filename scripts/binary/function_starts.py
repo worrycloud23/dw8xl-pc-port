@@ -17,7 +17,11 @@ from pathlib import Path
 import struct
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
 from prepare import parse_self  # noqa: E402
 from link_modules import DEFAULT_MODULES  # noqa: E402
 import game_profiles  # noqa: E402

@@ -8,6 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'launcher'))
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 
 spec = spec_from_loader('dw8xl_launcher', SourceFileLoader('dw8xl_launcher', str(ROOT / 'launcher' / 'dw8xl_launcher.pyw')))
 launcher = module_from_spec(spec)

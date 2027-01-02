@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(Path(__file__).resolve().parents[1] / 'scripts')
 import mod_tool  # noqa: E402
 import mods  # noqa: E402
 import steam_dlc as dlc  # noqa: E402
@@ -62,8 +64,12 @@ def test_discover_conflicts_manifest_and_install(tmp_path):
 
     found = mods.discover(mods_dir)
     assert found == ['Alpha', 'Beta']
-    assert mods.mod_summary(a) == {'files': 0, 'patches': 0, 'textures': 1, 'linkdata': 1, 'settings': 0}
-    assert mods.mod_summary(b) == {'files': 0, 'patches': 1, 'textures': 1, 'linkdata': 2, 'settings': 0}
+    assert mods.mod_summary(a) == {
+        'files': 0, 'patches': 0, 'textures': 1, 'linkdata': 1, 'addcont': 0, 'tables': 0, 'settings': 0,
+    }
+    assert mods.mod_summary(b) == {
+        'files': 0, 'patches': 1, 'textures': 1, 'linkdata': 2, 'addcont': 0, 'tables': 0, 'settings': 0,
+    }
     # mod_files() yields nothing (no error) for slot/texture/patch-only mods
     assert list(mods.mod_files(a)) == []
     assert list(mods.mod_files(b)) == []
@@ -176,7 +182,9 @@ def test_dependency_order_and_per_asset_winners(tmp_path):
 
     # Topological order: Pre -> Base -> Patch regardless of input order
     assert mods.resolve_order(mods_dir, ['Patch', 'Base', 'Pre']) == ['Pre', 'Base', 'Patch']
-    assert mods.dependency_issues(mods_dir, ['Patch', 'Base', 'Pre']) == {'missing_requires': [], 'cycles': []}
+    assert mods.dependency_issues(mods_dir, ['Patch', 'Base', 'Pre']) == {
+        'missing_requires': [], 'cycles': [], 'declared_conflicts': [],
+    }
     assert mods.dependency_issues(mods_dir, ['Patch'])['missing_requires'] == [('Patch', 'base-pack')]
 
     # Per-asset winners override order for both LINKDATA and textures

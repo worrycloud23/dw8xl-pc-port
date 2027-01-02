@@ -19,6 +19,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(ROOT / 'scripts')
 from button_icons import DXGI_BC3, GLYPH_CELL, ICON_DIR, LABELS, dds_bytes  # noqa: E402
 
 FONT = ROOT / 'gpu' / 'third_party' / 'imgui' / 'misc' / 'fonts' / 'Roboto-Medium.ttf'  # Apache-2.0

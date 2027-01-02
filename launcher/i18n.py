@@ -726,15 +726,32 @@ EN = {
     'DW8E 原生 PS4 服装源（可选）：': 'DW8E native PS4 costume source (optional):',
     '浏览文件夹…': 'Browse folder…',
     '选 .zip…': 'Pick .zip…',
-    '可选：选择 PS4 版《真三国无双7 帝国》DLC 提取文件夹或 .zip 压缩包（无需手动解压）。'
-    '转换 Steam DLC 时会自动把匹配的服装和支援兽直接替换为原生 PS4 2K PBR 模型，'
-    '不匹配或不兼容的文件会自动回退到 Steam 转换。':
-        'Optional: choose the PS4 DW8E DLC extraction folder or .zip archive (no manual extraction needed). '
-        'During Steam DLC conversion, matching costumes and mounts are replaced directly with native PS4 2K PBR models, '
-        'and unmatched or incompatible files fall back safely to the Steam converter.',
+    '可选：填写 PS4 版《真三国无双7 帝国》DLC 提取目录或 .zip 压缩包（无需解压、支持多层子目录）。'
+    '选好后再点上方「转换 Steam DLC…」，会自动把匹配的服装和支援兽无损替换为原生 PS4 2K PBR 模型'
+    '（支援兽数量取决于 Steam RES 目录里已有的坐骑 DLC）；不兼容的文件会自动回退到 Steam 转换。':
+        'Optional: choose the PS4 DW8E DLC extraction folder or .zip archive (no extraction needed; nested folders supported). '
+        'Then click "Convert Steam DLC…" above to replace matching costumes and mounts directly with native PS4 2K PBR models '
+        '(mount count depends on the mount DLCs present in your Steam RES folder); incompatible files fall back safely to the Steam converter.',
     '选择 DW8E 原生 PS4 服装 .zip': 'Choose DW8E native PS4 costume .zip',
-    '未设置（仅使用 Steam 版模型转换；如有 DW8E PS4 服装提取包或 .zip，选好后转换可自动替换为原生 2K PBR）':
-        'Not set (uses the Steam model converter only; if you have a DW8E PS4 costume folder or .zip, select it to upgrade matching models to native 2K PBR)',
+    '未设置：可选填 PS4《真三国无双7 帝国》DLC 提取目录或 .zip（无需解压、支持子目录）；'
+    '填好后再点上方「转换 Steam DLC…」即可无损替换 2K 服装与对应支援兽。':
+        'Not set: optionally pick a PS4 DW8E DLC folder or .zip (no extraction needed, nested folders supported), '
+        'then click "Convert Steam DLC…" above to replace matching costumes and mounts with native 2K PBR models.',
+    '1.04 更新补丁包含官方修复以及游戏内「显示设定」的额外选项（例如仅关闭战斗景深的开关）。必须勾选此项才会生效。':
+        'The 1.04 update includes official fixes and extra in-game Display Settings options (such as the battle-only Depth of Field toggle). Check this box to enable it.',
+    '全局远景/近景模糊（0–100%，100 为原样，也可在游戏内按 Insert / LT+R3 实时调节）。'
+    '如果想仅关闭战斗景深并保留过场/击破特写景深，请保持勾选并在游戏自身「显示设定」里切换景深（需启用 1.04 更新补丁）。':
+        'Global far/near blur (0–100%; 100 is vanilla; also live in-game via Insert / LT+R3). '
+        'To turn off battle blur only while keeping cutscenes and KO close-ups, keep this checked and toggle Depth of Field in the game\'s own Display Settings (requires 1.04 update).',
+    '火光阴影': 'Fire light shadows',
+    '平滑·省杂兵（推荐）': 'Smooth · Fast (recommended)',
+    '平滑（全投影）': 'Smooth (Full)',
+    '原版': 'Original',
+    '关（仅保留火光照明）': 'Off (Keep fire light)',
+    '火盆、灯笼等点光源的阴影。「平滑·省杂兵」去掉人物网点并跳过火盆中的小兵投影，大幅提升室内/火攻关卡帧率；'
+    '「关（仅保留火光照明）」跳过全部火盆阴影计算，仅保留火焰与火光照明。游戏内菜单也可实时切换。':
+        'Shadows from braziers and lamps. Smooth · Fast removes dot patterns and skips small soldier shadows in fires for much higher FPS in indoor/fire battles; '
+        'Off skips all fire shadow passes while keeping flames and fire lighting. Also changeable live in-game.',
     '找不到这个文件夹或压缩包。': 'Folder or archive not found.',
     '未识别到 DW8E 模型文件（需包含 e*.bin、.zip 或 .g1m/.g1t）。':
         'No DW8E model files detected (expected e*.bin, .zip, or .g1m/.g1t).',
@@ -765,8 +782,8 @@ EN = {
     '游戏原样': 'Game default',
     '中（省去小物体阴影）': 'Medium (skip small-object shadows)',
     '低（省去更多）': 'Low (skip more)',
-    '大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」不画这些小物体的影子，老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能改。':
-        'In large battles, shadows from distant soldiers and small props take significant CPU and GPU time. Medium and Low skip shadows on these small objects, which can help on older CPUs or lower-end GPUs without affecting nearby characters. Can also be changed in-game.',
+    '大规模战斗里，远处士兵和小物件的影子占了不少 CPU 和显卡时间。「中」「低」会同时在太阳阴影和火盆阴影中跳过这些小物体，老 CPU / 低端显卡掉帧时可以试试；近处人物的影子不受影响。游戏里也能实时改。':
+        'In large battles, shadows from distant soldiers and small props take significant CPU and GPU time. Medium and Low skip these small objects in both sun and fire shadows, which can help on older CPUs or lower-end GPUs without affecting nearby characters. Can also be changed live in-game.',
     '运行时：未安装': 'Runtime: not installed',
     '工具链：已就绪（{}）': 'Toolchain: ready ({})',
     '工具链：缺少 {}（见 docs/LINUX.md）': 'Toolchain: missing {} (see docs/LINUX.md)',
@@ -856,6 +873,32 @@ EN = {
     '已导入模型到 {path}（{kb:.1f} KB）{extra}\n{note}':
         'Imported model to {path} ({kb:.1f} KB){extra}\n{note}',
     '转换并导入': 'Convert & Import',
+    '一键画质预设': 'Quality presets',
+    '高画质（原版）': 'High (Vanilla)',
+    '全火光阴影投影、16× 各向异性过滤与原版景深，适合独显富余的电脑。':
+        'Full fire-light shadow casting, 16x anisotropic filtering, and vanilla depth of field. Best for capable dedicated GPUs.',
+    '均衡推荐': 'Balanced (Recommended)',
+    '保留全部主阴影并启用平滑·省杂兵火光阴影、8× 各向异性过滤，大幅改善室内与火攻关卡帧率。':
+        'Keeps full sun shadows with smooth fast fire-light shadows and 8x anisotropic filtering for much better indoor and fire-stage FPS.',
+    '老硬件 / 掌机性能档': 'Low-end / Handheld',
+    '降低小物体太阳阴影、关闭火盆阴影计算、4× 各向异性过滤、关闭景深与人物运动矢量，并启用 FSR 3 质量档。':
+        'Reduces small sun-shadow casters, disables fire-brazier shadow passes, sets 4x anisotropy, disables DOF and object motion vectors, and enables FSR 3 Quality.',
+    '已应用画质预设：{name}': 'Applied quality preset: {name}',
+    '快速预设：': 'Quick presets:',
+    '检测到不兼容模组：{pairs}': 'Incompatible mods detected: {pairs}',
+    '自动（≤4GB 显存自动启用）': 'Auto (enabled on ≤4GB VRAM)',
+    '开（省显存防爆显存）': 'On (save VRAM)',
+    '默认（0.0）': 'Default (0.0)',
+    '轻度省显存（+0.5）': 'Light (+0.5)',
+    '中度省显存（+1.0）': 'Medium (+1.0)',
+    '强力省显存（+1.5）': 'Strong (+1.5)',
+    '面向 4GB 显存显卡：更积极回收闲置贴图、启动时将流缓冲精简为 64 MB，并在贴图 LOD 为默认时轻度上调 3D 场景 LOD（+0.5），防止爆显存与卡顿。':
+        'For 4GB GPUs: evicts idle textures earlier, shrinks the stream buffer to 64 MB on launch, and applies a mild +0.5 3D scene texture LOD bias when LOD is Default.',
+    '贴图 LOD': 'Texture LOD',
+    '仅调整 3D 场景贴图的多级渐远等级以降低显存与带宽占用，不影响界面、文字和阴影。':
+        'Shifts 3D scene texture mip levels only to save VRAM and bandwidth; UI, text, and shadows are unaffected.',
+    '低显存模式': 'Low-VRAM mode',
+    '表补丁 {n}': 'Table {n}',
 }
 
 LANG = choose_language()

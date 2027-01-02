@@ -31,8 +31,13 @@ my-mod/
 │   ├── LINKDATA1/7602_ryoreiki.bin    # 文件名以十进制槽位号开头，后可加 _标签 或 -标签
 │   ├── LINKDATA2/42.bin
 │   └── LINKDATA3/10.bin
-├── textures/                          # 运行时 DDS 贴图替换
-│   └── 8735cec612345678.dds           # 文件名以 16 位十六进制贴图哈希开头
+├── tables/                            # 声明式二进制表补丁（改不同偏移自动无冲突合并）
+│   └── LINKDATA1_7602_stats.json      # 指定 pack/slot 与 writes 偏移/类型/值（可选 expect）
+├── addcont/                           # 模组独立 DLC 包（与原生/Steam DLC 无缝共存）
+│   └── MYMODDLC00000001/              # 必须是 16 字符目录名，内含 USRDIR/DLC/INFO 与 DATA/
+├── textures/                          # 运行时贴图替换（支持 .dds 或免转换 .png）
+│   ├── 8735cec612345678.dds           # 文件名以 16 位十六进制贴图哈希开头
+│   └── 8735cec6abcdef01.png           # .png 启动时自动编码为 DX9 BC3 .dds 并缓存
 ├── patches/                           # 可执行文件 XML 补丁（与 patches/DW8XL.xml 同格式）
 │   └── custom.xml
 └── PATCH/DATA/                        # 可选：散文件覆盖（如 1.04 更新包中的模型）
@@ -52,6 +57,7 @@ my-mod/
   "description": "简短介绍，会显示在启动器详情栏。",
   "url": "https://example.com",
   "requires": [],
+  "conflicts": [],
   "after": [],
   "before": [],
   "settings": [
@@ -65,17 +71,28 @@ my-mod/
       "step": 10,
       "default": 200
     }
+  ],
+  "presets": [
+    {
+      "id": "light",
+      "label": "轻量省配置（120人）",
+      "label_en": "Light (120)",
+      "values": { "soldier_budget": 120 }
+    }
   ]
 }
 ```
 
-> 可选的 `settings` 数组（支持 `int`、`float`、`bool`、`choice`）会在启动器「模组」页选中该模组后通过 **「模组设置…」** 按钮弹出图形化配置窗；保存后的值存储在 `UserData\mods.json` 的 `settings` 字段，并在启动时自动传给该模组 `patches/*.xml` 中声明的同名 `{param:KEY:...}` 参数（参见随附的 `soldier-crowd-spawn` 示例模组）。
+> 可选的 `settings` 数组（支持 `int`、`float`、`bool`、`choice`）与 `presets` 快速预设数组会在启动器「模组」页选中该模组后通过 **「模组设置…」** 按钮弹出图形化配置窗；保存后的值存储在 `UserData\mods.json` 的 `settings` 字段，并在启动时自动传给该模组 `patches/*.xml` 中声明的同名 `{param:KEY:...}` 参数（参见随附的 `soldier-crowd-spawn` 示例模组）。
+> 可选的 `conflicts` 数组用于声明不兼容模组 ID 或文件夹名；同时启用时启动器与 `mod_tool.py conflicts` 会给出醒目警告。
 
 ### 覆盖优先级
 
 - **无需手动排序**：默认按 `mod.json` 中的 `requires` / `after` / `before` 自动拓扑排序。
 - **散文件 / `linkdata/` / 贴图**：如果 `UserData\mods.json` 的 `winners` 字段（启动器「解决冲突…」对话框）为该资源指定了胜出模组，**以指定项为准**；未指定时按自动顺序（后者优先）。
-- **贴图（`textures/*.dds`）**：手柄按键图标 → 已启用模组的 `textures/`（冲突按 `winners`） → `UserData\user\textures\`（玩家个人覆盖优先级最高）。
+- **贴图（`textures/*.dds` / `.png`）**：手柄按键图标 → 已启用模组的 `textures/`（冲突按 `winners`） → `UserData\user\textures\`（玩家个人覆盖优先级最高）。
+- **表补丁（`tables/*.json`）**：不同模组修改同一槽位的**不同字节偏移**时自动无冲突合并；仅在字节区间重叠时按 `table/<PACK>/<slot>@0x<off>` 在启动器中解决冲突。
+- **独立 DLC 包（`addcont/<16字符标签>/`）**：自动追加到运行时 DLC 列表，与玩家原生/Converted Steam DLC 共存。
 
 ---
 
@@ -85,38 +102,44 @@ my-mod/
 
 ```bash
 # 查看某个槽位的信息（支持 --json 给脚本/AI 使用）
-python scripts/mod_tool.py inspect D:\DW8XL\GameData LINKDATA1 7602 --json
+python scripts/modding/mod_tool.py inspect D:\DW8XL\GameData LINKDATA1 7602 --json
 DW8XL.exe --mod-tool inspect D:\DW8XL\GameData LINKDATA1 7602 --json
 
 # 提取槽位（默认自动解压 Koei 分块 zlib；加 --raw 保留原压缩块）
-python scripts/mod_tool.py extract D:\DW8XL\GameData LINKDATA1 7602 -o work\7602.bin
+python scripts/modding/mod_tool.py extract D:\DW8XL\GameData LINKDATA1 7602 -o work\7602.bin
 
 # 按 Koei 分块 zlib（最高压缩级别）重新打包
-python scripts/mod_tool.py pack-koei work\7602_edit.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --chunk 0x40000
+python scripts/modding/mod_tool.py pack-koei work\7602_edit.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --chunk 0x40000
 
 # 把单个 Steam/PC 版素材转成 PS4 格式（模型 / _A2G 动作 / 界面 GT1G / 音乐 / 关卡等）
-python scripts/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+python scripts/modding/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
 
 # 新建标准模组骨架
-python scripts/mod_tool.py init UserData\mods\my-mod --name "我的模组" --author "你" --version "1.0"
+python scripts/modding/mod_tool.py init UserData\mods\my-mod --name "我的模组" --author "你" --version "1.0"
 
 # 校验模组目录或 .zip（检查结构、DDS、XML、settings 与 Params 交叉引用、PS4 32 骨骼上限、槽位范围与压缩流，支持 --json）
-python scripts/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
+python scripts/modding/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
 
 # 校验并打包为可分发的 .zip（自动跳过 .git / __pycache__ / *.pyc 等杂项）
-python scripts/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
+python scripts/modding/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
 
 # 把散装 PC 模型（_M1G/.g1m + BC1/BC3 .dds）直接转成 PS4 模型包
-python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+python scripts/modding/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+
+# 把 .png/.jpg/.bmp/.tga/.webp 转成 DX9 BC3 (DXT5) .dds 贴图（尺寸须为 4 的倍数）
+python scripts/modding/mod_tool.py encode-dds recolor.png -o UserData\mods\my-mod\textures\8735cec612345678.dds
+
+# 把 .ogg（48 kHz 立体声 Vorbis）/ KOVS / _L1G（或经 ffmpeg 转换 .wav/.mp3/.flac）转成 PS4 _L1G BGM 槽位
+python scripts/modding/mod_tool.py convert-audio bgm.ogg -o UserData\mods\my-mod\linkdata\LINKDATA\123.bin --loop-sample 0
 
 # 快速扫描 1.04 更新包（检查哪些武将/文件会覆盖 LINKDATA）
-python scripts/mod_tool.py scan-update D:\DW8XL\UpdateData --filter Ryoreiki --json
+python scripts/modding/mod_tool.py scan-update D:\DW8XL\UpdateData --filter Ryoreiki --json
 
 # 快速扫描 LINKDATA 槽位文件头（按魔数筛选）
-python scripts/mod_tool.py scan-slots D:\DW8XL\GameData LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
+python scripts/modding/mod_tool.py scan-slots D:\DW8XL\GameData LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
 
 # 查看当前启用模组与全部冲突（支持 --json）
-python scripts/mod_tool.py conflicts UserData\mods --config UserData\mods.json --game D:\DW8XL\GameData --json
+python scripts/modding/mod_tool.py conflicts UserData\mods --config UserData\mods.json --game D:\DW8XL\GameData --json
 ```
 
 ---

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Native PS4 DW8E model indexing, validation, and 32-bone palette splitting for DW8XL."""
+import os
 import re
 import struct
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 from koei_format import (
-    FLOAT2, FLOAT3, FLOAT4, MAX_PS4_BONES, PS4_SHADERS, SLOTS,
+    ALLOWED_SLOTS, FLOAT2, FLOAT3, FLOAT4, MAX_PS4_BONES, PS4_SHADERS, SLOTS,
     Unsupported, check_numbers, drawn_meshes, join, join_geometry, join_model,
     model_parts, model_sections, split_geometry, unpack_koei, vertex_data,
 )
@@ -20,6 +21,13 @@ DW8E_MOUNT_MAP = {
 }
 DW8E_BIN_RE = re.compile(r'^e(\d+)\.bin$', re.IGNORECASE)
 DW8E_DIR_RE = re.compile(r'^e(\d+)$', re.IGNORECASE)
+DW8E_SHADER_REMAP = {'STD': 'PBB'}
+MAX_SCAN_DEPTH = 4
+MAX_SCAN_DIRS = 500
+SKIP_DIR_NAMES = frozenset({
+    '.git', '__pycache__', 'userdata', 'gamedata', 'updatedata',
+    'node_modules', '.venv', 'venv',
+})
 
 
 def dw8e_number_for(steam_num, kind):
@@ -109,47 +117,71 @@ def index_dw8e_source(path):
                 found[dw8e_id] = ('file', str(root))
         return found
 
-    scan_dirs = [root]
-    try:
-        for entry in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
-            if entry.is_dir():
-                scan_dirs.append(entry)
-    except OSError:
-        return found
-
-    for folder in scan_dirs:
+    queue = deque([(root, 0)])
+    visited = set()
+    dirs_visited = 0
+    while queue and dirs_visited < MAX_SCAN_DIRS:
+        folder, depth = queue.popleft()
         try:
-            entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+            st = os.stat(folder)
+            dir_key = (st.st_dev, st.st_ino) if st.st_ino else os.path.normcase(os.path.realpath(folder))
         except OSError:
             continue
+        if dir_key in visited:
+            continue
+        visited.add(dir_key)
+        dirs_visited += 1
+
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name.casefold())
+        except OSError:
+            continue
+
         for entry in entries:
-            if entry.is_file():
+            try:
+                is_link = entry.is_symlink()
+                if is_link:
+                    continue
+                is_file = entry.is_file(follow_symlinks=False)
+                is_dir = False if is_file else entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+
+            if is_file:
                 low = entry.name.lower()
                 if low.endswith('.zip'):
-                    _index_dw8e_zip(entry, found, priorities)
+                    _index_dw8e_zip(Path(entry.path), found, priorities)
                 else:
                     match = DW8E_BIN_RE.match(entry.name)
                     if match:
                         dw8e_id = int(match.group(1))
                         if priorities.get(dw8e_id, 99) > 1:
-                            found[dw8e_id] = ('file', str(entry))
+                            found[dw8e_id] = ('file', entry.path)
                             priorities[dw8e_id] = 1
-            elif entry.is_dir():
+            elif is_dir:
                 match = DW8E_DIR_RE.match(entry.name)
-                if not match:
+                if match:
+                    dw8e_id = int(match.group(1))
+                    if priorities.get(dw8e_id, 99) > 3:
+                        try:
+                            with os.scandir(entry.path) as sub_it:
+                                sub_files = [
+                                    s.path for s in sub_it
+                                    if not s.is_symlink() and s.is_file(follow_symlinks=False)
+                                ]
+                        except OSError:
+                            continue
+                        g1ms = [p for p in sub_files if p.lower().endswith('.g1m')]
+                        g1ts = [p for p in sub_files if p.lower().endswith('.g1t')]
+                        if len(g1ms) == 1 and len(g1ts) == 1:
+                            found[dw8e_id] = ('pair', g1ms[0], g1ts[0])
+                            priorities[dw8e_id] = 3
                     continue
-                dw8e_id = int(match.group(1))
-                if priorities.get(dw8e_id, 99) <= 3:
+                if entry.name.casefold() in SKIP_DIR_NAMES:
                     continue
-                try:
-                    sub_files = [p for p in entry.iterdir() if p.is_file()]
-                except OSError:
-                    continue
-                g1ms = [p for p in sub_files if p.suffix.lower() == '.g1m']
-                g1ts = [p for p in sub_files if p.suffix.lower() == '.g1t']
-                if len(g1ms) == 1 and len(g1ts) == 1:
-                    found[dw8e_id] = ('pair', str(g1ms[0]), str(g1ts[0]))
-                    priorities[dw8e_id] = 3
+                if depth < MAX_SCAN_DEPTH:
+                    queue.append((Path(entry.path), depth + 1))
     return found
 
 
@@ -174,19 +206,27 @@ def validate_ps4_model(data, kind=None, allow_any_shader=False):
         raise Unsupported('G1T platform %d != 11' % platform)
     if count > 256 or table + 4 * count > len(g1t):
         raise Unsupported('invalid G1T texture table')
-    if kind in SLOTS:
-        expected = SLOTS[kind]
-        if count != len(expected):
-            raise Unsupported('G1T slot count %d != %d' % (count, len(expected)))
-        for k, exp in enumerate(expected):
+    if kind in ALLOWED_SLOTS:
+        allowed_layouts = ALLOWED_SLOTS[kind]
+        matching = [exp for exp in allowed_layouts if len(exp) == count]
+        if not matching:
+            sizes = '/'.join(str(len(exp)) for exp in allowed_layouts)
+            raise Unsupported('G1T slot count %d not in (%s)' % (count, sizes))
+        got_layouts = []
+        for k in range(count):
             rel, = struct.unpack_from('<I', g1t, table + 4 * k)
             off = table + rel
             if off + 8 > len(g1t):
                 raise Unsupported('truncated G1T texture header')
             hdr = g1t[off:off + 8]
-            got = (hdr[2] & 0x0f, hdr[2] >> 4, hdr[0] >> 4)
-            if got != exp:
-                raise Unsupported('G1T slot %d layout %s != %s' % (k, got, exp))
+            got_layouts.append((hdr[2] & 0x0f, hdr[2] >> 4, hdr[0] >> 4))
+        got_tuple = tuple(got_layouts)
+        if got_tuple not in matching:
+            expected = matching[0]
+            for k, (got, exp) in enumerate(zip(got_layouts, expected)):
+                if got != exp:
+                    raise Unsupported('G1T slot %d layout %s != %s' % (k, got, exp))
+            raise Unsupported('G1T layout does not match allowed PS4 layouts')
     _, sections, _ = model_sections(m1g)
     gm_count = 0
     for sec in sections:
@@ -476,8 +516,38 @@ def split_bone_palettes(m1g, max_bones=MAX_PS4_BONES):
     return join_model(start, new_sections, end) if changed else m1g
 
 
+def remap_dw8e_shaders(m1g):
+    """Rewrite DW8E-only shader names (e.g. 'STD') to equivalent PS4 DW8XL names ('PBB')."""
+    start, sections, end = model_sections(m1g)
+    changed = False
+    new_sections = []
+    for sec in sections:
+        if sec[:4] != b'GM1G':
+            new_sections.append(sec)
+            continue
+        parts, tail = split_geometry(sec)
+        pmap = {p[0]: p for p in parts}
+        if 0x10009 not in pmap:
+            new_sections.append(sec)
+            continue
+        groups = bytearray(pmap[0x10009][2])
+        sec_changed = False
+        for at, shader, _ in drawn_meshes(pmap):
+            mapped = DW8E_SHADER_REMAP.get(shader)
+            if mapped:
+                groups[at:at + 16] = mapped.encode('ascii').ljust(16, b'\0')
+                sec_changed = True
+        if sec_changed:
+            pmap[0x10009][2] = bytes(groups)
+            new_sections.append(join_geometry(sec, parts, tail))
+            changed = True
+        else:
+            new_sections.append(sec)
+    return join_model(start, new_sections, end) if changed else m1g
+
+
 def load_dw8e_model(locator, kind=None, allow_any_shader=False):
-    """Load, unpack (if needed), assemble, validate, and bone-split a native PS4 DW8E model."""
+    """Load, unpack (if needed), assemble, remap shaders, validate, and bone-split a native PS4 DW8E model."""
     tag = locator[0]
     if tag == 'file':
         data = unpack_koei(Path(locator[1]).read_bytes())
@@ -491,6 +561,11 @@ def load_dw8e_model(locator, kind=None, allow_any_shader=False):
             data = join([zf.read(locator[2]), zf.read(locator[3])], align=16)
     else:
         raise Unsupported('unknown DW8E locator type %r' % (tag,))
+    parts = model_parts(data)
+    if parts is not None:
+        remapped_m1g = remap_dw8e_shaders(parts[0])
+        if remapped_m1g is not parts[0]:
+            data = join([remapped_m1g, *parts[1:]], align=16)
     data = validate_ps4_model(data, kind=kind, allow_any_shader=allow_any_shader)
     parts = model_parts(data)
     fixed_m1g = split_bone_palettes(parts[0], max_bones=MAX_PS4_BONES)

@@ -8,8 +8,15 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-import game_profiles
-from prepare import parse_self, read_self, span, unpack
+import sys
+
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
+import game_profiles  # noqa: E402
+from prepare import parse_self, read_self, span, unpack  # noqa: E402
 
 
 def encode_id(value):
@@ -216,6 +223,6 @@ def link(game, out):
 if __name__=='__main__':
     import argparse
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('game',type=Path);p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
+    p.add_argument('game',type=Path);p.add_argument('--out',type=Path,default=Path(__file__).resolve().parents[2]/'out')
     a=p.parse_args()
     link(a.game,a.out)

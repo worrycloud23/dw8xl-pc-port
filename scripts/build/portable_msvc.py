@@ -164,7 +164,7 @@ def install(root, log=print):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent.parent / 'toolchain' / 'msvc')
+    parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2] / 'toolchain' / 'msvc')
     parser.add_argument('--accept-license', action='store_true')
     args = parser.parse_args()
     if not args.accept_license:

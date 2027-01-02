@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include "sanctuary_copy.h"
+#include "sanctuary_settings.h"
 #include "sanctuary_toggles.h"
 #include "common/alignment.h"
 #include "core/memory.h"
@@ -34,6 +35,19 @@ namespace VideoCore {
 
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
+static constexpr size_t LOW_VRAM_STREAM_BUFFER_SIZE = 64_MB;
+
+static size_t InitialStreamBufferSize(const Vulkan::Instance& instance) {
+    constexpr u64 LowVramAutoThreshold = 4600ull << 20;
+    const int lv = SanctuarySettings::Get().low_vram.load(std::memory_order_relaxed);
+    const u64 budget = instance.GetTotalMemoryBudget();
+    const bool is_low_vram = (lv == 2) || (lv == 0 && budget > 0 && budget <= LowVramAutoThreshold);
+    if (is_low_vram) {
+        std::printf("GPU: using reduced 64 MiB stream buffer for low-VRAM mode\n");
+        return LOW_VRAM_STREAM_BUFFER_SIZE;
+    }
+    return STREAM_BUFFER_SIZE;
+}
 
 static constexpr auto ARENA_USAGE =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
@@ -62,7 +76,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
       memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
-      stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, MemoryType::Stream, InitialStreamBufferSize(instance)},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       memory_semaphore{instance} {
     // Read here, not from texture_cache: the Rasterizer constructs this cache first.
@@ -853,8 +867,65 @@ bool BufferCache::OverlapsShared(VAddr device_addr, u64 size) {
     return it != shared_regions.end() && it->first < device_addr + size;
 }
 
+void BufferCache::PublishSharedSnapshotLocked() {
+    shared_seq.fetch_add(1, std::memory_order_acq_rel);
+    if (shared_regions.size() <= MaxFastSharedRegions) {
+        u32 n = 0;
+        for (const auto& [start, region] : shared_regions) {
+            shared_fast[n++] = {
+                .start = start,
+                .end = region.end,
+                .buffer_cpu_addr = region.buffer->cpu_addr,
+                .buffer = region.buffer.get(),
+            };
+        }
+        shared_fast_count.store(n, std::memory_order_relaxed);
+    } else {
+        shared_fast_count.store(static_cast<u32>(MaxFastSharedRegions + 1),
+                                std::memory_order_relaxed);
+    }
+    shared_seq.fetch_add(1, std::memory_order_release);
+}
+
 std::optional<std::pair<const Buffer*, u64>> BufferCache::SharedBinding(VAddr device_addr,
                                                                        u64 size) {
+    // Lock-free seqlock fast path: never dereferences `entry.buffer` before verifying seq.
+    {
+        const u64 seq1 = shared_seq.load(std::memory_order_acquire);
+        if ((seq1 & 1) == 0) {
+            const u32 count = shared_fast_count.load(std::memory_order_relaxed);
+            if (count <= MaxFastSharedRegions) {
+                const Buffer* hit_buf = nullptr;
+                u64 hit_off = 0;
+                bool partial = false;
+                const VAddr end = device_addr + size;
+                for (u32 i = 0; i < count; ++i) {
+                    const auto& e = shared_fast[i];
+                    if (end <= e.start) {
+                        break;
+                    }
+                    if (device_addr >= e.start && end <= e.end) {
+                        hit_buf = e.buffer;
+                        hit_off = device_addr - e.buffer_cpu_addr;
+                        break;
+                    }
+                    if (device_addr < e.end && e.start < end) {
+                        partial = true;
+                        break;
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (shared_seq.load(std::memory_order_relaxed) == seq1) {
+                    if (hit_buf) {
+                        return std::pair<const Buffer*, u64>{hit_buf, hit_off};
+                    }
+                    if (!partial) {
+                        return std::nullopt;
+                    }
+                }
+            }
+        }
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool partial = false;
         {
@@ -983,6 +1054,7 @@ bool BufferCache::MakeShared(VAddr device_addr, u64 size) {
         shared_regions[start] = SharedRegion{end, std::move(buffer)};
         shared_bytes += end - start;
         has_shared.store(true, std::memory_order_relaxed);
+        PublishSharedSnapshotLocked();
     }
     {
         std::scoped_lock lock{hot_mutex};
@@ -1012,6 +1084,7 @@ void BufferCache::DropShared(VAddr start, VAddr end) {
             }
         }
         has_shared.store(!shared_regions.empty(), std::memory_order_relaxed);
+        PublishSharedSnapshotLocked();
     }
     if (dropped.empty()) {
         return;

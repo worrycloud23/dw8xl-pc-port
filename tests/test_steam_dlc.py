@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import script_paths  # noqa: E402
+script_paths.add_script_paths(Path(__file__).resolve().parents[1] / 'scripts')
 import steam_dlc as dlc  # noqa: E402
 
 
@@ -955,6 +957,34 @@ def test_promotional_items_get_latin_names():
     assert named[2] == dlc.split(info)[2]
 
 
+def test_unwrap_info_texts_flattens_multilang_container():
+    def item(number, texts):
+        return dlc.join([struct.pack('<4I', number, 1, 7, 4), dlc.join(texts), b'settings'])
+    en, fr, de = text_block(b'DW Costume'), text_block(b'DW - Tenue'), text_block(b'DW - Kost\xfcm')
+    nested = dlc.join([en, fr, de])
+    promo = text_block('\u8679\u62cd'.encode('big5'))
+    info = dlc.join([
+        item(0x13c, [nested, b'', b'', b'', b'']),
+        item(0x1447, [promo, b'', b'', b'', b'']),
+        item(0x999, [b'', b'', b'', b'', b'']),
+    ])
+    flat = dlc.split(dlc.unwrap_info_texts(info))
+    flat_texts = [dlc.split(dlc.split(i)[1]) for i in flat]
+    assert [t[:4] for t in flat_texts[0][:3]] == [b'XL\x13\0', b'XL\x13\0', b'XL\x13\0']
+    assert [strings_of(t) for t in flat_texts[0][:3]] == [
+        [b'DW Costume'], [b'DW - Tenue'], [b'DW - Kost\xfcm']]
+    assert flat_texts[0][3:] == [b'', b'']
+    # Bare XL promotional item and empty item stay untouched by unwrap_info_texts.
+    assert flat[1] == dlc.split(info)[1]
+    assert flat[2] == dlc.split(info)[2]
+    # with_latin_names(..., slots=3) fills EN/FR/DE slots for promotional items.
+    named = dlc.split(dlc.with_latin_names(dlc.unwrap_info_texts(info), slots=3))
+    promo_texts = dlc.split(dlc.split(named[1])[1])
+    assert [strings_of(t) for t in promo_texts[:3]] == [[b'Hong Pai'], [b'Hong Pai'], [b'Hong Pai']]
+    assert promo_texts[3:] == [b'', b'']
+    assert named[0] == flat[0]
+
+
 def test_unknown_bare_g1t_left_unchanged():
     other = dlc.write_textures([(0, bytes.fromhex('1001040011112110'), dlc.PIC_EXTRA, bytes(1024))], 0)
     assert dlc.convert(other) == other
@@ -1391,7 +1421,8 @@ def test_dw8e_index_validation_and_fallback(tmp_path):
     import mod_tool
 
     valid_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('officer')], align=16)
-    bad_shader_raw = dlc.join([_ps4_dummy_m1g(b'STD'), _ps4_dummy_g1t('officer')], align=16)
+    bad_shader_raw = dlc.join([_ps4_dummy_m1g(b'FOO-BAD'), _ps4_dummy_g1t('officer')], align=16)
+    std_shader_raw = dlc.join([_ps4_dummy_m1g(b'STD'), _ps4_dummy_g1t('officer')], align=16)
     bad_plat_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN', b'DX9\x00'), _ps4_dummy_g1t('officer')], align=16)
     bad_g1t_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('officer', platform=0)], align=16)
     bad_slot_raw = dlc.join([_ps4_dummy_m1g(b'PBB-AN'), _ps4_dummy_g1t('mount')], align=16)
@@ -1400,6 +1431,8 @@ def test_dw8e_index_validation_and_fallback(tmp_path):
         with pytest.raises(dlc.Unsupported):
             dlc.validate_ps4_model(bad, kind='officer')
     assert dlc.validate_ps4_model(bad_shader_raw, kind='officer', allow_any_shader=True) == bad_shader_raw
+    # Native DW8E 'STD' is remapped to PS4 'PBB' on load.
+    assert b'PBB\0' in dlc.remap_dw8e_shaders(dlc.model_parts(std_shader_raw)[0])
 
     # Index loose .bin, .zip, and .g1m+.g1t folder with correct priority.
     root = tmp_path / 'dw8e'
@@ -1433,7 +1466,7 @@ def test_dw8e_index_validation_and_fallback(tmp_path):
     _s, err, used = dlc._convert_job((str(steam_src), str(out_ok), 'officer', None, True, idx[39872]))
     assert err is None and used is True and out_ok.read_bytes() == valid_raw
 
-    # ...and falls back seamlessly to Steam conversion when DW8E validation rejects a model (e.g. STD shader).
+    # ...and falls back seamlessly to Steam conversion when DW8E validation rejects a model.
     out_fb = tmp_path / 'out_fb.bin'
     _s, err, used = dlc._convert_job((str(steam_src), str(out_fb), 'officer', None, True, idx[36666]))
     assert err is None and used is False and b'PBB-AN\0' in out_fb.read_bytes()
@@ -1598,3 +1631,110 @@ def test_dw8e_split_bone_palettes_limits_to_32(tmp_path):
                 else:
                     assert inds[k] == 0
     assert total_indices == 72 and len(seen_orig_verts) == 72
+
+
+def test_dw8e_bounded_recursive_scan_and_incremental_meta(tmp_path):
+    root = tmp_path / 'dw8e_root'
+    # Nested valid file within MAX_SCAN_DEPTH.
+    nested = root / 'a' / 'b' / 'c'
+    nested.mkdir(parents=True)
+    (nested / 'e35610.bin').write_bytes(b'x')
+    # Deeper than MAX_SCAN_DEPTH should not be scanned.
+    too_deep = root / 'a' / 'b' / 'c' / 'd' / 'e'
+    too_deep.mkdir(parents=True)
+    (too_deep / 'e35616.bin').write_bytes(b'y')
+    # Skipped directory name should be ignored.
+    skipped = root / 'GameData'
+    skipped.mkdir(parents=True)
+    (skipped / 'e35618.bin').write_bytes(b'z')
+
+    idx = dlc.index_dw8e_source(root)
+    assert 35610 in idx
+    assert 35616 not in idx
+    assert 35618 not in idx
+
+    # Incremental dw8e_indexed detection in conversion_status.
+    steam_out = tmp_path / 'steam-dlc'
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', '', dw8e=root, dw8e_indexed=0)
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=root) == 'missing_dw8e'
+    dlc.write_conversion_meta(steam_out, tmp_path / 'RES', 'T', '', dw8e=root, dw8e_indexed=1)
+    assert dlc.conversion_status(steam_out, None, dw8e_dir=root) == 'current'
+
+
+def test_dw8e_7slot_officer_and_std_remap(tmp_path):
+    import mod_tool
+
+    # Build a synthetic 7-slot PS4 officer G1T (6 standard slots + 7th 2048x2048 BC1 slot).
+    slots7 = dlc.ALLOWED_SLOTS['officer'][1]
+    assert len(slots7) == 7
+    textures = [
+        (0, bytes(((mips << 4), 0x60, (h_exp << 4) | w_exp, 0)) + bytes.fromhex('00102110'), b'', bytes(8))
+        for w_exp, h_exp, mips in slots7
+    ]
+    g1t7 = dlc.write_textures(textures, platform=11)
+    raw7 = dlc.join([_ps4_dummy_m1g(b'STD'), g1t7], align=16)
+    p = tmp_path / 'e35610.bin'
+    p.write_bytes(mod_tool.pack_koei_bytes(raw7))
+    loaded = dlc.load_dw8e_model(('file', str(p)), kind='officer')
+    assert b'PBB\0' in dlc.model_parts(loaded)[0]
+    assert b'STD\0' not in dlc.model_parts(loaded)[0]
+
+
+def test_steam_dlc_visual_calibration_fixes():
+    # STD-N / STD-CN with power=80 or warm specular must be 'glossy' (blue=0), not black 'metal'.
+    assert dlc.surface_of('STD-N', (0,) * 8 + (2.0, 1.35, 0.6, 80.0) + (0,) * 4) == 'glossy'
+    assert dlc.surface_of('STD-CN', (0,) * 8 + (1.1, 1.1, 1.1, 80.0) + (0,) * 4) == 'glossy'
+    assert dlc.surface_of('STD-EfN', (0,) * 8 + (1.1, 1.1, 1.1, 80.0) + (0,) * 4) == 'metal'
+    assert dlc.surface_of('STD-N', (0,) * 8 + (0.7, 0.7, 0.7, 45.0) + (0,) * 4) == 'skin'
+    assert dlc.surface_of('STD-N', (0,) * 8 + (0.7, 0.7, 0.7, 20.0) + (0,) * 4) == 'cloth'
+    assert dlc.surface_of('EYE-P', (0,) * 8 + (1.5, 1.5, 1.5, 600.0) + (0,) * 4) == 'eye'
+    # Glossy & cloth specular colours must never set the metallic blue channel.
+    assert all((c & 31) == 0 for c in dlc.SPECULAR['glossy'])
+    assert all((c & 31) == 0 for c in dlc.SPECULAR['cloth'])
+    # Metal ramps blue from 0 (non-specular) to 31 (max specular).
+    assert (dlc.SPECULAR['metal'][0] & 31) == 0
+    assert (dlc.SPECULAR['metal'][-1] & 31) == 31
+
+    # Subtle gamma lift brightens mid-tones while preserving pure black/white and default lift=False.
+    mid = struct.pack('<HHI', 0x4208, 0x2104, 0)
+    dark_tex = (2, bytes.fromhex('1008220000102110'), bytes.fromhex('0c0000000000000001000000'),
+                (alpha_block(255, 255, [0] * 16) + mid))
+    no_lift = dlc.colour_texture(dark_tex, lift=False)[3][8:16]
+    with_lift = dlc.colour_texture(dark_tex, lift=True)[3][8:16]
+    assert no_lift == mid
+    assert struct.unpack_from('<H', with_lift, 0)[0] > struct.unpack_from('<H', mid, 0)[0]
+
+    # Dilated normal_texture flattens near-black normal gutter blocks adjacent to no-normal eye cells.
+    n = dlc.GRID
+    cells = [('cloth', True)] * (n * n)
+    cells[10 * n + 10] = ('eye', False)
+    black_nrm = struct.pack('<HHI', 0x001f, 0x001f, 0)  # (R=0, G=0, B=255) invalid black normal
+    valid_nrm = struct.pack('<HHI', dlc.FLAT, dlc.FLAT, 0)
+    # 16x16 texture = 4x4 blocks (Wait: need GRID-aligned cell hit, use 512x512? No, 1024x1024 = 256x256 blocks is 1:1 with GRID)
+    # Put 1-level 1024x1024 texture with black_nrm at (11, 10) (1 cell away from eye) and (100, 100) (far).
+    buf = bytearray(valid_nrm * (n * n))
+    buf[(10 * n + 11) * 8:(10 * n + 12) * 8] = black_nrm
+    buf[(100 * n + 100) * 8:(100 * n + 101) * 8] = black_nrm
+    ntex = (3, bytes((0x10, 6, 0xaa, 0)) + bytes.fromhex('00102110'),
+            bytes.fromhex('0c0000000000000000000000'), bytes(buf))
+    out_px = dlc.normal_texture(ntex, cells)[3]
+    assert out_px[(10 * n + 11) * 8:(10 * n + 12) * 8] == valid_nrm
+    assert out_px[(100 * n + 100) * 8:(100 * n + 101) * 8] == black_nrm
+
+
+def test_steam_media_encode_dds_and_reexports():
+    import steam_media
+    from PIL import Image
+    # Re-exports on steam_dlc match steam_media objects.
+    for name in ('encode_dds_bytes', 'ogg_to_bgm_slot', 'kovs_to_bgm_slot', 'bc3_encode',
+                 'convert_picture', 'convert_music', 'music_track', 'ogg_pages'):
+        assert getattr(dlc, name) is getattr(steam_media, name)
+    img = Image.new('RGBA', (8, 8), (64, 192, 128, 255))
+    dds = steam_media.encode_dds_bytes(img)
+    assert len(dds) == 128 + 4 * 16
+    assert dds[:4] == b'DDS ' and dds[84:88] == b'DXT5'
+    decoded = steam_media.dds_image(dds[128:], 8, 8, True)
+    r, g, b, a = decoded.getpixel((0, 0))
+    assert abs(r - 64) <= 12 and abs(g - 192) <= 12 and abs(b - 128) <= 12 and a == 255
+    with pytest.raises(ValueError):
+        steam_media.encode_dds_bytes(Image.new('RGBA', (6, 8), (0, 0, 0, 255)))

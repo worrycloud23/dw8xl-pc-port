@@ -31,8 +31,13 @@ my-mod/
 │   ├── LINKDATA1/7602_ryoreiki.bin    # Decimal slot prefix + optional _label / -label
 │   ├── LINKDATA2/42.bin
 │   └── LINKDATA3/10.bin
-├── textures/                          # Runtime DDS texture overrides
-│   └── 8735cec612345678.dds           # Name must start with 16 hex digits
+├── tables/                            # Declarative binary table patches (conflict-free field merge)
+│   └── LINKDATA1_7602_stats.json      # pack/slot + typed writes with optional expect guard
+├── addcont/                           # Standalone add-on DLC folders (coexists with base/Steam DLC)
+│   └── MYMODDLC00000001/              # Must be 16 chars, containing USRDIR/DLC/INFO & DATA/
+├── textures/                          # Runtime texture overrides (.dds or auto-encoded .png)
+│   ├── 8735cec612345678.dds           # Name must start with 16 hex digits
+│   └── 8735cec6abcdef01.png           # .png is auto-encoded to DX9 BC3 .dds & cached on launch
 ├── patches/                           # Executable XML patches (same format as patches/DW8XL.xml)
 │   └── custom.xml
 └── PATCH/DATA/                        # Optional loose-file override (e.g. 1.04 updated models)
@@ -52,16 +57,41 @@ my-mod/
   "description": "Shown in the launcher details panel.",
   "url": "https://example.com",
   "requires": [],
+  "conflicts": [],
   "after": [],
-  "before": []
+  "before": [],
+  "settings": [
+    {
+      "key": "soldier_budget",
+      "label": "同屏活跃上限（人）",
+      "label_en": "Active soldier budget",
+      "type": "int",
+      "min": 60,
+      "max": 200,
+      "step": 10,
+      "default": 200
+    }
+  ],
+  "presets": [
+    {
+      "id": "light",
+      "label": "轻量省配置（120人）",
+      "label_en": "Light (120)",
+      "values": { "soldier_budget": 120 }
+    }
+  ]
 }
 ```
+
+> Optional `settings` (`int`, `float`, `bool`, `choice`) and `presets` arrays enable the launcher's **Mod settings…** dialog with one-click presets, passed to matching `{param:KEY:...}` declarations in `patches/*.xml` (see `mods/soldier-crowd-spawn`). Optional `conflicts` warns when incompatible mods are enabled together.
 
 ### Precedence
 
 - **Automatic ordering**: `requires` / `after` / `before` in `mod.json` are resolved topologically — no manual sorting required.
 - **Loose files / `linkdata/` / textures**: an explicit per-asset choice in `mods.json` `winners` (set via **Resolve conflicts…**) always wins; otherwise the later mod in the resolved order wins.
-- **Textures (`textures/*.dds`)**: button icons → enabled mod `textures/` (conflicts follow `winners`) → `UserData\user\textures\` (personal overrides always win).
+- **Textures (`textures/*.dds` / `.png`)**: button icons → enabled mod `textures/` (conflicts follow `winners`) → `UserData\user\textures\` (personal overrides always win).
+- **Table patches (`tables/*.json`)**: non-overlapping byte-range edits on the same LINKDATA slot merge automatically with zero conflicts; overlapping writes resolve via `table/<PACK>/<slot>@0x<off>`.
+- **Add-on DLC (`addcont/<16-char-label>/`)**: appended alongside player PS4 / Steam DLC folders at launch.
 
 ---
 
@@ -71,38 +101,44 @@ No extra dependencies required. Run with Python from the repo, or via `DW8XL.exe
 
 ```bash
 # Inspect a LINKDATA slot (pass --json for scripts/AI agents)
-python scripts/mod_tool.py inspect D:\DW8XL\GameData LINKDATA1 7602 --json
+python scripts/modding/mod_tool.py inspect D:\DW8XL\GameData LINKDATA1 7602 --json
 DW8XL.exe --mod-tool inspect D:\DW8XL\GameData LINKDATA1 7602 --json
 
 # Extract a slot (uncompressed by default; --raw keeps the stored blob)
-python scripts/mod_tool.py extract D:\DW8XL\GameData LINKDATA1 7602 -o work\7602.bin
+python scripts/modding/mod_tool.py extract D:\DW8XL\GameData LINKDATA1 7602 -o work\7602.bin
 
 # Recompress into Koei chunked-zlib (level 9)
-python scripts/mod_tool.py pack-koei work\7602_edit.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --chunk 0x40000
+python scripts/modding/mod_tool.py pack-koei work\7602_edit.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --chunk 0x40000
 
 # Convert a single Steam/PC DW8XL asset to PS4 format
-python scripts/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+python scripts/modding/mod_tool.py convert-steam pc_mod.bin -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
 
 # Scaffold a new mod folder
-python scripts/mod_tool.py init UserData\mods\my-mod --name "My Mod" --author "You" --version "1.0"
+python scripts/modding/mod_tool.py init UserData\mods\my-mod --name "My Mod" --author "You" --version "1.0"
 
 # Validate a mod folder or .zip (structure, DDS, XML, settings/Params cross-check, PS4 32-bone limit; supports --json)
-python scripts/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
+python scripts/modding/mod_tool.py validate UserData\mods\my-mod --game D:\DW8XL\GameData --json
 
 # Validate and pack into a distributable .zip (skips .git, __pycache__, *.pyc, etc.)
-python scripts/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
+python scripts/modding/mod_tool.py pack UserData\mods\my-mod -o dist\my-mod.zip --game D:\DW8XL\GameData
 
 # Convert loose PC model files (_M1G/.g1m + BC1/BC3 .dds) into a PS4 model pack
-python scripts/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+python scripts/modding/mod_tool.py import-pc-model body.g1m tex0.dds tex1.dds -o UserData\mods\my-mod\linkdata\LINKDATA1\7602.bin --kind officer
+
+# Encode a .png/.jpg/.bmp/.tga/.webp image into DX9 BC3 (DXT5) .dds (dimensions must be multiples of 4)
+python scripts/modding/mod_tool.py encode-dds recolor.png -o UserData\mods\my-mod\textures\8735cec612345678.dds
+
+# Convert .ogg (48 kHz stereo Vorbis) / KOVS / _L1G (or .wav/.mp3/.flac via ffmpeg) to a PS4 _L1G BGM slot
+python scripts/modding/mod_tool.py convert-audio bgm.ogg -o UserData\mods\my-mod\linkdata\LINKDATA\123.bin --loop-sample 0
 
 # List 1.04 UpdateData/PATCH/DATA files that shadow LINKDATA entries
-python scripts/mod_tool.py scan-update D:\DW8XL\UpdateData --filter Ryoreiki --json
+python scripts/modding/mod_tool.py scan-update D:\DW8XL\UpdateData --filter Ryoreiki --json
 
 # Fast header scan over LINKDATA slots
-python scripts/mod_tool.py scan-slots D:\DW8XL\GameData LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
+python scripts/modding/mod_tool.py scan-slots D:\DW8XL\GameData LINKDATA1 --start 7600 --limit 16 --magic _M1G --json
 
 # Report enabled mods and all conflicts (supports --json)
-python scripts/mod_tool.py conflicts UserData\mods --config UserData\mods.json --game D:\DW8XL\GameData --json
+python scripts/modding/mod_tool.py conflicts UserData\mods --config UserData\mods.json --game D:\DW8XL\GameData --json
 ```
 
 ---

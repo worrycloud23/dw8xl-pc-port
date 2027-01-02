@@ -20,7 +20,11 @@ import zipfile
 import zlib
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
+if (_SCRIPTS_ROOT / 'script_paths.py').is_file() and str(_SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_ROOT))
+import script_paths  # noqa: E402
+script_paths.add_script_paths()
 import mods  # noqa: E402
 import slot_catalog  # noqa: E402
 import steam_dlc as dlc  # noqa: E402
@@ -428,61 +432,81 @@ def _validate_mod_json(folder, meta, errors, warnings):
             except ValueError:
                 errors.append(f'mod.json "{img_field}" escapes mod directory: {rel}')
     raw_settings = meta.get('settings')
-    if raw_settings is None:
-        return settings_keys
-    if not isinstance(raw_settings, list):
-        errors.append('mod.json "settings" must be a list')
-        return settings_keys
-    for idx, item in enumerate(raw_settings):
-        label = f'mod.json settings[{idx}]'
-        if not isinstance(item, dict):
-            errors.append(f'{label}: must be an object')
-            continue
-        key = item.get('key')
-        if not isinstance(key, str) or not key.strip():
-            errors.append(f'{label}: missing non-empty "key"')
-            continue
-        key = key.strip()
-        if key in settings_keys:
-            errors.append(f'{label}: duplicate key {key!r}')
-            continue
-        settings_keys.add(key)
-        kind = item.get('type')
-        if kind not in ('int', 'float', 'bool', 'choice'):
-            errors.append(f'{label} ({key}): invalid type {kind!r} (expected int, float, bool, or choice)')
-            continue
-        if kind in ('int', 'float'):
-            lo = item.get('min')
-            hi = item.get('max')
-            step = item.get('step')
-            if lo is not None and (isinstance(lo, bool) or not isinstance(lo, (int, float))):
-                errors.append(f'{label} ({key}): "min" must be a number')
-                lo = None
-            if hi is not None and (isinstance(hi, bool) or not isinstance(hi, (int, float))):
-                errors.append(f'{label} ({key}): "max" must be a number')
-                hi = None
-            if lo is not None and hi is not None and lo > hi:
-                errors.append(f'{label} ({key}): min ({lo}) > max ({hi})')
-            if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float)) or step <= 0):
-                errors.append(f'{label} ({key}): "step" must be > 0')
-            if 'default' in item:
-                default = item['default']
-                if isinstance(default, bool) or not isinstance(default, (int, float)):
-                    errors.append(f'{label} ({key}): "default" must be a number')
-                else:
-                    if lo is not None and default < lo:
-                        errors.append(f'{label} ({key}): default ({default}) < min ({lo})')
-                    if hi is not None and default > hi:
-                        errors.append(f'{label} ({key}): default ({default}) > max ({hi})')
-        elif kind == 'choice':
-            choices = item.get('choices')
-            if not isinstance(choices, list) or not choices:
-                errors.append(f'{label} ({key}): "choices" must be a non-empty list')
-            elif 'default' in item and str(item['default']) not in [str(c) for c in choices]:
-                errors.append(f'{label} ({key}): default {item["default"]!r} not in choices')
-        elif kind == 'bool':
-            if 'default' in item and not isinstance(item['default'], bool):
-                errors.append(f'{label} ({key}): "default" must be a boolean')
+    if raw_settings is not None:
+        if not isinstance(raw_settings, list):
+            errors.append('mod.json "settings" must be a list')
+        else:
+            for idx, item in enumerate(raw_settings):
+                label = f'mod.json settings[{idx}]'
+                if not isinstance(item, dict):
+                    errors.append(f'{label}: must be an object')
+                    continue
+                key = item.get('key')
+                if not isinstance(key, str) or not key.strip():
+                    errors.append(f'{label}: missing non-empty "key"')
+                    continue
+                key = key.strip()
+                if key in settings_keys:
+                    errors.append(f'{label}: duplicate key {key!r}')
+                    continue
+                settings_keys.add(key)
+                kind = item.get('type')
+                if kind not in ('int', 'float', 'bool', 'choice'):
+                    errors.append(f'{label} ({key}): invalid type {kind!r} (expected int, float, bool, or choice)')
+                    continue
+                if kind in ('int', 'float'):
+                    lo = item.get('min')
+                    hi = item.get('max')
+                    step = item.get('step')
+                    if lo is not None and (isinstance(lo, bool) or not isinstance(lo, (int, float))):
+                        errors.append(f'{label} ({key}): "min" must be a number')
+                        lo = None
+                    if hi is not None and (isinstance(hi, bool) or not isinstance(hi, (int, float))):
+                        errors.append(f'{label} ({key}): "max" must be a number')
+                        hi = None
+                    if lo is not None and hi is not None and lo > hi:
+                        errors.append(f'{label} ({key}): min ({lo}) > max ({hi})')
+                    if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float)) or step <= 0):
+                        errors.append(f'{label} ({key}): "step" must be > 0')
+                    if 'default' in item:
+                        default = item['default']
+                        if isinstance(default, bool) or not isinstance(default, (int, float)):
+                            errors.append(f'{label} ({key}): "default" must be a number')
+                        else:
+                            if lo is not None and default < lo:
+                                errors.append(f'{label} ({key}): default ({default}) < min ({lo})')
+                            if hi is not None and default > hi:
+                                errors.append(f'{label} ({key}): default ({default}) > max ({hi})')
+                elif kind == 'choice':
+                    choices = item.get('choices')
+                    if not isinstance(choices, list) or not choices:
+                        errors.append(f'{label} ({key}): "choices" must be a non-empty list')
+                    elif 'default' in item and str(item['default']) not in [str(c) for c in choices]:
+                        errors.append(f'{label} ({key}): default {item["default"]!r} not in choices')
+                elif kind == 'bool':
+                    if 'default' in item and not isinstance(item['default'], bool):
+                        errors.append(f'{label} ({key}): "default" must be a boolean')
+    raw_presets = meta.get('presets')
+    if raw_presets is not None:
+        if not isinstance(raw_presets, list):
+            errors.append('mod.json "presets" must be a list')
+        else:
+            if not settings_keys:
+                warnings.append('mod.json "presets" declared without "settings"')
+            for idx, preset in enumerate(raw_presets):
+                plabel = f'mod.json presets[{idx}]'
+                if not isinstance(preset, dict):
+                    errors.append(f'{plabel}: must be an object')
+                    continue
+                if not isinstance(preset.get('label'), str) or not preset['label'].strip():
+                    errors.append(f'{plabel}: missing non-empty "label"')
+                values = preset.get('values')
+                if not isinstance(values, dict) or not values:
+                    errors.append(f'{plabel}: "values" must be a non-empty object')
+                    continue
+                for vkey in values:
+                    if vkey not in settings_keys:
+                        errors.append(f'{plabel}: unknown setting key {vkey!r}')
     return settings_keys
 
 
@@ -518,7 +542,7 @@ def _validate_folder(folder, game_dir=None):
                 errors.append(f'Protected path not allowed: {rel}')
     except (OSError, ValueError) as err:
         errors.append(str(err))
-    # Check textures/*.dds
+    # Check textures/*.dds and textures/*.png
     tex_files = []
     try:
         tex_files = mods.texture_files(folder)
@@ -527,12 +551,22 @@ def _validate_folder(folder, game_dir=None):
     for tex in tex_files:
         if not HEX_HASH_RE.match(tex.name):
             warnings.append(f'textures/{tex.name}: name does not start with 16 hex digits')
-        try:
-            with open(tex, 'rb') as f:
-                if f.read(4) != b'DDS ':
-                    errors.append(f'textures/{tex.name}: missing DDS header magic')
-        except OSError as err:
-            errors.append(f'textures/{tex.name}: {err}')
+        if tex.suffix.casefold() == '.png':
+            try:
+                from PIL import Image
+                with Image.open(tex) as img:
+                    w, h = img.size
+                if w < 4 or h < 4 or w % 4 != 0 or h % 4 != 0:
+                    errors.append(f'textures/{tex.name}: PNG dimensions {w}x{h} must be multiples of 4 and >= 4x4')
+            except Exception as err:
+                errors.append(f'textures/{tex.name}: invalid PNG ({err})')
+        else:
+            try:
+                with open(tex, 'rb') as f:
+                    if f.read(4) != b'DDS ':
+                        errors.append(f'textures/{tex.name}: missing DDS header magic')
+            except OSError as err:
+                errors.append(f'textures/{tex.name}: {err}')
     # Check patches/*.xml and collect parameterised patch params
     xml_files = mods.patch_files(folder)
     patch_params = set()
@@ -600,6 +634,46 @@ def _validate_folder(folder, game_dir=None):
                         f'(exceeds PS4 {dlc.MAX_PS4_BONES}-bone palette limit; re-import via mod_tool.py import-dw8e)')
         except (OSError, ValueError, struct.error) as err:
             errors.append(f'linkdata/{pname}/{path.name}: {err}')
+    # Check addcont/<16-char-label>/ independent DLC packs
+    ac_dir = mods.child(folder, 'addcont')
+    if ac_dir.is_dir():
+        if mods._is_unsafe_link(ac_dir):
+            errors.append('addcont: symlink/junction not allowed')
+        else:
+            for entry in sorted(ac_dir.iterdir(), key=lambda p: p.name.casefold()):
+                if mods._is_unsafe_link(entry):
+                    errors.append(f'addcont/{entry.name}: symlink/junction not allowed')
+                    continue
+                if not entry.is_dir():
+                    continue
+                if len(entry.name) != 16:
+                    warnings.append(f'addcont/{entry.name}: folder name must be exactly 16 characters to be mounted')
+                elif not (entry / 'USRDIR' / 'DLC' / 'INFO').is_dir():
+                    warnings.append(f'addcont/{entry.name}: missing USRDIR/DLC/INFO directory')
+    # Check tables/*.json declarative binary table patches
+    try:
+        tfiles = mods.table_patch_files(folder)
+    except (OSError, ValueError) as err:
+        errors.append(str(err))
+        tfiles = []
+    for tfile in tfiles:
+        try:
+            patch = mods.parse_table_patch(tfile)
+        except (OSError, ValueError, struct.error) as err:
+            errors.append(f'tables/{tfile.name}: {err}')
+            continue
+        pi, sl, pname = patch['pack_index'], patch['slot'], patch['pack_name']
+        if pi in idx_counts and not (0 <= sl < idx_counts[pi]):
+            errors.append(f'tables/{tfile.name}: {pname} slot {sl} out of range (0..{idx_counts[pi] - 1})')
+        elif game_dir:
+            base = mods._read_game_slot_unpacked(game_dir, pi, sl)
+            if base is not None:
+                for offset, payload, expect in patch['writes']:
+                    end = offset + len(payload)
+                    if end > len(base):
+                        errors.append(f'tables/{tfile.name}: offset 0x{offset:x}+{len(payload)} exceeds slot size {len(base)}')
+                    elif expect is not None and bytes(base[offset:end]) != expect:
+                        warnings.append(f'tables/{tfile.name}: offset 0x{offset:x} expect bytes mismatch base slot')
     summary = mods.mod_summary(folder, game_dir)
     if not any(summary.values()):
         errors.append('No mod content found (expected linkdata/, textures/, patches/, or game folders)')
@@ -817,6 +891,8 @@ def cmd_conflicts(args):
             print('Missing requires: ' + ', '.join(f'{m}->{d}' for m, d in deps['missing_requires']))
         if deps['cycles']:
             print('Dependency cycles: ' + ', '.join(deps['cycles']))
+        if deps.get('declared_conflicts'):
+            print('Declared conflicts: ' + ', '.join(f'{a}<->{b}' for a, b in deps['declared_conflicts']))
         if not found:
             print('No conflicts.')
         else:
@@ -842,6 +918,54 @@ def cmd_lookup(args):
                 others = ', '.join(f'{s}({p})' for s, p in e['all_slots'][1:])
                 extra = f'  extra=[{others}]'
             print(f'{e["code"]} {e["zh"]} ({e["en"]}) -> {e["pack"]} slot {e["slot"]}{extra}{shadow}')
+    return 0
+
+
+def cmd_encode_dds(args):
+    """Convert a .png/.jpg/.bmp/.tga/.webp image to a DX9 DXT5 (BC3) .dds texture."""
+    out = Path(args.output)
+    dds = dlc.encode_dds_bytes(args.input)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(dds)
+    print(f'Encoded DDS (BC3/DXT5) -> {out} ({len(dds)} bytes)')
+    return 0
+
+
+def cmd_convert_audio(args):
+    """Convert an .ogg (48 kHz stereo Vorbis), KOVS/_L1G, or ffmpeg-decodable audio file to a PS4 _L1G BGM slot."""
+    import subprocess
+    src = Path(args.input)
+    if not src.is_file():
+        raise FileNotFoundError(f'Audio file not found: {src}')
+    ext = src.suffix.casefold()
+    raw = src.read_bytes()
+    if raw[:4] in (b'KOVS', b'_L1G'):
+        slot_bytes = dlc.kovs_to_bgm_slot(raw)
+    elif ext == '.ogg':
+        slot_bytes = dlc.ogg_to_bgm_slot(raw, loop_sample=args.loop_sample)
+    elif ext in ('.wav', '.mp3', '.flac', '.m4a', '.aac', '.opus'):
+        ffmpeg = shutil.which('ffmpeg')
+        if not ffmpeg:
+            raise ValueError(
+                f'Converting {ext} requires ffmpeg on PATH (or pass a 48 kHz stereo Vorbis .ogg file directly).'
+            )
+        with tempfile.TemporaryDirectory(prefix='dw8xl-audio-') as tmp:
+            ogg_path = Path(tmp) / 'track.ogg'
+            proc = subprocess.run(
+                [ffmpeg, '-y', '-loglevel', 'error', '-i', str(src),
+                 '-ar', '48000', '-ac', '2', '-c:a', 'libvorbis', '-q:a', '5', str(ogg_path)],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0 or not ogg_path.is_file():
+                raise ValueError(f'ffmpeg conversion failed: {proc.stderr.strip() or proc.returncode}')
+            slot_bytes = dlc.ogg_to_bgm_slot(ogg_path.read_bytes(), loop_sample=args.loop_sample)
+    else:
+        raise ValueError(f'Unsupported audio format {ext!r} (expected .ogg, .wav, .mp3, .flac, .m4a, KOVS, or _L1G)')
+    final = slot_bytes if args.raw else pack_koei_bytes(slot_bytes)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(final)
+    print(f'Converted audio ({len(slot_bytes)} raw -> {len(final)} bytes) -> {out}')
     return 0
 
 
@@ -941,6 +1065,18 @@ def build_parser():
     p.add_argument('--kind', choices=('all', 'officer', 'weapon'), default='all')
     p.add_argument('--json', action='store_true')
     p.set_defaults(func=cmd_lookup)
+
+    p = sub.add_parser('encode-dds', help='Convert a .png/.jpg/.bmp/.tga/.webp image into a DX9 BC3 (DXT5) .dds file')
+    p.add_argument('input', help='Source image path (dimensions must be multiples of 4 and >= 4x4)')
+    p.add_argument('-o', '--output', required=True)
+    p.set_defaults(func=cmd_encode_dds)
+
+    p = sub.add_parser('convert-audio', help='Convert .ogg / KOVS / _L1G (or .wav/.mp3/.flac via ffmpeg) to a PS4 _L1G BGM slot')
+    p.add_argument('input', help='Source audio file path')
+    p.add_argument('-o', '--output', required=True)
+    p.add_argument('--loop-sample', type=int, default=0, help='Loop start position in samples (default: 0)')
+    p.add_argument('--raw', action='store_true', help='Write uncompressed _L1G blob instead of Koei chunked-zlib')
+    p.set_defaults(func=cmd_convert_audio)
 
     return parser
 
